@@ -119,7 +119,9 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     effective.textContent = Number.isFinite(floor) && floor > requestedPrimaryCutoff() ? `Effective ${floor}` : "";
     const ready = !!st.scan && !st.gpuLost && !!st.phaseFiles.some(p=>p.on) && !st.batchRunning;
     $("btn-overlap-run").disabled = !ready || !!st.busy || launching || ($("overlap-primary").value === "stored" && !st.results);
-    $("btn-overlap-primary").disabled = !ready || !!st.busy || launching;
+    const primaryButton = $("btn-overlap-primary");
+    primaryButton.textContent = st.results ? "Re-index Primary" : "Index Primary";
+    primaryButton.disabled = !ready || !!st.busy || launching;
     $("btn-overlap-settings").disabled = !!st.busy || launching;
     $("btn-overlap-export").disabled = !run?.completedCount;
     for (const id of ["overlap-primary", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;

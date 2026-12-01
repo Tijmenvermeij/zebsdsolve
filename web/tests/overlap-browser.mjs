@@ -110,7 +110,7 @@ try {
     const screen=document.getElementById('overlap-screen'),cutoff=document.getElementById('overlap-screen-value');
     const blur=document.getElementById('overlap-blur-gain');
     const link=document.getElementById('overlap-link-bandwidth'),bw=document.getElementById('overlap-bandwidth');
-    require(blur.checked && screen.checked && cutoff.valueAsNumber===0.1 && !cutoff.disabled,'new overlap defaults');
+    require(blur.checked && screen.checked && cutoff.valueAsNumber===0.15 && !cutoff.disabled,'new overlap defaults');
     const polish=document.getElementById('overlap-polish'),refit=document.getElementById('overlap-refit-after-polish');
     require(!refit.checked && refit.disabled,'endpoint refit must default off and require polishing');
     polish.checked=true;polish.dispatchEvent(new Event('change'));
