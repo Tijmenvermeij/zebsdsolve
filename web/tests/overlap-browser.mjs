@@ -102,6 +102,27 @@ try {
     await configureUI({clahe:true,clahe_grid:16,clahe_bins:256});
     require(ze.overlapProfileBatchWidth<withoutClahe,'overlap width ignored CLAHE workspace');
     await configureUI({...prepOptions,tile_mb:256});
+    document.getElementById('tab-overlap').click();
+    const testPoint = document.getElementById('btn-overlap-test');
+    const runOverlap = document.getElementById('btn-overlap-run');
+    require(runOverlap.parentElement.nextElementSibling.contains(testPoint),'point test button order');
+    const pointCalls = [], realOverlap = ze.overlapCells;
+    ze.overlapCells = function(cells, options) {
+      pointCalls.push({cells:Array.from(cells), options});
+      return realOverlap.call(this, cells, options);
+    };
+    testPoint.click();
+    await waitFor(()=>document.getElementById('overlap-facts').textContent.includes('Mixture NCC') &&
+      document.getElementById('overlap-simulation-caption').textContent==='Fitted contribution','fresh point test inspector');
+    const centreCell=Math.floor(ze.scan.rows/2)*ze.scan.cols+Math.floor(ze.scan.cols/2);
+    require(pointCalls.length===2 && pointCalls.every(call=>call.cells.join()===String(centreCell) &&
+      call.options.primary==='search' && call.options.minResidualNcc===0.15) &&
+      pointCalls[0].options.maxComponents===1 && pointCalls[1].options.maxComponents===2,'point search settings and selected cell');
+    require(document.querySelector('#overlap-component option[value=primary]').disabled,'fresh point offered a stored primary view');
+    require(ze.results().phase[centreCell]<0 && document.getElementById('btn-overlap-export').disabled,'point test mutated map results');
+    ze.overlapCells = realOverlap;
+    document.getElementById('overlap-inspection').value='mixture';
+    document.getElementById('tab-index').click();
     document.getElementById('btn-index').click();
     await waitFor(()=>document.getElementById('app').dataset.busy==='0' && ze.results().phase.filter(x=>x>=0).length===8,'primary');console.log('primary ready');
     window.primary=ze.results();
@@ -159,6 +180,25 @@ try {
     require(saved.schema==='zebsdsolve-overlap-candidates-v1' && saved.cells.length===6 && saved.max_components===4,'compact export shape');
     require(saved.arrays.quaternions.stride===16 && saved.arrays.phase.stride===4,'component axis');
     require(saved.assessment==='unassessed_candidates','candidate qualification');
+    const primaryMap=document.getElementById('map'), bounds=primaryMap.getBoundingClientRect();
+    const click={clientX:bounds.left+bounds.width/ze.scan.cols*.5,clientY:bounds.top+bounds.height/ze.scan.rows*.5,button:0,bubbles:true};
+    primaryMap.dispatchEvent(new MouseEvent('mousedown',click));
+    window.dispatchEvent(new MouseEvent('mouseup',click));
+    await waitFor(()=>document.getElementById('pat-cell').textContent==='row 0, col 0','selected stored point');
+    pointCalls.length=0;
+    ze.overlapCells = function(cells, options) {
+      pointCalls.push({cells:Array.from(cells), options});
+      return realOverlap.call(this, cells, options);
+    };
+    testPoint.click();
+    await waitFor(()=>document.getElementById('overlap-simulation-caption').textContent==='Fitted contribution' &&
+      document.getElementById('app').dataset.busy==='0','stored point test inspector');
+    require(pointCalls.length===1 && pointCalls[0].cells.join()==='0' &&
+      pointCalls[0].options.primary==='stored' && pointCalls[0].options.maxComponents===4,'point test reused selected primary');
+    require(JSON.stringify(await exportOverlap())===JSON.stringify(saved),'point test modified ROI export');
+    ze.overlapCells = realOverlap;
+    document.getElementById('overlap-inspection').value='mixture';
+
     const component=document.getElementById('overlap-component');component.value='1';component.dispatchEvent(new Event('change'));
     const leftSource=document.getElementById('overlap-map-component');leftSource.value='2';leftSource.dispatchEvent(new Event('change'));
     const map=document.getElementById('overlap-map');map.value='fraction';map.dispatchEvent(new Event('change'));
