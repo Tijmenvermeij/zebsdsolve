@@ -239,6 +239,15 @@ try {
     const threshold=document.getElementById('overlap-residual-cutoff');threshold.value='1';threshold.dispatchEvent(new Event('input'));
     require(document.getElementById('overlap-readout').textContent.includes('0 shown'),'residual cutoff did not hide low NCC');
     require(document.getElementById('map').toDataURL()===primaryMap,'residual cutoff changed original primary');
+    const rightSource=document.getElementById('overlap-map-component-2');
+    rightSource.value='1';rightSource.dispatchEvent(new Event('change'));
+    require(document.getElementById('overlap-readout').textContent.includes('0 shown'),'fit cutoff did not hide low NCC in component 1');
+    threshold.value='0';threshold.dispatchEvent(new Event('input'));
+    require(!document.getElementById('overlap-readout').textContent.includes('0 shown'),'fit cutoff did not restore component 1');
+    threshold.value='1';threshold.dispatchEvent(new Event('input'));
+    rightSource.value='2';rightSource.dispatchEvent(new Event('change'));
+    require(document.getElementById('overlap-readout').textContent.includes('0 shown'),'fit cutoff did not hide low NCC in component 2');
+    rightSource.value='residual';rightSource.dispatchEvent(new Event('change'));
     const filtered=await exportOverlap();
     require(JSON.stringify(filtered.arrays)===JSON.stringify(beforeFilter.arrays) && filtered.cells.length===6,'display cutoff changed exported fits');
     require(filtered.view_filter.residual_ncc_minimum===1 && filtered.context_current,'residual cutoff invalidated frozen fit');

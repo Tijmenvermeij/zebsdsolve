@@ -528,10 +528,11 @@ original primary stays available on its own map when a fit replaces it.
 
 The **First accepted residual component** map shows the first eligible
 residual-derived component in fit order at each point of a multi-component fit.
-It uses that component's discovery orientation. **Residual map NCC minimum**
-filters this map using the score measured against the earlier search residual,
-after residual-only refinement and before joint fitting. **Source NCC** on a
-numbered fit map reports the score on that component's original search target.
+It uses that component's discovery orientation. **Fit map NCC minimum**
+filters both the residual map and every numbered fit map using each component's
+score after refinement against its discovery target and before joint fitting.
+The discovery target is the measured pattern for a primary component and the
+earlier search residual for a residual component.
 
 **Primary NCC minimum** controls the original primary map and which points in
 the ROI are eligible for the next overlap run. The execution cutoff is frozen in
@@ -645,8 +646,8 @@ NCC minimum and the residual screen as the effective primary minimum. This
 sets eligibility from the stored primary results and filters the original
 primary map. It does not change the primary indexer's search. The residual
 screen applies again at each proposed residual component. The separate
-**Residual map NCC minimum** only filters the residual-source map and does
-not remove fits from the export.
+**Fit map NCC minimum** filters the residual-source and numbered fit maps.
+Exports retain all computed fits.
 
 Set the Overlap options, then enable **Include overlap indexing** before
 adding a scan to Batch. Each queued job captures its own Overlap options.

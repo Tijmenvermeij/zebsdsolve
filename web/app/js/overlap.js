@@ -8,7 +8,7 @@ const IGNORE = new Set(["batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refin
 const PRIMARY_MAP_DESCRIPTION = "Original indexed primary with a current stored seed and NCC at or above the primary minimum.";
 const RESIDUAL_MAP_LABEL = "First accepted residual component";
 const RESIDUAL_MAP_DESCRIPTION = "Shows the first component in fit order found by residual indexing that passes the display thresholds at each pixel.";
-const FIT_COMPONENT_MAP_DESCRIPTION = "Shows this component in the final fit, including original primary orientations retained by the fit.";
+const FIT_COMPONENT_MAP_DESCRIPTION = "Shows this component in the final fit when its source NCC meets the fit map minimum and it passes any additional display filter.";
 const value = x => Number.isFinite(x) ? x.toFixed(4) : "—";
 
 export function roiCells(scan, settings) {
@@ -90,7 +90,10 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(!run?.completed[cell])return -1;
     if(source!=="residual") {
       const component = +source-1;
-      return acceptsFitComponent(run,cell,component) && passesFilter(run,cell,component,filter)?component:-1;
+      if (!acceptsFitComponent(run, cell, component)) return -1;
+      const ncc = metricValue(run, cell, component, "proposal_ncc");
+      return Number.isFinite(ncc) && Number.isFinite(cutoff) && ncc >= cutoff &&
+        passesFilter(run, cell, component, filter) ? component : -1;
     }
     for(let component=0;component<run.k;component++)if(visible(cell,component,cutoff,filter))return component;
     return -1;
