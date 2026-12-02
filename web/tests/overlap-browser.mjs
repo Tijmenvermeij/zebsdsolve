@@ -377,7 +377,15 @@ try {
     await waitFor(()=>$('pat-cell').textContent==='row '+(ze.scan.rows-1)+', col '+(ze.scan.cols-1) && $('overlap-target').width>1 && $('overlap-point-status').textContent==='Primary unavailable','primary fallback without orientation');
     const image=$('overlap-residual'),pixels=image.getContext('2d').getImageData(0,0,image.width,image.height).data;
     require(pixels.every(v=>v===0),'missing primary orientation retained a previous signed difference');
+    require(!$('overlap-components').children.length,'uncomputed point retained components from previous point');
     clickPrimaryCell(0,0);await waitFor(()=>$('pat-cell').textContent==='row 0, col 0' && $('overlap-target').width>1 && $('overlap-simulation-caption').textContent==='Primary simulation','restore indexed primary');
+    const componentButtons = [...document.querySelectorAll('#overlap-components button')];
+    require(inspector.value==='primary' && componentButtons.length===4 && !componentButtons[0].disabled,
+      'primary map click must show the fitted component table');
+    componentButtons[0].click();
+    await waitFor(()=>$('overlap-target').width>1 && $('overlap-simulation-caption').textContent==='Fitted contribution',
+      'open fitted component from primary map');
+
     comparison.value=previousComparison;comparison.dispatchEvent(new Event('change',{bubbles:true}));
     inspector.value='1';inspector.dispatchEvent(new Event('change'));
     return {splitViewIndependent:true,missingOrientationCleared:true};
