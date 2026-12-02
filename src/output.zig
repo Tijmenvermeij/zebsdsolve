@@ -144,7 +144,7 @@ fn tslSymmetry(laue: sym.Laue) u32 {
 /// identified from the maker's own orientations or set; the header names it. Cells not indexed
 /// carry the formats' own markers.
 pub fn exportText(e: *Engine, kind: u32) ![]u8 {
-    if (!e.res.context_consistent) return error.MixedIndexingContextsReindexScan;
+    if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
     const i = try e.info();
     const gpa = e.gpa;
@@ -160,6 +160,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
     errdefer out.deinit();
     const w = &out.writer;
     const g = if (e.res.context) |*context| &context.geometry else &e.geo;
+    const region = engine.IndexRegion.init(i.cols, i.rows, if (e.res.context) |context| context.settings else .{});
     const n_ph = e.phases.items.len;
     const ratio = @as(f64, @floatFromInt(i.pat_w)) / @as(f64, @floatFromInt(i.pat_h));
     switch (kind) {
@@ -176,7 +177,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
                 const x = @as(f64, @floatFromInt(c)) * g.step_x_um;
                 const y = @as(f64, @floatFromInt(r)) * g.step_y_um;
                 const ph = e.res.phase[at];
-                if (ph < 0) {
+                if (ph < 0 or !region.contains(at)) {
                     try w.print("  12.56637   12.56637   12.56637 {d:12.5} {d:12.5}      0.0  -1.000  0      0  0.000\n", .{ x, y });
                     continue;
                 }
@@ -201,7 +202,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
                 const x = @as(f64, @floatFromInt(c)) * g.step_x_um;
                 const y = @as(f64, @floatFromInt(r)) * g.step_y_um;
                 const ph = e.res.phase[at];
-                if (ph < 0) {
+                if (ph < 0 or !region.contains(at)) {
                     try w.print("0\t{d:.4}\t{d:.4}\t0\t3\t0.0000\t0.0000\t0.0000\t0.0000\t0\t0\n", .{ x, y });
                     continue;
                 }

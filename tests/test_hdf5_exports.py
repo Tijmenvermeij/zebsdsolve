@@ -453,7 +453,7 @@ class Exports(unittest.TestCase):
             self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity')
         self.assertFalse(target.exists())
 
-    def test_z_frozen_context_and_incompatible_roi_retention(self):
+    def test_z_frozen_context_and_latest_roi_export(self):
         old=self.s.export_snapshot()
         moved=list(old['geometry']['pc']);moved[0]+=.1
         self.s.set_geometry(pc=moved)
@@ -464,8 +464,10 @@ class Exports(unittest.TestCase):
         self.assertEqual(frozen['pattern_centres'],old['pattern_centres'])
         self.s.configure(roi_x=0,roi_y=0,roi_w=1,roi_h=1)
         self.s.index()
-        with self.assertRaisesRegex(Error,'MixedIndexingContexts'):
-            self.s.export_snapshot()
+        latest = self.s.export_snapshot()
+        self.assertEqual(latest['geometry']['pc'], moved)
+        self.assertGreaterEqual(latest['results']['phase'][0], 0)
+        self.assertEqual(latest['results']['phase'][1:], [-1] * 5)
         self.s.configure(roi_x=0,roi_y=0,roi_w=0,roi_h=0)
         self.s.index()
         self.assertEqual(self.s.export_snapshot()['geometry']['pc'],moved)

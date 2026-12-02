@@ -85,11 +85,19 @@ try {
       require(originalGeometry.rot.every(v => v === 0), 'Imported detector residual must be zero');
       require(originalGeometry.detectorTiltDeg === 0 && originalGeometry.pxUm === 0, 'Imported tilt residual and scan translation must be zero');
       require(ze.settings.mask === false, 'Oxford pattern mask must default to false');
-      ze.configure({roi_x:165,roi_y:284,roi_w:1,roi_h:1,bandwidth:88,static_background:'average',dynamic_background:'subtract'});
+      ze.configure({roi_x:164,roi_y:284,roi_w:1,roi_h:1,bandwidth:88,static_background:'average',dynamic_background:'subtract'});
       await ze.index();
+      const previous = 284 * ze.scan.cols + 164;
+      require(ze.exportSnapshot().results.phase[previous] === 0, 'First ROI must be indexed');
+      ze.configure({roi_x:165});
+      await ze.index();
+      ze.configure({roi_x:0,roi_y:0,roi_w:0,roi_h:0});
       const raw = ze.exportSnapshot(), ox = ze.exportOxfordSnapshot();
       const cell = 284 * ox.scan.cols + 165;
       require(cell === 83377, 'Expected P6 reference pixel');
+      require(ze.results().phase[previous] === 0, 'First ROI must remain on the map');
+      require(raw.results.phase[previous] === -1 && ox.results.phase[previous] === -1 &&
+        ox.candidates.sweep[previous] === -1,'First ROI must stay out of the export');
       require(ox.results.phase[cell] === 0, 'Reference point must be indexed by the Ti master');
       const frame = ox.oxford_frame;
       require(frame.automatic === true && frame.convention_version === 2, 'Automatic native Oxford frame missing');
@@ -110,7 +118,7 @@ try {
       const phaseMap = output.get('zebsdsolve/PhaseIDMap').value;
       require(data.get('Phase').value[cell]===phaseMap[0],'Oxford phase mapping differs from native selected phase');
       const flags = data.get('Error').value;
-      require(flags[cell] === 1 && flags[0] === 0, 'Oxford success status does not match the ROI');
+      require(flags[cell] === 1 && flags[previous] === 0 && flags[0] === 0, 'Oxford success status does not match the ROI');
       require(Math.abs(header.get('Hit Rate').value[0] - 100 / flags.length) < 1e-8, 'Oxford hit rate is stale');
       require(data.get('Pattern Center X').value[0] === 0.480416476726532, 'Oxford source PC outside the ROI was changed');
       for (const name of ['Processed Patterns','Unprocessed Patterns','Raw Patterns']) require(!data.get(name),'Diffraction patterns must be omitted');
