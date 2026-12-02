@@ -8,7 +8,7 @@ const IGNORE = new Set(["batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refin
 const PRIMARY_MAP_DESCRIPTION = "Original indexed primary with a current stored seed and NCC at or above the primary minimum.";
 const RESIDUAL_MAP_LABEL = "First accepted residual component";
 const RESIDUAL_MAP_DESCRIPTION = "Shows the first component in fit order found by residual indexing that passes the display thresholds at each pixel.";
-const FIT_COMPONENT_MAP_DESCRIPTION = "Shows this component in the final fit, including original primary orientations retained by the fit.";
+const FIT_COMPONENT_MAP_DESCRIPTION = "Shows this component in the final fit when its source NCC meets the fit map minimum and it passes any additional display filter.";
 const value = x => Number.isFinite(x) ? x.toFixed(4) : "—";
 
 export function roiCells(scan, settings) {
@@ -35,7 +35,7 @@ export function profileEventsForExport(events, cells) {
 export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status, log, renderIpfKey, inspectPrimary }) {
   let active = false, run = null, launching = false, inspectSerial = 0, lastRanges = [[0,1],[0,1]], primaryColors=null;
   let ipfKind = "ipf_z", customBandwidth = null;
-  let rightMapCount = null, pendingRun = null, renderedPreview = null;
+  let rightMapCount = null, pendingRun = null, pointFit = null, renderedPreview = null;
   const ordinaryMapTitle = $("map-well").title;
   const filterState = () => ({key:$("overlap-filter-metric").value,operator:"min",cutoff:$("overlap-filter-value").valueAsNumber});
   const requestedPrimaryCutoff = () => $("overlap-primary-cutoff").valueAsNumber;
@@ -79,6 +79,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     residual_bandwidth: residualBandwidth(),
   });}catch{return "unavailable";}};
   const fresh = () => !!run && run.context === context();
+  const pointContext = () => JSON.stringify([context(), primaryCutoff(), $("overlap-keep-n").value, $("overlap-limit").value]);
+  const testedPoint = cell => pointFit && pointFit.cell === cell && pointFit.context === pointContext() ? pointFit : null;
   const selected = () => $("overlap-component").value === "primary" ? -1 : Math.max(0, +$("overlap-component").value - 1);
   const mapSelect = i => $(i ? "overlap-map-2" : "overlap-map");
   const componentSelect = i => $(i ? "overlap-map-component-2" : "overlap-map-component");
@@ -88,7 +90,10 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(!run?.completed[cell])return -1;
     if(source!=="residual") {
       const component = +source-1;
-      return acceptsFitComponent(run,cell,component) && passesFilter(run,cell,component,filter)?component:-1;
+      if (!acceptsFitComponent(run, cell, component)) return -1;
+      const ncc = metricValue(run, cell, component, "proposal_ncc");
+      return Number.isFinite(ncc) && Number.isFinite(cutoff) && ncc >= cutoff &&
+        passesFilter(run, cell, component, filter) ? component : -1;
     }
     for(let component=0;component<run.k;component++)if(visible(cell,component,cutoff,filter))return component;
     return -1;
@@ -112,6 +117,34 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     output.textContent = "Elapsed " + units.map(unit => String(unit).padStart(2,"0")).join(":");
   }
 
+  function syncComponentChoice(choice, count) {
+    const map = choice !== $("overlap-component");
+    if (choice.options.length === count + (map ? 2 : 1)) return;
+    const previous = choice.value;
+    const options = [new Option("Original primary","primary")];
+    if (map) options.push(new Option(RESIDUAL_MAP_LABEL,"residual"));
+    options.push(...Array.from({length:count}, (_, i) => new Option(`Fit component ${i+1}`, String(i+1))));
+    choice.replaceChildren(...options);
+    choice.value = options.some(option => option.value === previous) ? previous :
+      choice === componentSelect(1) ? "residual" : "primary";
+  }
+
+  function pointComponent(fit) {
+    const slots = Array.from({length:fit.k}, (_, j) => j);
+    const component = slots.find(j => acceptsResidual(fit, 0, j, -1)) ??
+      slots.find(j => acceptsFitComponent(fit, 0, j));
+    return component === undefined ? "primary" : String(component + 1);
+  }
+
+  function clearPointFit() {
+    if (!pointFit) return;
+    const inspector = $("overlap-component");
+    syncComponentChoice(inspector, run?.k ?? +$("overlap-limit").value);
+    inspector.value = pointFit.mapComponent;
+    $("overlap-inspection").value = pointFit.mapInspection;
+    pointFit = null;
+  }
+
   function sync() {
     showElapsed();
     const effective = $("overlap-primary-effective");
@@ -122,6 +155,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     const primaryButton = $("btn-overlap-primary");
     primaryButton.textContent = st.results ? "Re-index Primary" : "Index Primary";
     primaryButton.disabled = !ready || !!st.busy || launching;
+    $("btn-overlap-test").disabled = !ready || !!st.busy || launching || !(st.cell >= 0 && st.cell < st.scan.rows * st.scan.cols);
     $("btn-overlap-settings").disabled = !!st.busy || launching;
     $("btn-overlap-export").disabled = !run?.completedCount;
     for (const id of ["overlap-primary", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;
@@ -144,25 +178,15 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       weightOption.value=weightKey; weightOption.textContent=weight.label; weightOption.title=weight.description;
       if(wasSelected){filterSelect.value=weightKey;$("overlap-filter-value").title=weight.description;}
     }
-    $("overlap-weight-heading").textContent=weight.label.replace(" (%)","");
-    $("overlap-weight-heading").title=weight.description;
     for(let i=0;i<2;i++) {const option=mapSelect(i).querySelector('option[value="fraction"]');if(option){option.textContent=weight.label.replace(" (%)","");option.title=weight.description;}}
     const k = run?.k || +$("overlap-limit").value;
-    for (const choice of [$("overlap-component"),componentSelect(0),componentSelect(1)]) {
-      const map = choice!==$("overlap-component");
-      const old=choice.value;
-      if (choice.options.length !== k+(map?2:1)) {
-        const sources = [new Option("Original primary","primary")];
-        if(map)sources.push(new Option(RESIDUAL_MAP_LABEL,"residual"));
-        choice.replaceChildren(...sources,...Array.from({length:k}, (_,i) => new Option(`Fit component ${i+1}`,String(i+1))));
-        choice.value=sources.some(s=>s.value===old) || (+old>=1 && +old<=k)?old:choice===componentSelect(1)?"residual":"primary";
+    syncComponentChoice($("overlap-component"), testedPoint(st.cell)?.k ?? k);
+    for (const choice of [componentSelect(0), componentSelect(1)]) {
+      syncComponentChoice(choice, k);
+      for (const option of choice.options) {
+        option.title=option.value==="primary"?PRIMARY_MAP_DESCRIPTION:option.value==="residual"?RESIDUAL_MAP_DESCRIPTION:FIT_COMPONENT_MAP_DESCRIPTION;
       }
-      if(map) {
-        for(const option of choice.options) {
-          option.title=option.value==="primary"?PRIMARY_MAP_DESCRIPTION:option.value==="residual"?RESIDUAL_MAP_DESCRIPTION:FIT_COMPONENT_MAP_DESCRIPTION;
-        }
-        choice.title=choice.selectedOptions[0]?.title || "";
-      }
+      choice.title=choice.selectedOptions[0]?.title || "";
     }
     const current = fresh();
     const progressRun = pendingRun ?? run;
@@ -383,6 +407,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
             if (context() !== candidate.context) throw Error("Overlap context changed; completed tiles retained");
             return true;
           }, cells => {
+            clearPointFit();
             run = candidate;
             sync(); redraw();
             if (active && cells.includes(st.cell)) void showCell(st.cell);
@@ -404,6 +429,44 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       launching = false; sync();
       if (active && st.cell >= 0 && !st.busy) void showCell(st.cell);
     }
+  }
+
+  async function testPoint() {
+    if ($("btn-overlap-test").disabled) return;
+    clearPointFit();
+    const cell = st.cell;
+    const {primaryMinimum, residualMapMinimum, ...options} = readOptions(st.settings);
+    const cutoff = effectivePrimaryCutoff(primaryMinimum, options.minResidualNcc);
+    const snapshot = pointContext();
+    await busy("testing overlap on point…", async () => {
+      sync();
+      const primary = primarySeed(cell) === 1 ? "stored" : "search";
+      // A joint fit can replace its first candidate, so gate the singleton before
+      // searching residuals. Fresh searches leave the stored primary map alone.
+      const ncc = primary === "stored" ? st.results.ncc[cell] :
+        (await st.ze.overlapCells([cell], {
+          primary, maxComponents:1, fitBlurGain:options.fitBlurGain,
+          minResidualNcc:options.minResidualNcc,
+        })).proposal_ncc[0];
+      if (st.stop) return;
+      if (snapshot !== pointContext()) throw Error("Overlap settings changed during the point test");
+      if (!Number.isFinite(ncc)) throw Error("No primary solution at the selected point");
+      if (ncc < cutoff) throw Error(`Primary NCC ${value(ncc)} is below the effective minimum ${value(cutoff)}`);
+      const result = await st.ze.overlapCells([cell], {...options, primary});
+      if (st.stop) return;
+      if (snapshot !== pointContext()) throw Error("Overlap settings changed during the point test");
+      const arrays = Object.fromEntries(Object.entries(result)
+        .filter(([, values]) => ArrayBuffer.isView(values))
+        .map(([key, values]) => [key, {values, stride:values.length}]));
+      pointFit = {cell, context:snapshot, k:result.max_components, completed:[1], arrays,
+        metadata:result, profileEvents:{0:result.profile_events},
+        mapComponent:$("overlap-component").value, mapInspection:$("overlap-inspection").value};
+      if (st.cell === cell) {
+        syncComponentChoice($("overlap-component"), pointFit.k);
+        $("overlap-component").value = pointComponent(pointFit);
+        $("overlap-inspection").value = "component";
+      }
+    });
   }
 
   function drawMap(canvas,i=0) {
@@ -496,8 +559,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     });
   }
 
-  function drawGain(cell,w,h,originalPrimary=false) {
-    if(!fresh() || !run.completed[cell] || run.arrays.objective_valid?.values[cell]!==1)return;
+  function drawGain(run,cell,w,h,originalPrimary=false) {
+    if(!run?.completed[cell] || run.arrays.objective_valid?.values[cell]!==1)return;
     if(!run.metadata.blur_gain) {
       $("overlap-gain-empty").textContent="Fit disabled";
       return;
@@ -516,8 +579,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     $("overlap-gain-panel").title=`Shared fitted gain. Black = ${lo.toPrecision(7)}×, white = ${gain.max.toPrecision(7)}×. Edge gain = 1. Gaussian blur σ = ${value(gain.sigma)} effective fit pixels is applied to each simulation before gain. ${view}`;
   }
 
-  function stageStop(cell) {
-    if (!fresh() || run.arrays.stop_reason?.values[cell] !== 13) return null;
+  function stageStop(run,cell) {
+    if (run?.arrays.stop_reason?.values[cell] !== 13) return null;
     const stopped = run.profileEvents[cell]?.findLast(e => (e.flags & 128) && (e.flags & 1024) && !(e.flags & 2048));
     if (!stopped) return STOP[13];
     const energy = run.arrays.initial_sse?.values[cell];
@@ -528,13 +591,21 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
 
   async function showCell(cell) {
     const serial = ++inspectSerial;++st.showRun;
+    const test = testedPoint(cell);
+    if (!test) clearPointFit();
+    const fit = test ?? (fresh() ? run : null);
+    const rowIndex = test ? 0 : cell;
+    const fitCurrent = fit?.completed[rowIndex];
+    const weight = METRICS[weightMetricKey(fit)];
+    $("overlap-weight-heading").textContent = weight.label.replace(" (%)","");
+    $("overlap-weight-heading").title = weight.description;
     $("pat-cell").textContent = st.scan ? `row ${Math.floor(cell/st.scan.cols)}, col ${cell%st.scan.cols}` : "pattern";
     const table = $("overlap-components"); table.replaceChildren();
     $("overlap-facts").replaceChildren();
     const fallback=async()=>{
       if(serial!==inspectSerial)return;
       const seed=primarySeed(cell);
-      $("overlap-point-status").textContent=stageStop(cell) ?? (primaryVisible(cell,seed)?"Primary":seed?"Below primary minimum":"Primary unavailable");
+      if (!fitCurrent) $("overlap-point-status").textContent = primaryVisible(cell,seed) ? "Primary" : seed ? "Below primary minimum" : "Primary unavailable";
       const rendered=await inspectPrimary?.(seed===1);
       if(rendered!==true || serial!==inspectSerial || st.cell!==cell)return;
       for(const [from,to] of [["pat-exp","overlap-target"],["pat-sim","overlap-simulation"]]) {
@@ -556,21 +627,24 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       }
       $("overlap-facts").replaceChildren(...displayFacts);
       const [h,w]=st.ze.shape();
-      drawGain(cell,w,h,true);
+      drawGain(fit,rowIndex,w,h,true);
       renderedPreview = key;
     };
     const inspector=$("overlap-component");
-    const fitCurrent=run?.completed[cell] && fresh();
-    const hasFit=j=>fitCurrent && acceptsFitComponent(run,cell,j);
-    for (const option of inspector.options) option.disabled=option.value!=="primary" && !hasFit(+option.value-1);
+    syncComponentChoice(inspector, fit?.k ?? run?.k ?? +$("overlap-limit").value);
+    const hasFit=j=>fitCurrent && acceptsFitComponent(fit,rowIndex,j);
+    for (const option of inspector.options) {
+      option.disabled = option.value === "primary" ? test?.metadata.primary === "search" : !hasFit(+option.value-1);
+    }
+    if (inspector.value === "primary" && test?.metadata.primary === "search") inspector.value = pointComponent(test);
     if (selected()>=0 && !hasFit(selected()) && !(st.busy && !fitCurrent)) {
-      const residual=fitCurrent?mapComponent("residual",cell):-1;
+      const residual=fitCurrent && !test?mapComponent("residual",cell):-1;
       const retained=Array.from(inspector.options).find(option=>option.value!=="primary" && !option.disabled);
       inspector.value=hasFit(residual)?String(residual+1):retained?.value ?? "primary";
     }
     const component = selected();
     const key = JSON.stringify([context(), cell, component, $("overlap-inspection").value,
-      identity(fitCurrent ? run : null)]);
+      identity(fitCurrent ? fit : null)]);
     if (!st.busy || renderedPreview !== key) {
       renderedPreview = null;
       for (const id of ["overlap-target", "overlap-simulation", "overlap-residual", "overlap-gain"]) clearCanvas(id);
@@ -583,47 +657,55 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       $("overlap-gain-range").textContent = "";
     }
     $("pats").hidden=true;$("overlap-pats").hidden=false;$("overlap-pattern-control").hidden=selected()<0;
-    if(component<0 && !st.busy) { if(!st.gpuLost)await fallback();return; }
+    const showingPrimary = component < 0 && test?.metadata.primary !== "search";
     if (!fitCurrent) {
       $("overlap-point-status").textContent = pendingRun ? "Awaiting fit" : run?.completed[cell] ? "Context changed" : "Uncomputed";
-      if(!st.busy && !st.gpuLost && primaryVisible(cell))await fallback();return;
+      if (!st.busy && !st.gpuLost && (showingPrimary || primaryVisible(cell))) await fallback();
+      return;
     }
-    const k = run.k, get = key => run.arrays[key]?.values;
+    const k = fit.k, get = key => fit.arrays[key]?.values;
     for (let j=0; j<k; j++) {
-      const slot=cell*k+j, phase=get("phase")?.[slot], row=document.createElement("tr"), button=document.createElement("button");
+      const slot=rowIndex*k+j, phase=get("phase")?.[slot], row=document.createElement("tr"), button=document.createElement("button");
       button.type="button"; button.textContent=String(j+1); button.setAttribute("aria-pressed",String(j===component));
       button.disabled=!hasFit(j);
       button.addEventListener("click",()=>{if(button.disabled)return;inspector.value=String(j+1);$("overlap-inspection").value="component";redraw();showCell(cell);});
       const rank=get("winner_rank")?.[slot];
       button.title=button.disabled?`No fitted component ${j+1} at this point.`:`Fit ${j+1}: ${rank===0?"original primary source":rank>0?`residual source, candidate rank ${rank}`:"source unavailable"}. The fit map and inspector use the final fitted orientation. The residual-source map uses its discovery orientation.`;
       const first=document.createElement("td"); first.append(button); row.append(first);
-      const fraction=get(weightMetricKey(run))?.[slot];
-      for (const text of [phase>=0 ? run.metadata.phases[phase]?.name || String(phase) : "—", phase>=0 && Number.isFinite(fraction) ? `${(100*fraction).toFixed(1)}%` : "—", phase >= 0 ? value(get("proposal_ncc")?.[slot]) : "—"]) { const td=document.createElement("td");td.textContent=text;td.title=row.children.length===2?METRICS[weightMetricKey(run)].description:row.children.length===3?METRICS.proposal_ncc.description:"Candidate phase assigned to this retained component.";row.append(td); }
+      const fraction=get(weightMetricKey(fit))?.[slot];
+      for (const text of [phase>=0 ? fit.metadata.phases[phase]?.name || String(phase) : "—", phase>=0 && Number.isFinite(fraction) ? `${(100*fraction).toFixed(1)}%` : "—", phase >= 0 ? value(get("proposal_ncc")?.[slot]) : "—"]) { const td=document.createElement("td");td.textContent=text;td.title=row.children.length===2?METRICS[weightMetricKey(fit)].description:row.children.length===3?METRICS.proposal_ncc.description:"Candidate phase assigned to this retained component.";row.append(td); }
       if (button.disabled) row.classList.add("inactive"); table.append(row);
     }
 
-    const stop=get("stop_reason")?.[cell];
-    const residualInMixture=component>=0 && get("winner_rank")?.[cell*k+component]>0 && get("active_count")?.[cell]>=2;
-    $("overlap-point-status").textContent=stageStop(cell) ?? ((STOP[stop] || "Candidate fit")+(residualInMixture && !visible(cell)?" · Hidden by residual map filters":""));
-    for (const [label,key] of [["Mixture NCC","mixture_ncc"],["Residual SSE","sse"],["Incremental ΔSSE","incremental_improvement"],["ΔSSE over single","improvement_over_best_single"],["Condition ratio","relative_gram_condition"],["Active fits","active_count"]]) {
-      const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=key==="active_count"?String(get(key)?.[cell]??"—"):value(get(key)?.[cell]);dt.title=dd.title=key==="active_count"?mapDescription("count",selected(),run):METRICS[key]?.description||MAPS.count.description;$("overlap-facts").append(dt,dd);
+    const stop=get("stop_reason")?.[rowIndex];
+    const residualInMixture=component>=0 && get("winner_rank")?.[rowIndex*k+component]>0 && get("active_count")?.[rowIndex]>=2;
+    const hidden = !test && residualInMixture && !visible(cell,component);
+    const fitStatus = stageStop(fit,rowIndex) ?? (STOP[stop] || "Candidate fit");
+    $("overlap-point-status").textContent = test ? `Point test · ${fitStatus}` :
+      fitStatus + (hidden ? " · Hidden by residual map filters" : "");
+    if (showingPrimary && !st.busy) {
+      if (!st.gpuLost) await fallback();
+      return;
     }
-    if(run.metadata.blur_gain && get("retained_order")?.[cell]>0 && get("objective_valid")?.[cell]){
-      const theta=get("blur_gain_theta")?.subarray(cell*7,cell*7+7);
-      for(const [label,v,description] of [["Blur σ",theta?.[0],"Shared fitted Gaussian blur standard deviation in effective fit pixels. The same blur is applied to all component projections before gain and normalization."],["Gain centre / edge",theta?Math.exp(theta[1]):NaN,(run.metadata.fit_model==="contrast_gain_v1" ? "Shared contrast-envelope gain at the elliptical centre divided by the edge. Applied to each blurred, zero-mean simulation; it is not a camera-gain calibration. Edge gain is 1 to remove the arbitrary overall scale." : "Fitted positive gain at the elliptical centre divided by gain at the outer edge. Shared by all components; edge gain is fixed to 1 to remove an unidentifiable overall scale.")]]){
+    for (const [label,key] of [["Mixture NCC","mixture_ncc"],["Residual SSE","sse"],["Incremental ΔSSE","incremental_improvement"],["ΔSSE over single","improvement_over_best_single"],["Condition ratio","relative_gram_condition"],["Active fits","active_count"]]) {
+      const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=key==="active_count"?String(get(key)?.[rowIndex]??"—"):value(get(key)?.[rowIndex]);dt.title=dd.title=key==="active_count"?mapDescription("count",selected(),fit):METRICS[key]?.description||MAPS.count.description;$("overlap-facts").append(dt,dd);
+    }
+    if(fit.metadata.blur_gain && get("retained_order")?.[rowIndex]>0 && get("objective_valid")?.[rowIndex]){
+      const theta=get("blur_gain_theta")?.subarray(rowIndex*7,rowIndex*7+7);
+      for(const [label,v,description] of [["Blur σ",theta?.[0],"Shared fitted Gaussian blur standard deviation in effective fit pixels. The same blur is applied to all component projections before gain and normalization."],["Gain centre / edge",theta?Math.exp(theta[1]):NaN,(fit.metadata.fit_model==="contrast_gain_v1" ? "Shared contrast-envelope gain at the elliptical centre divided by the edge. Applied to each blurred, zero-mean simulation; it is not a camera-gain calibration. Edge gain is 1 to remove the arbitrary overall scale." : "Fitted positive gain at the elliptical centre divided by gain at the outer edge. Shared by all components; edge gain is fixed to 1 to remove an unidentifiable overall scale.")]]){
         const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=label;dd.textContent=value(v);dt.title=dd.title=description;$("overlap-facts").append(dt,dd);
       }
     }
-    if(!(get("retained_order")?.[cell]>0) || st.busy || st.gpuLost)return;
+    if(!(get("retained_order")?.[rowIndex]>0) || st.busy || st.gpuLost)return;
     try {
-      const {blur_gain, blur_gain_optimizer, model, fit_model, gain_domain} = run.metadata;
+      const {blur_gain, blur_gain_optimizer, model, fit_model, gain_domain} = fit.metadata;
       const result = {cells:Uint32Array.of(cell), max_components:k, blur_gain, blur_gain_optimizer, model, fit_model, gain_domain};
       for (const key of ["quaternions","amplitudes","phase","proposal_ncc","proposal_nmi","blur_gain_theta"]) {
-        const field = run.arrays[key];
-        if (field) result[key] = field.values.subarray(cell*field.stride,(cell+1)*field.stride);
+        const field = fit.arrays[key];
+        if (field) result[key] = field.values.subarray(rowIndex*field.stride,(rowIndex+1)*field.stride);
       }
       const images=await st.ze.overlapInspect(cell,result,0,component);
-      if (!active || serial!==inspectSerial || !fresh() || st.cell!==cell) return;
+      if (!active || serial!==inspectSerial || (test ? testedPoint(cell) !== test : !fresh()) || st.cell!==cell) return;
       const [h,w]=images.shape, individual=$("overlap-inspection").value==="component";
       // Native inspection replays the saved nuisance parameters before applying
       // the fitted amplitudes. Display that contribution in the target's units.
@@ -636,7 +718,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       $("overlap-target").title=$("overlap-target-caption").title=individual?"Conditional target: the original prepared pattern minus every other fitted component. This differs from the earlier residual used to discover the selected orientation.":"Original measured pattern after the configured preparation. Shared intensity units with the fitted reconstruction.";
       $("overlap-simulation").title=$("overlap-simulation-caption").title=individual?"Selected component projection multiplied by its fitted amplitude, including shared blur and gain when enabled.":"Sum of every retained fitted component contribution, including shared blur and gain when enabled.";
       $("overlap-residual").title="Final signed residual: original prepared pattern minus the complete fitted reconstruction. Orange and blue show opposite residual signs. Residual search NCC instead refers to the earlier residual used for discovery.";
-      drawGain(cell,w,h);
+      drawGain(fit,rowIndex,w,h);
       for(const id of ["overlap-target","overlap-simulation","overlap-residual"])$(id).closest("figure").title=$(id).title;
       $("overlap-target-caption").textContent=individual?"Conditional target":"Measured";
       $("overlap-simulation-caption").textContent=individual?"Fitted contribution":"Reconstruction";
@@ -656,11 +738,13 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
 
   function exportRun() {
     if (!run?.completedCount) return;
-    const payload=exportPayload(run,fresh(),{...filterState(),component:selected()<0?"primary":selected()+1,primary_ncc_minimum:primaryCutoff(),
+    const component = pointFit?.mapComponent ?? $("overlap-component").value;
+    const payload=exportPayload(run,fresh(),{...filterState(),component:component === "primary" ? component : +component,primary_ncc_minimum:primaryCutoff(),
       residual_ncc_minimum:residualCutoff(),scope:"display_only_all_computed_results_exported"});
     download(run.metadata.scan_name.replace(/\.[^.]+$/,"")+"_overlap.json",JSON.stringify(payload),"application/json");
   }
 
+  $("btn-overlap-test").addEventListener("click",()=>testPoint().catch(error=>{status(error.message,true);log(error.message,true);}));
   $("btn-overlap-run").addEventListener("click",()=>start().catch(error=>{status(error.message,true);log(error.message,true);}));
   $("btn-overlap-primary").addEventListener("click",async()=>{await runPrimary();sync();redraw();});
   $("btn-overlap-settings").addEventListener("click",()=>selectTab("index"));
@@ -698,6 +782,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   $("overlap-inspection").addEventListener("change",()=>showCell(st.cell));
   return {readOptions, restoreOptions, runBatchOverlap, get active(){return active;},get result(){return run;},sync,drawMap,drawLegend,showCell,
     inspectMap(i,cell){
+      clearPointFit();
+      syncComponentChoice($("overlap-component"), run?.k ?? +$("overlap-limit").value);
       const source=mapSource(i);
       const component=source==="residual" && fresh()?mapComponent(source,cell):-1;
       $("overlap-component").value=source==="residual"?(component>=0?String(component+1):"primary"):source;

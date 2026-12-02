@@ -231,6 +231,7 @@
         <section class="panel" data-tab="overlap" role="tabpanel" aria-labelledby="tab-overlap" hidden>
           <div class="row"><button type="button" class="act" id="btn-overlap-primary">Index Primary</button></div>
           <div class="row"><button type="button" class="primary act" id="btn-overlap-run">Run overlap</button></div>
+          <div class="row"><button type="button" class="act" id="btn-overlap-test" disabled>Test Overlap On Point</button></div>
           <div class="fields">
             <label class="field wide"><span>Primary</span><select id="overlap-primary"><option value="stored">Existing results</option><option value="index">Index first</option></select></label>
             <label class="field"><span>Maximum components</span><select id="overlap-limit"><option>2</option><option>3</option><option>4</option></select></label>
@@ -261,7 +262,7 @@
           <p class="readout" id="overlap-readout" role="status"></p>
           <output id="overlap-elapsed" class="readout" hidden></output>
           <div class="fields">
-            <label class="field"><span>Residual map NCC minimum</span><input id="overlap-residual-cutoff" type="number" min="-1" max="1" step="0.01" value="0" title="Inclusive historical NCC of the refined residual-source orientation, before joint fitting or polishing. Filters the First accepted residual component map, independently of computational screening."></label>
+            <label class="field"><span>Fit map NCC minimum</span><input id="overlap-residual-cutoff" type="number" min="-1" max="1" step="0.01" value="0" title="Minimum source NCC for every numbered fit map and the First accepted residual component map. Uses the score after refinement against the original search target, before joint fitting. Display only."></label>
             <label class="field wide"><span>Inspect</span><select id="overlap-component" title="Inspect the original primary or a component in the final fit."><option value="primary">Original primary</option><option value="1">Fit component 1</option><option value="2">Fit component 2</option></select></label>
           </div>
           <div class="fields overlap-filter">
