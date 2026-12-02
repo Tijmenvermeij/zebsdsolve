@@ -23,6 +23,18 @@ fn numbers(w: *std.Io.Writer, data: anytype) !void {
     try w.writeByte(']');
 }
 
+fn resultNumbers(w: *std.Io.Writer, data: anytype, region: engine.IndexRegion, n: usize, outside: @TypeOf(data[0])) !void {
+    try w.writeByte('[');
+    for (data, 0..) |number, i| {
+        if (i != 0) try w.writeByte(',');
+        const v = if (region.contains(i % n)) number else outside;
+        if (@typeInfo(@TypeOf(v)) == .float and !std.math.isFinite(v)) {
+            try w.writeAll("null");
+        } else try value(w, v);
+    }
+    try w.writeByte(']');
+}
+
 fn quat(q: anytype, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
     const raw: rot.Quat = .{ q[0], q[1], q[2], q[3] };
     return if (transform) |t| rot.qstd(rot.qmul(rot.qconj(crystal), rot.qmul(raw, rot.qconj(t)))) else raw;
@@ -38,10 +50,11 @@ pub fn snapshotOxford(e: *engine.Engine, transform: ?rot.Quat) ![]u8 {
 
 fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 {
     const info = try e.info();
-    if (!e.res.context_consistent) return error.MixedIndexingContextsReindexScan;
+    if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     const context = e.res.context orelse return error.NoIndexedResults;
     if (context.phase_generation != e.phase_generation) return error.PhasesChangedReindexScan;
     const geometry = context.geometry;
+    const region = engine.IndexRegion.init(info.cols, info.rows, context.settings);
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
     var transform = requested;
@@ -156,29 +169,30 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     try w.writeAll("],\"results\":{\"quaternions\":[");
     const n = e.res.phase.len;
     for (0..n) |i| {
-        const q = if (e.res.phase[i] >= 0) quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
+        const indexed = region.contains(i) and e.res.phase[i] >= 0;
+        const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
         for (q, 0..) |x, k| {
             if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, if (e.res.phase[i] >= 0) x else 0);
+            try value(w, if (indexed) x else 0);
         }
     }
     try w.writeAll("],\"euler\":[");
     for (0..n) |i| {
-        const b = if (e.res.phase[i] >= 0) rot.toBunge(quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])])) else .{ 0.0, 0.0, 0.0 };
+        const b = if (region.contains(i) and e.res.phase[i] >= 0) rot.toBunge(quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])])) else .{ 0.0, 0.0, 0.0 };
         for (b, 0..) |x, k| {
             if (i != 0 or k != 0) try w.writeByte(',');
             try value(w, x);
         }
     }
     try w.writeAll("],\"phase\":");
-    try numbers(w, e.res.phase);
+    try resultNumbers(w, e.res.phase, region, n, -1);
     inline for (.{ "ncc", "nmi", "z", "sweep" }) |field| {
         try w.print(",\"{s}\":", .{field});
-        try numbers(w, @field(e.res, field));
+        try resultNumbers(w, @field(e.res, field), region, n, if (comptime std.mem.eql(u8, field, "sweep")) -1 else 0);
     }
     try w.print("}},\"candidates\":{{\"phase_count\":{d},\"quaternions\":[", .{e.res.candidate_phases});
     for (e.res.candidate_sweep, 0..) |sw, i| {
-        const q = if (sw >= 0) quat(e.res.candidates[i].q, transform, crystal[i / n]) else .{ 0.0, 0.0, 0.0, 0.0 };
+        const q = if (sw >= 0 and region.contains(i % n)) quat(e.res.candidates[i].q, transform, crystal[i / n]) else .{ 0.0, 0.0, 0.0, 0.0 };
         for (q, 0..) |x, k| {
             if (i != 0 or k != 0) try w.writeByte(',');
             try value(w, x);
@@ -186,7 +200,7 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     }
     try w.writeAll("],\"euler\":[");
     for (e.res.candidate_sweep, 0..) |sw, i| {
-        const b = if (sw >= 0) rot.toBunge(quat(e.res.candidates[i].q, transform, crystal[i / n])) else .{ 0.0, 0.0, 0.0 };
+        const b = if (sw >= 0 and region.contains(i % n)) rot.toBunge(quat(e.res.candidates[i].q, transform, crystal[i / n])) else .{ 0.0, 0.0, 0.0 };
         for (b, 0..) |x, k| {
             if (i != 0 or k != 0) try w.writeByte(',');
             try value(w, x);
@@ -197,13 +211,13 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
         try w.print(",\"{s}\":[", .{field});
         for (e.res.candidate_sweep, 0..) |sw, i| {
             if (i != 0) try w.writeByte(',');
-            const x: f32 = if (sw >= 0) @field(e.res.candidates[i], field) else 0;
+            const x: f32 = if (sw >= 0 and region.contains(i % n)) @field(e.res.candidates[i], field) else 0;
             try value(w, if (std.math.isFinite(x)) x else 0);
         }
         try w.writeByte(']');
     }
     try w.writeAll(",\"sweep\":");
-    try numbers(w, e.res.candidate_sweep);
+    try resultNumbers(w, e.res.candidate_sweep, region, n, -1);
     try w.writeAll("}}");
     return out.toOwnedSlice();
 }

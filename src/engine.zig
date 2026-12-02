@@ -468,9 +468,31 @@ pub fn sameExportContext(a: ExportContext, b: ExportContext) bool {
     return std.meta.eql(x, y) and std.meta.eql(a.geometry, b.geometry) and @import("oxford.zig").Calibration.eql(a.calibration, b.calibration) and a.phase_generation == b.phase_generation and std.meta.eql(a.scan_signs, b.scan_signs);
 }
 
+pub const IndexRegion = struct {
+    cols: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+
+    pub fn init(cols: u32, rows: u32, settings: Settings) IndexRegion {
+        if (settings.roi_w == 0 or settings.roi_h == 0) return .{ .cols = cols, .x = 0, .y = 0, .w = cols, .h = rows };
+        const x = @min(settings.roi_x, cols - 1);
+        const y = @min(settings.roi_y, rows - 1);
+        return .{ .cols = cols, .x = x, .y = y, .w = @min(settings.roi_w, cols - x), .h = @min(settings.roi_h, rows - y) };
+    }
+
+    pub fn contains(self: IndexRegion, cell: usize) bool {
+        const col = cell % self.cols;
+        const row = cell / self.cols;
+        return col >= self.x and col < self.x + self.w and row >= self.y and row < self.y + self.h;
+    }
+};
+
 pub const Results = struct {
     context: ?ExportContext = null,
     context_consistent: bool = true,
+    last_run_consistent: bool = true,
     /// Phase-major, best stored candidate per phase; no within-phase peak search.
     candidates: []Record = &.{},
     candidate_sweep: []i32 = &.{},
@@ -503,6 +525,7 @@ pub const Results = struct {
     fn clear(self: *Results) void {
         self.context = null;
         self.context_consistent = true;
+        self.last_run_consistent = true;
         @memset(self.candidate_sweep, -1);
         @memset(self.quat, 0);
         @memset(self.ncc, 0);
@@ -2446,20 +2469,10 @@ pub const Engine = struct {
     /// The cells of the region of interest (the whole map when it is empty), row-major.
     pub fn regionCells(self: *Engine) ![]u64 {
         const i = try self.info();
-        const s = &self.set;
-        var x0: u32 = 0;
-        var y0: u32 = 0;
-        var w: u32 = i.cols;
-        var h: u32 = i.rows;
-        if (s.roi_w != 0 and s.roi_h != 0) {
-            x0 = @min(s.roi_x, i.cols - 1);
-            y0 = @min(s.roi_y, i.rows - 1);
-            w = @min(s.roi_w, i.cols - x0);
-            h = @min(s.roi_h, i.rows - y0);
-        }
-        const cells = try self.gpa.alloc(u64, @as(usize, w) * h);
-        for (0..h) |r| for (0..w) |c| {
-            cells[r * w + c] = @as(u64, y0 + r) * i.cols + x0 + c;
+        const region = IndexRegion.init(i.cols, i.rows, self.set);
+        const cells = try self.gpa.alloc(u64, @as(usize, region.w) * region.h);
+        for (0..region.h) |r| for (0..region.w) |c| {
+            cells[r * region.w + c] = @as(u64, region.y + r) * i.cols + region.x + c;
         };
         return cells;
     }
@@ -2467,16 +2480,13 @@ pub const Engine = struct {
     pub fn indexBegin(self: *Engine) !void {
         if (self.phases.items.len == 0) return error.NoPhases;
         try self.res.prepareCandidates(self.gpa, self.phases.items.len);
+        const i = try self.info();
+        const region = IndexRegion.init(i.cols, i.rows, self.set);
         const cells = try self.regionCells();
-        const included = self.gpa.alloc(bool, self.res.phase.len) catch |err| {
-            self.gpa.free(cells);
-            return err;
-        };
-        defer self.gpa.free(included);
-        @memset(included, false);
-        for (cells) |cell| included[@intCast(cell)] = true;
+        errdefer self.gpa.free(cells);
+        if (self.set.nlpar) try self.orderInBlocks(cells);
         var outside = false;
-        for (self.res.phase, 0..) |phase, cell| if (phase >= 0 and !included[cell]) {
+        for (self.res.phase, 0..) |phase, cell| if (phase >= 0 and !region.contains(cell)) {
             outside = true;
             break;
         };
@@ -2487,10 +2497,10 @@ pub const Engine = struct {
             if (!sameExportContext(old, context)) self.res.context_consistent = false;
         }
         self.res.context = context;
+        self.res.last_run_consistent = true;
         self.gpa.free(self.index_cells);
         self.index_cells = cells;
         self.nl_report = if (self.set.nlpar) .wanted else .off;
-        if (self.set.nlpar) try self.orderInBlocks(cells);
         self.index_done = 0;
         self.index_region = cells.len;
         self.index_sweep = 0;
@@ -2500,6 +2510,8 @@ pub const Engine = struct {
             for (0..self.res.candidate_phases) |p| self.res.candidate_sweep[p * self.res.phase.len + @as(usize, @intCast(c))] = -1;
             self.res.phase[@intCast(c)] = -1;
             self.res.sweep[@intCast(c)] = -1;
+            self.res.ncc[@intCast(c)] = 0;
+            self.res.nmi[@intCast(c)] = 0;
             self.res.z[@intCast(c)] = 0;
         }
     }
@@ -2596,7 +2608,10 @@ pub const Engine = struct {
         const left = self.index_cells.len - self.index_done;
         if (left == 0 or self.cancel) return 0;
         if (self.res.context) |context| {
-            if (!sameExportContext(context, self.exportContext())) self.res.context_consistent = false;
+            if (!sameExportContext(context, self.exportContext())) {
+                self.res.context_consistent = false;
+                self.res.last_run_consistent = false;
+            }
         }
         // A few batches a call, about 4096 patterns, two at a time in flight (indexBatches); a
         // call ends with nothing in flight, so whatever comes between calls finds the device
