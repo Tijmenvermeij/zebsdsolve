@@ -149,7 +149,7 @@ try {
   assert.deepEqual(held,{patterns:0,indexes:0,live:true},'No preview or on-spot work may precede stored overview delivery');
   console.error("preview: P6 opening, awaiting stored quality");
   const first = await evaluate(`
-    await waitPreview(()=>document.getElementById('map-legend').textContent==='Band contrast' && !document.getElementById('btn-overview').disabled && previewCalls.patterns.length>0);
+    await waitPreview(()=>document.getElementById('map-legend').textContent==='Band contrast' && !document.querySelector('#map-kind [data-kind=contrast]').disabled && previewCalls.patterns.length>0);
     await ze._queue;
     const before = ze.stats();await new Promise(r=>setTimeout(r,250));const idle=ze.stats();
     return {calls:previewCalls,initialBytes:before.fileBytes,idleBytes:idle.fileBytes,live:document.getElementById('pat-live').checked,stage:document.getElementById('pat-stage').value};
@@ -161,11 +161,11 @@ try {
   assert.equal(first.live,true);assert.equal(first.stage,'filtered');
   assert.ok(first.calls.patternStarts.every(p=>p.legend==='Band contrast'),'The stored overview must be drawn before the first pattern request');
   const controls = await evaluate(`
-    const select=document.getElementById('overview-source'), button=document.getElementById('btn-overview');
+    const select=document.querySelector('#map-kind [data-kind=quality]'), button=document.querySelector('#map-kind [data-kind=contrast]');
     const visible=el=>{const r=el.getBoundingClientRect();return !el.hidden && r.width>0 && r.height>0 && r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=document.getElementById('map-well').getBoundingClientRect().top;};
-    return {choices:Array.from(select.options,o=>o.textContent),visible:visible(select)&&visible(button)};
+    return {choices:[select.textContent,button.textContent],visible:visible(select)&&visible(button)};
   `);
-  assert.deepEqual(controls.choices,['Band contrast','Pattern contrast']);assert.ok(controls.visible,'Contrast controls must be visible above the map before calculation');
+  assert.deepEqual(controls.choices,['band contrast','contrast']);assert.ok(controls.visible,'Contrast controls must be visible above the map before calculation');
   assert.equal(first.calls.maps[0].kind,1);assert.equal(first.calls.maps[0].length,415*293);
   assert.equal(first.calls.stored[0].query,true);assert.equal(first.calls.stored[0].bytes,0);
   assert.ok(first.calls.stored[1].bytes>0 && first.calls.stored[1].bytes<=415*293*4+65536);
@@ -184,7 +184,7 @@ try {
   const onSpot = await evaluate(`
     await waitPreview(()=>previewCalls.indexStarts.length>phaseIndexBefore);
     await ze._queue;
-    await waitPreview(()=>document.getElementById('pat-sim-cap').textContent.includes('found now'));
+    await waitPreview(()=>document.getElementById('pat-facts').textContent.includes('on the spot'));
     return {live:document.getElementById('pat-live').checked,phaseCount:ze.phases.length,index:previewCalls.indexStarts[phaseIndexBefore]};
   `);
   assert.equal(onSpot.live,true);assert.equal(onSpot.phaseCount,1);
@@ -210,21 +210,21 @@ try {
   // paint the new map or schedule another batch against the new acquisition.
   console.error("preview: checking explicit contrast and source replacement");
   const cancelled = await evaluate(`
-    window.holdContrast=true;const picker=document.getElementById('overview-source');picker.value='calculated';picker.dispatchEvent(new Event('change'));
+    window.holdContrast=true;const picker=document.querySelector('#map-kind [data-kind=contrast]');picker.click();
     await waitPreview(()=>!!window.releaseContrast);
-    const started = previewCalls.contrast, selector=document.getElementById('overview-source');
-    const choices=Array.from(selector.options,o=>o.textContent);
-    selector.value='stored';selector.dispatchEvent(new Event('change'));
+    const started = previewCalls.contrast, selector=document.querySelector('#map-kind [data-kind=quality]');
+    const choices=[selector.textContent, picker.textContent];
+    selector.click();
     const selected=document.getElementById('map-legend').textContent;
     document.getElementById('btn-example').click();
-    await waitPreview(()=>ze.scan.rows===55 && previewCalls.contrast>started && document.getElementById('btn-overview').textContent==='Calculate pattern contrast');
+    await waitPreview(()=>ze.scan.rows===55 && previewCalls.contrast>started && document.querySelector('#map-kind [data-kind=contrast]').dataset.busy==='0');
     const finished = previewCalls.contrast;
     releaseContrast();await new Promise(r=>setTimeout(r,300));
-    return {started,finished,after:previewCalls.contrast,choices,selected,source:document.getElementById('overview-source').value};
+    return {started,finished,after:previewCalls.contrast,choices,selected,source:document.querySelector('#map-kind [aria-pressed=true]').dataset.kind};
   `);
   assert.equal(cancelled.started,1);assert.ok(cancelled.finished>cancelled.started);assert.equal(cancelled.after,cancelled.finished);
-  assert.deepEqual(cancelled.choices,['Band contrast','Pattern contrast']);assert.equal(cancelled.selected,'Band contrast');
-  assert.equal(cancelled.source,'calculated');
+  assert.deepEqual(cancelled.choices,['band contrast','contrast']);assert.equal(cancelled.selected,'Band contrast');
+  assert.equal(cancelled.source,'contrast');
   console.error("preview: contrast replacement guard passed");
   // A late stored scalar result must also be discarded after a new source opens.
   await evaluate(`window.holdStored=true;window.releaseStored=null;document.getElementById('pat-live').checked=false;`);
@@ -236,11 +236,11 @@ try {
     document.getElementById('btn-example').click();
     await waitPreview(()=>ze.scan.rows===55 && !!window.releaseContrast);
     releaseStored();await new Promise(r=>setTimeout(r,100));
-    const source=document.getElementById('overview-source').value;
-    const before=previewCalls.contrast;document.getElementById('btn-overview').click();releaseContrast();await new Promise(r=>setTimeout(r,300));
-    return {source,before,after:previewCalls.contrast,button:document.getElementById('btn-overview').textContent,live:document.getElementById('pat-live').checked};
+    const source=document.querySelector('#map-kind [aria-pressed=true]').dataset.kind;
+    const before=previewCalls.contrast;document.querySelector('#map-kind [data-kind=contrast]').click();releaseContrast();await new Promise(r=>setTimeout(r,300));
+    return {source,before,after:previewCalls.contrast,busy:document.querySelector('#map-kind [data-kind=contrast]').dataset.busy,live:document.getElementById('pat-live').checked};
   `);
-  assert.equal(stale.source,'calculated');assert.equal(stale.after,stale.before);assert.equal(stale.button,'Calculate pattern contrast');
+  assert.equal(stale.source,'contrast');assert.equal(stale.after,stale.before);assert.equal(stale.busy,'0');
   assert.equal(stale.live,false,'An explicit on-spot opt-out persists across scan changes');
   console.log(JSON.stringify({first,onSpot,average,cancelled,stale}));
   console.log('Stored overview browser checks passed: bounded scalar IO for stored quality, automatic fallback, explicit calculation, source switching, stop and stale callback guards.');

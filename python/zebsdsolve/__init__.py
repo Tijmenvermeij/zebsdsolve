@@ -28,7 +28,7 @@ import numpy as np
 
 from . import _native as _n
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 _lib = None
 _wgpu = None
@@ -37,7 +37,7 @@ LAUE = {1: "-1", 2: "2/m", 3: "mmm", 4: "4/m", 5: "4/mmm", 6: "-3", 7: "-3m", 8:
 # What the geometry's plane of source points is (`fit_plane`).
 PLANE_KINDS = ("none", "affine", "projective")
 PLANE_MODELS = ("centre", "line", "affine", "projective")
-METHODS = ("spherical", "dictionary", "pca")
+METHODS = ("spherical", "dictionary", "pca", "hybrid")
 MAPS = {"ipf_x": 0, "ipf_y": 1, "ipf_z": 2, "ncc": 3, "nmi": 4, "phase": 5, "z": 6, "sweep": 7}
 
 
@@ -247,9 +247,15 @@ class Solver:
         and phase; `toy_spread_deg` rotates every cell a little within its grain; `toy_blank` is
         the share of cells holding no crystal. The detector: patterns of `toy_height` ×
         `toy_width` pixels, `toy_contrast` of whose intensity is the simulation and the rest a
-        background (flat, or a hump of `toy_background_sigma` × the width). The counting: a
-        Poisson draw per pixel at a mean of `toy_counts` electrons (0: no noise), from
-        `toy_noise_seed` (0: from `toy_seed`), so one microstructure can be counted many times."""
+        background (flat, or a hump of `toy_background_sigma` × the width); `toy_spot`, the
+        beam's spot (a disc of that diameter in cells: a cell near a boundary records every grain
+        it covers, by its share); `toy_brightness_spread`, a brightness per cell. The counting: a
+        Poisson draw per pixel at a mean of `toy_counts` electrons (0: none). The camera: the
+        light spread by a Gaussian of `toy_psf` pixels, then `toy_bias` + `toy_gain` × light + a
+        row offset of `toy_row_noise` (fresh for every row of every pattern) + read noise of
+        `toy_read_noise`, rounded and clipped to `toy_bits` when set (stored as uint8 or uint16).
+        All of the noise comes from `toy_noise_seed` (0: from `toy_seed`), so one microstructure
+        can be recorded many times."""
         if settings:
             self.configure(**settings)
         st = self.settings
@@ -316,12 +322,15 @@ class Solver:
         """One pattern as float32 (h, w), at the reduced size (the `binning` setting) or (`full`)
         the stored one. `processed`: True, as it is indexed (averaged with its neighbours when
         `nlpar` is on, then filtered); False, as it is stored; "averaged", averaged with its
-        neighbours and not filtered; "background", not the cell's pattern but the static
-        background subtracted from every pattern (an error when `static_background` subtracts
-        none)."""
+        neighbours and not filtered (in stored levels: with `anscombe` on, by the transform's exact
+        unbiased inverse); "background", not the cell's pattern but the static background
+        subtracted from every pattern (an error when `static_background` subtracts none);
+        "noise", not a pattern but each detector pixel's noise against the line the last
+        `fit_noise` measured (1: as the line says; 0: not measured); "weights", not a pattern but
+        each pixel's weight from the noise (`noise_weights`; 1 everywhere when there are none)."""
         h, w = self.shape(full)
         out = np.empty(h * w, np.float32)
-        stage = {"averaged": 2, "background": 3}.get(processed, None) if isinstance(processed, str) else None
+        stage = {"averaged": 2, "background": 3, "noise": 4, "weights": 5}.get(processed, None) if isinstance(processed, str) else None
         if stage is None:
             stage = int(bool(processed))
         self._check(self._lib.ze_pattern(self._e, int(cell), stage, int(full), _ptr(out, _n.f32p), out.size), "pattern")
@@ -355,6 +364,20 @@ class Solver:
         """Angular width of one stored detector pixel as the master filters take it, degrees:
         the `pixel_angle_deg` setting, or the pixel at the pattern centre when that is 0."""
         return float(self._lib.ze_pixel_angle(self._e))
+
+    def smoothing(self):
+        """How the first phase's master is smoothed against aliasing, for the patterns as
+        refinement compares them (settings `master_antialias`, `master_smooth`): a dict of
+        k_near, k_far, the master pixels across a detector pixel's footprint nearest the
+        pattern centre and farthest from it; sigma_near, sigma_far, the Gaussian's sigma each
+        reads there (master pixels: the k × k box's spread less a master pixel's own, with the
+        extra smoothing); levels, how many smoothings a factor √2 apart the master is kept at
+        (each pixel reads the nearest); side, the master's. None without a scan or a phase."""
+        r = _n.Smoothing()
+        if self._check(self._lib.ze_smoothing(self._e, ctypes.byref(r)), "smoothing") == 1:
+            return None
+        return {"k_near": r.k_near, "k_far": r.k_far, "sigma_near": r.sigma_near, "sigma_far": r.sigma_far,
+                "levels": r.levels, "side": r.side, "steps": (r.lo, r.hi, r.stride)}
 
     def pattern_stats(self, cells=None):
         """(mean, standard deviation) of the stored patterns of the given map cells (all of them
@@ -442,6 +465,62 @@ class Solver:
             "n_patterns": r.n_patterns, "n_candidates": r.n_candidates, "levels": r.levels, "at_border": bool(r.at_border),
         }
 
+    @staticmethod
+    def _noise_dict(r, curve):
+        return {
+            "a": r.a, "b": r.b, "row_sd": r.row_sd, "col_sd": r.col_sd, "row_excess": r.row_excess, "col_excess": r.col_excess,
+            "corr_x": r.corr_x, "corr_y": r.corr_y, "range": (r.lo, r.hi), "quads": r.quads, "used": r.used,
+            "curve": curve.reshape(-1, 3),
+        }
+
+    def fit_noise(self):
+        """Measure the detector's noise from the scan: quads of patterns, three side by side along a
+        map row and the middle's neighbour in the next row (settings `noise_quads`, on a lattice
+        over the map), the more alike half, every stored pixel; and, once the scan is indexed
+        with more than one phase, each phase's from quads of four cells indexed as it. The line
+        variance = a × mean + b (stored levels) is what the generalized Anscombe transform
+        (`anscombe`) works with while the settings `noise_a` and `noise_b` are 0 (the transform
+        fits it on first need). Returns `noise()`."""
+        r = _n.NoiseReport()
+        self._check(self._lib.ze_fit_noise(self._e, ctypes.byref(r)), "fit_noise")
+        return self.noise()
+
+    def noise(self):
+        """The detector's noise as last fitted (None before a fit): a dict of a, b; row_sd and
+        col_sd, the offset each row (column) of a pattern shares beyond what its pixels' noise
+        gives; row_excess, col_excess, how many times more the rows' (columns') means vary than
+        independent pixels would make them; corr_x, corr_y, the noise's correlation with the next
+        pixel along a row (column); range, the means the line was fitted over; quads, used;
+        curve (bins, 3): mean, variance, pixels per bin; phases, a list of the same for each
+        phase measured on its own cells (with its index, "phase"). pattern(cell, "noise")
+        gives each detector pixel's noise against the scan's line."""
+        r = _n.NoiseReport()
+        if self._check(self._lib.ze_noise_report(self._e, ctypes.byref(r)), "noise") == 1:
+            return None
+        n = self._lib.ze_noise_curve(self._e, None, 0)
+        curve = np.empty(n, np.float32)
+        self._lib.ze_noise_curve(self._e, _ptr(curve, _n.f32p), n)
+        out = self._noise_dict(r, curve)
+        out["phases"] = []
+        for i in range(self._lib.ze_noise_phase_count(self._e)):
+            rp = _n.NoiseReport()
+            c = np.empty(n, np.float32)
+            p = self._lib.ze_noise_phase(self._e, i, ctypes.byref(rp), _ptr(c, _n.f32p), n)
+            out["phases"].append({"phase": int(p), **self._noise_dict(rp, c)})
+        return out
+
+    def background_stats(self):
+        """The static background as averaged (static_background "average"; None otherwise): a
+        dict of taken, the patterns averaged (of cells, the map's); error_ratio, the average's own
+        noise against one pattern's (from the noise model; 0 without one); range, its levels;
+        curve (bins, 3): per bin of its levels, the mean level, the patterns' variance about the
+        average there (signal and noise), and the pixels."""
+        r = _n.BackgroundStats()
+        curve = np.empty(96, np.float32)
+        if self._check(self._lib.ze_background_stats(self._e, ctypes.byref(r), _ptr(curve, _n.f32p), curve.size), "background_stats") == 1:
+            return None
+        return {"taken": r.taken, "cells": r.cells, "error_ratio": r.error_ratio, "range": (r.lo, r.hi), "curve": curve[:3 * r.bins].reshape(-1, 3)}
+
     def pc_scores(self):
         """The last search level's votes: (scores[nz, ny, nx], pcx values, pcy values, pcz values)."""
         shape = (ctypes.c_uint32 * 3)()
@@ -526,7 +605,7 @@ class Solver:
         time): rot (the sample's frame against the nominal one: azimuthal, tilt, and the scan
         rotation; radians), sample_tilt_deg (the sample tilt that tilt makes),
         step (the beam's travel for a row and for a column, as a factor on what the steps and
-        the pixel size say), skew (the scan's directions off a right angle, radians)."""
+        the pixel size say; 0 when either is unknown), skew (the scan's directions off a right angle, radians)."""
         r = _n.PlaneResult()
         self._check(self._lib.ze_fit_plane(self._e, ctypes.byref(r)), "fit_plane")
         return self._plane_result(r)
@@ -916,7 +995,8 @@ class Solver:
         H5OINA omits diffraction patterns and inherits the original Oxford
         calibration and native crystal-basis conversion automatically. Explicit
         engine_to_cs1 overrides require frame_provenance.
-        HDF5 exports require the optional h5py dependency.
+        Use .h5ebsd for a kikuchipy scan with patterns and an orix crystal map.
+        EMSphInx H5 and Oxford H5OINA require the optional h5py dependency.
         """
         target = os.path.abspath(path)
         if os.path.exists(target) and any(os.path.exists(source) and os.path.samefile(target, source)
@@ -939,9 +1019,34 @@ class Solver:
                 frame["provenance"] = frame_provenance.strip()
             return write_oxford(path, reference, snapshot, frame["engine_to_cs1"],
                                 frame["provenance"], phase_id_map=phase_id_map)
-        kind = {"ang": 0, "ctf": 1}.get(str(path).rsplit(".", 1)[-1].lower())
+        if suffix == "h5ebsd":
+            from .hdf5_export import _temporary
+
+            n = self._check(self._lib.ze_export_h5ebsd(self._e, None, 0), "export")
+            buf = ctypes.create_string_buffer(n)
+            self._check(self._lib.ze_export_h5ebsd(self._e, buf, n), "export")
+            scan = self.scan
+            cells = scan["rows"] * scan["cols"]
+            pb = self._check(self._lib.ze_export_h5ebsd_patterns(self._e, 0, 1, None, 0), "export")
+            # the patterns after the rest, read about 64 MiB at a time
+            step = min(cells, max(1, (64 << 20) // pb))
+            chunk = ctypes.create_string_buffer(step * pb)
+            temp = _temporary(path)
+            try:
+                with open(temp, "wb") as f:
+                    f.write(buf.raw[:n])
+                    for first in range(0, cells, step):
+                        k = min(step, cells - first)
+                        self._check(self._lib.ze_export_h5ebsd_patterns(self._e, first, k, chunk, k * pb), "export")
+                        f.write(chunk.raw[: k * pb])
+                os.replace(temp, path)
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
+            return
+        kind = {"ang": 0, "ctf": 1}.get(suffix)
         if kind is None:
-            raise Error("export writes .ang, .ctf, .h5 or .h5oina")
+            raise Error("export writes .ang, .ctf, .h5, .h5oina or .h5ebsd")
         n = self._check(self._lib.ze_export(self._e, kind, None, 0), "export")
         buf = ctypes.create_string_buffer(n)
         self._check(self._lib.ze_export(self._e, kind, buf, n), "export")

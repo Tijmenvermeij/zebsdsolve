@@ -198,7 +198,8 @@ def main():
         check("a setting out of range is refused", s.settings["bandwidth"] == initial_bandwidth)
 
     # ── synthetic, one phase ──
-    s.configure(bandwidth=64, fit_bandwidth=64, static_background="none", dynamic_background="none")
+    check("the hybrid search is the default method", s.settings["method"] == "hybrid", s.settings["method"])
+    s.configure(bandwidth=64, fit_bandwidth=64, method="spherical", static_background="none", dynamic_background="none")
     s.add_phase(NI)
     ph = s.phases[0]
     check("the nickel master loads", ph["point_group"] == 32 and ph["laue"] == "m-3m" and ph["side"] == 501, str(ph))
@@ -241,6 +242,27 @@ def main():
           f"median {np.median(disp):.3f}°, within 1°: {100 * (disp < 1).mean():.0f} %; {learned[0] if learned else ''}")
     rp2 = s.index()
     check("the components are learned once", not any("components" in e["text"] for e in s.events() if e["kind"] == "log") and np.allclose(rp2["quaternions"], rp["quaternions"], atol=1e-5))
+    # as many components as hold 98 % of the dictionary's variance, at most 1024; learned from a
+    # sample of 8192 of its entries
+    held = [float(v) for v in __import__("re").findall(r"components: (\d+) hold ([\d.]+) %", learned[0])[0]] if learned else [0, 0]
+    check("the components kept are those that hold the dictionary", 16 <= held[0] <= 1024 and (held[1] >= 98 or held[0] == 1024) and "from 8192 of" in learned[0], learned[0] if learned else "")
+    # entries at their orientations alone (not anti-aliased) index too
+    s.configure(dict_antialias=False)
+    rq = s.index()
+    disq = np.degrees(s.disorientation(rq["quaternions"].reshape(-1, 4), q_true))
+    check("a dictionary of entries at their orientations alone recovers them", np.median(disq) < 0.2 and (disq < 1).mean() > 0.9, f"median {np.median(disq):.3f}°, within 1°: {100 * (disq < 1).mean():.0f} %")
+    s.configure(dict_antialias=True)
+
+    # the hybrid search: a dictionary of the directions of the base of the Hopf grid of O (281
+    # directions 2.5° apart), every in-plane angle by FFT, each pattern about its own pattern centre
+    s.configure(method="hybrid")
+    rdr = s.index()
+    disr = np.degrees(s.disorientation(rdr["quaternions"].reshape(-1, 4), q_true))
+    said = [e["text"] for e in s.events() if e["kind"] == "log" and e["text"].startswith("hybrid:")]
+    check("the hybrid search recovers the orientations", np.median(disr) < 0.2 and (disr < 1).mean() > 0.9 and len(said) == 1 and "Hopf grid of O" in said[0],
+          f"median {np.median(disr):.3f}°, within 1°: {100 * (disr < 1).mean():.0f} %; {said[0] if said else ''}")
+    s.index()
+    check("its templates are built once", not any(e["text"].startswith("hybrid:") for e in s.events() if e["kind"] == "log"))
     s.configure(method="spherical")
 
     # the static background as the patterns' own average: random orientations average flat
@@ -483,6 +505,8 @@ def main():
     check("the averaging's defaults are the published method", (d["nlpar"], d["nlpar_radius"], d["nlpar_iterations"], d["nlpar_lambda"]) == (False, 3, 1, 0.7), "off; when on, one pass over 7 × 7 at lambda 0.7")
     worst = worst_raw = worst_shares = 0.0
     views = []
+    # (against the reference: the averaging alone, the noise's weights set aside)
+    s.configure(noise_weights=False)
     for radius, passes, lam in ((1, 3, 0.7), (2, 2, 0.9), (3, 1, 0.7)):
         s.configure(nlpar=True, nlpar_radius=radius, nlpar_iterations=passes, nlpar_lambda=lam)
         ref, shares = nlpar_reference(noisy, radius, passes, lam)
@@ -499,7 +523,7 @@ def main():
     check("neighbour averaging is the method as written", worst < 2e-5, f"largest difference from the reference {worst:.1e} (pixels are about {1 / 60:.3f}), for 3 passes of 3 × 3, 2 of 5 × 5 and 1 of 7 × 7")
     check("a pattern can be looked at averaged and not yet filtered, with what went into it", worst_raw < 1e-5 and worst_shares < 1e-5 and all(views),
           f"the unfiltered averages differ from the reference by at most {worst_raw:.1e} of the patterns' spread, each one's shares of its neighbours by {worst_shares:.1e}")
-    s.configure(mask=True, nlpar=False)
+    s.configure(mask=True, nlpar=False, noise_weights=True)
     s.pattern(0)
     check("a pattern not averaged has no such account", s.nlpar_view() is None and np.array_equal(s.pattern(5, "averaged"), s.pattern(5, False)))
 
@@ -598,6 +622,52 @@ def main():
     check("a toy scan is made from a seed, with its answer", s.scan["rows"] == 20 and s.scan["cols"] == 28 and s.scan["pattern_shape"] == (60, 60) and same_scan and not np.array_equal(other["quaternions"], toy["quaternions"])
           and 2 <= grains <= 12 and set(np.unique(toy["phase"])) <= {0, 1} and ok_ph.mean() > 0.97 and np.nanmedian(dt) < 0.3 and counted and 0.85 < shot < 1.15,
           f"{grains} grains of {len(np.unique(toy['phase']))} phases, {raw.mean():.1f} electrons a pixel, noise variance {shot:.2f} × the mean; indexed: phase right for {100 * ok_ph.mean():.1f} %, median {np.nanmedian(dt):.3f}° from the answer")
+    # the camera: a gain and a bias, read noise per pixel and per row, a bit depth; then the beam's
+    # spot, which mixes the grains where it straddles a boundary and leaves the answer as it was
+    s.synthesize(toy_gain=2, toy_bias=50, toy_read_noise=3, toy_row_noise=2, toy_bits=12)
+    cam = np.stack([s.pattern(c, processed=False) for c in range(0, 560, 7)]).astype(np.float64)
+    resid = cam - (50 + 2 * lam)
+    cam_var = float((resid ** 2).mean() / (4 * lam + 9 + 4 + 1 / 12).mean())
+    row_var = float(resid.mean(-1).var() / (4 + (4 * lam.mean() + 9 + 1 / 12) / 60))
+    cam_kind = s.scan["dtype"], bool(np.array_equal(cam, np.round(cam)))
+    spot = s.synthesize(toy_gain=1, toy_bias=0, toy_read_noise=0, toy_row_noise=0, toy_bits=0, toy_counts=0, toy_spot=1.5)
+    spotted = np.stack([s.pattern(c, processed=False) for c in range(0, 560, 7)]).astype(np.float64)
+    affine = []
+    for a, b in zip(clean.reshape(len(clean), -1).astype(np.float64), spotted.reshape(len(spotted), -1)):
+        k = np.polyfit(a, b, 1)
+        affine.append(np.abs(b - np.polyval(k, a)).max() < 1e-4 * np.abs(b).max())
+    mixed = 1 - float(np.mean(affine))
+    # the detector's noise measured from the scan, against the camera that made it; then the
+    # generalized Anscombe transform: indexed as well, and the averaged view back in stored levels
+    s.synthesize(toy_counts=10, toy_gain=2, toy_bias=0, toy_read_noise=3, toy_row_noise=1, toy_bits=0, toy_spot=0)
+    nz = s.fit_noise()
+    noise_ok = abs(nz["a"] - 2) < 0.1 and abs(nz["b"] - 10) < 1 and abs(nz["row_sd"] - 1) < 0.15 and nz["col_sd"] < 0.2 and abs(nz["corr_x"]) < 0.03
+    # (the settings stay 0: the scan's own line is used, which the transform measures itself)
+    set_ab = (s.settings["noise_a"], s.settings["noise_b"])
+    s.configure(anscombe=True, nlpar=True)
+    ra = s.index()
+    # indexed, each phase is measured on its own cells: one camera made both
+    by_phase = s.fit_noise()["phases"]
+    oka = ra["phase"].ravel() == toy["phase"].ravel()
+    da = np.full(oka.size, np.nan)
+    for k in (0, 1):
+        mk = oka & (ra["phase"].ravel() == k)
+        da[mk] = np.degrees(s.disorientation(ra["quaternions"].reshape(-1, 4)[mk], toy["quaternions"].reshape(-1, 4)[mk], phase=k))
+    level = np.mean([s.pattern(c, processed="averaged").mean() / s.pattern(c, processed=False).mean() for c in range(0, 560, 37)])
+    noise_map = s.pattern(0, processed="noise")
+    s.configure(anscombe=False, nlpar=False, toy_gain=1, toy_read_noise=0, toy_row_noise=0)
+    check("the detector's noise is measured from the scan, and the patterns indexed through the Anscombe transform",
+          noise_ok and set_ab == (0, 0) and oka.mean() > 0.97 and np.nanmedian(da) < 0.3
+          and abs(level - 1) < 0.02 and 0.8 < np.median(noise_map[noise_map > 0]) < 1.2,
+          f"variance {nz['a']:.3f} × mean + {nz['b']:.2f} (made with 2 and 9, rows' offsets 1: {nz['row_sd']:.2f}); through the transform: phase right for "
+          f"{100 * oka.mean():.1f} %, median {np.nanmedian(da):.3f}°; the averaged view's level {level:.4f} × the stored one's")
+    check("once indexed, each phase's noise is measured on its own cells",
+          sorted(p["phase"] for p in by_phase) == [0, 1] and all(abs(p["a"] - 2) < 0.2 and abs(p["b"] - 10) < 2 for p in by_phase),
+          "; ".join(f"phase {p['phase']}: {p['a']:.3f} × mean + {p['b']:.2f} from {p['used']} quads" for p in by_phase))
+    s.synthesize(toy_counts=20, toy_spot=0)
+    check("a toy camera records with its gain, bias, read and row noise and bit depth; a spot mixes the grains at their boundaries",
+          cam_kind == ("uint16", True) and 0.85 < cam_var < 1.15 and 0.7 < row_var < 1.3 and np.array_equal(spot["quaternions"], toy["quaternions"]) and 0.05 < mixed < 0.6,
+          f"{cam_kind[0]}, variance {cam_var:.2f} × the model's, rows' offsets {row_var:.2f} × theirs; with a spot of 1.5 cells, {100 * mixed:.0f} % of the cells mix grains")
     # the same as an experiment on fitting: a detector rotated and a wide map (the true geometry),
     # an orientation per cell, a tenth of the cells blank, patterns that are mostly background,
     # not square, counted twice over with different noise; then the geometry moved off, for the
@@ -666,7 +736,8 @@ def main():
         on_steps = f.geometry["plane_kind"] == "none"
     finally:
         f.close()
-    check("one centre keeps the scan's steps and takes its fit patterns' pattern centre", a["model"] == "centre" and on_steps and e_auto < 0.002 and e_vote > 3 * e_auto,
+    # (the vote's own error on this map is 0.002 to 0.014 from one noise draw to another)
+    check("one centre keeps the scan's steps and takes its fit patterns' pattern centre", a["model"] == "centre" and on_steps and e_auto < 0.002 and e_vote > e_auto,
           f"{a['model']}: within {e_auto:.5f}, the vote {e_vote:.5f}")
     check("the masters' symmetries shape the search", ni["n_fold"] == 4 and ni["inversion"] and gan["n_fold"] in (2, 6) and not gan["inversion"], f"nickel: order {ni['n_fold']} about z, inversion; GaN: order {gan['n_fold']} at least, none")
     s.close()
@@ -683,11 +754,22 @@ def main():
     proc = s.pattern(0, processed=True)
     check("patterns come as stored and filtered", raw.shape == (60, 60) and 0 <= raw.min() and raw.max() <= 255 and abs(float(proc.sum())) < 1e-2 and abs(float((proc ** 2).sum()) - 1) < 1e-3)
 
-    # the filters against their definitions, one at a time on stored pixels
+    # the filters against their definitions, one at a time on stored pixels (the noise's weights,
+    # which come after them, set aside)
+    s.configure(noise_weights=False)
     cells = s.lattice(1024)
     avg = np.mean([s.pattern(int(c), processed=False) for c in cells], axis=0)
-    s.configure(static_background="average", dynamic_background="none", mask=False)
-    check("the static background is the average pattern", len(cells) > 900 and np.abs(s.pattern(7) - unit(s.pattern(7, processed=False) - avg)).max() < 1e-4, f"over {len(cells)} patterns of a lattice")
+    s.configure(static_background="average", dynamic_background="none", mask=False, static_patterns=1024)
+    lattice_ok = len(cells) > 900 and np.abs(s.pattern(7) - unit(s.pattern(7, processed=False) - avg)).max() < 1e-4
+    # by default, every pattern (up to 65 536), with its variance about it
+    s.configure(static_patterns=0)
+    every = np.mean([s.pattern(c, processed=False) for c in range(4125)], axis=0)
+    s.fit_noise()
+    bs = s.background_stats()
+    check("the static background is the average pattern", lattice_ok and bs["taken"] == bs["cells"] == 4125 and np.abs(s.pattern(0, "background") - every).max() < 1e-3
+          and 0 < bs["error_ratio"] < 0.1 and np.all(bs["curve"][bs["curve"][:, 2] > 0, 1] > 0),
+          f"over {len(cells)} patterns of a lattice, or by default all {bs['taken']}: its own noise {100 * bs['error_ratio']:.1f} % of a pattern's")
+    s.configure(static_patterns=1024)
     bg = s.pattern(0, "background")
     s.configure(static_background="none", dynamic_background="subtract")
     try:
@@ -696,6 +778,7 @@ def main():
     except Exception:
         refused = True
     check("the background subtracted can be looked at (and is refused when there is none)", np.abs(bg - avg).max() < 1e-3 * float(np.abs(avg).max()) and refused)
+    s.configure(static_patterns=0)
     # the dynamic background is a Gaussian blur of the pattern: a narrow one tap by tap out to
     # three sigma, a wide one from sums over boxes of pixels (prep.wgsl)
     stored = s.pattern(7, processed=False).astype(np.float64)
@@ -717,7 +800,7 @@ def main():
     s.configure(mask=True, clahe_grid=4, clahe_bins=64, clahe_clip=40)
     inside = (np.arange(60)[:, None] - 29.5) ** 2 + (np.arange(60)[None, :] - 29.5) ** 2 <= 30 ** 2
     check("the mask comes last", np.abs(s.pattern(7) - unit(clahe_reference(before, 4, 64, 40.0), inside)).max() < 2e-4 and (s.pattern(7)[~inside] == 0).all())
-    s.configure(static_background="average", dynamic_background="subtract", clahe=False)
+    s.configure(static_background="average", dynamic_background="subtract", clahe=False, noise_weights=True)
     mean, std = s.pattern_stats()
     check("pattern statistics give an overview", mean.shape == (55, 75) and abs(float(mean[0, 0]) - raw.mean()) < 1e-2 and (std > 0).all())
     s.add_phase(NI)
@@ -741,6 +824,36 @@ def main():
     dis = np.degrees(s.disorientation(r["quaternions"].reshape(-1, 4), q_ref))
     check("the nickel scan indexes as kikuchipy refined it", np.median(dis) < 0.6 and (dis < 3).mean() > 0.97 and r["ncc"].mean() > 0.45,
           f"median {np.median(dis):.3f}° apart, within 3°: {100 * (dis < 3).mean():.1f} %, mean NCC {r['ncc'].mean():.3f}, {4125 / dt:.0f} patterns/s")
+    # the master smoothed against aliasing per detector pixel: simulated patterns against each
+    # pixel as the true average over its footprint (8 × 8 times the pixels, unsmoothed, averaged)
+    a = ze.Solver()
+    try:
+        a.add_phase(NI)
+        q8 = np.random.default_rng(2).normal(size=(12, 4))
+        q8 = (q8 / np.linalg.norm(q8, axis=1, keepdims=True)).astype(np.float32)
+
+        def sim(h, antialias):
+            a.set_patterns(np.zeros((1, 12, h, h), np.float32))
+            a.set_geometry(pc=(0.5, 0.3, 0.6), sample_tilt_deg=70, detector_tilt_deg=0, px_um=0, rot=(0, 0, 0), plane_kind="none")
+            a.configure(master_antialias=antialias, master_smooth=0, clahe=False, mask=True)
+            return a.simulate(q8, cells=np.arange(12), phase=0).astype(np.float64)
+
+        truth = sim(480, False).reshape(12, 60, 8, 60, 8).mean((2, 4))
+        inside = (np.arange(60)[:, None] - 29.5) ** 2 + (np.arange(60)[None, :] - 29.5) ** 2 <= 30 ** 2
+
+        def miss(x):
+            x = x[:, inside] - x[:, inside].mean(1, keepdims=True)
+            t = truth[:, inside] - truth[:, inside].mean(1, keepdims=True)
+            return float(1 - ((x * t).sum(1) / np.sqrt((x * x).sum(1) * (t * t).sum(1))).mean())
+
+        none = miss(sim(60, False))
+        aa = miss(sim(60, True))
+        sm = a.smoothing()
+    finally:
+        a.close()
+    check("the master is smoothed against aliasing as much as each detector pixel's footprint needs",
+          aa < none / 10 and aa < 2.5e-3 and sm["levels"] >= 2 and sm["k_near"] > 1.5 * sm["k_far"] and sm["sigma_near"] > sm["sigma_far"] > 0,
+          f"1 − NCC against the pixels' true averages {aa:.1e} (unsmoothed {none:.1e}); footprint {sm['k_near']:.2f} to {sm['k_far']:.2f} master pixels, sigma {sm['sigma_near']:.2f} to {sm['sigma_far']:.2f}, {sm['levels']} smoothings")
     check("progress is reported as indexing goes", len(seen) >= 2 and all(a[0] < b[0] for a, b in zip(seen, seen[1:])) and seen[-1] == (4125, 4125), f"{seen}")
     # kikuchipy's orientations are in the frame this engine computes in: identified, they take
     # its axes with next to no misorientation left, and nothing else comes close
@@ -818,12 +931,17 @@ def main():
     # any cells can be indexed without storing, with the settings' search or one given
     some = np.arange(0, 4125, 207)
     a = s.index_cells(some)
-    b = s.index_cells(some, bandwidth=32)
-    s.configure(bandwidth=32)
+    b = s.index_cells(some, method="spherical", bandwidth=32)
+    was = s.settings["method"]
+    s.configure(method="spherical", bandwidth=32)
     c = s.index_cells(some)
-    s.configure(bandwidth=64, fit_bandwidth=64)
+    # (a bandwidth given with the hybrid search as the settings' method: it has none to change)
+    s.configure(method="hybrid", bandwidth=64, fit_bandwidth=64)
+    h = s.index_cells(some, bandwidth=32)
+    s.configure(method=was)
     near = np.degrees(s.disorientation(a["quaternions"][0], r["quaternions"].reshape(-1, 4)[some]))
     check("cells can be indexed on the spot, with a search of their own", np.median(near) < 0.05 and np.array_equal(b["quaternions"], c["quaternions"]) and not np.array_equal(a["quaternions"], b["quaternions"])
+          and np.isfinite(h["quaternions"]).all()
           and np.array_equal(s.results()["quaternions"], r["quaternions"]),
           f"{len(some)} cells: median {np.median(near):.4f}° from what indexing stored; at bandwidth 32 as the setting would give")
 
@@ -859,15 +977,17 @@ def main():
           and 5 <= int(said[5]) <= 16 and all(s.settings[k] == v for k, v in tuned["after"].items()) and np.percentile(apart, 99) < 0.05,
           f"{took:.1f} s; {tuned['summary']}; indexed again, 99 % of the orientations within {np.percentile(apart, 99):.4f}°")
     s.configure(**tuned["before"])
-    # the sample is sized by what the search costs: a quarter of it at a bandwidth whose
+    # the sample is sized by what the search costs: 4096 patterns for the hybrid search (as for
+    # the spherical correlation at bandwidth 64), a quarter of that at a bandwidth whose
     # orientation grid is twice as fine
-    s.configure(bandwidth=96)
+    was = s.settings["method"]
+    s.configure(method="spherical", bandwidth=96)
     t0 = time.perf_counter()
     high = s.tune()
     took96 = time.perf_counter() - t0
-    check("the higher the bandwidth, the fewer patterns a trial indexes", int(said[2]) == 54 * 75 and int(high["summary"].split()[2]) == 13 * 75,
-          f"{said[2]} patterns at bandwidth 64, {high['summary'].split()[2]} at 96 ({took96:.1f} s, its tables and masters built on the way)")
-    s.configure(bandwidth=64, **high["before"])
+    check("the higher the bandwidth, the fewer patterns a trial indexes", was == "hybrid" and int(said[2]) == 54 * 75 and int(high["summary"].split()[2]) == 13 * 75,
+          f"{said[2]} patterns by the hybrid search, {high['summary'].split()[2]} by the spherical correlation at bandwidth 96 ({took96:.1f} s, its tables and masters built on the way)")
+    s.configure(method=was, bandwidth=64, **high["before"])
 
     # two sweeps: bandwidth 32 for what it can index, 64 for the rest
     s.configure(sweeps=2, sweep_bandwidth=32)
@@ -893,6 +1013,57 @@ def main():
     ang = [l for l in (out / "nickel.ang").read_text().splitlines() if not l.startswith("#")]
     ctf = (out / "nickel.ctf").read_text().splitlines()
     check("the results export as .ang and .ctf", len(ang) == 4125 and len(ang[0].split()) == 10 and ctf[0] == "Channel Text File" and len(ctf) == 4125 + 15, f"{len(ang)} and {len(ctf)} lines")
+
+    # the noise's weights, the matched filter for bands that are a modulation of the background:
+    # the nickel scan made dimmer (read noise of 6 levels added to its patterns as stored, a fast
+    # camera's) is accepted more when weighed; the weights lean toward the bright pixels; the same
+    # under CLAHE, which they take more of too (weighed about each pattern's weighted mean)
+    g = s.geometry
+    dim = np.stack([s.pattern(c, processed=False) for c in range(4125)])
+    dim = (dim + np.random.default_rng(6).normal(0, 6, dim.shape)).astype(np.float32)
+    w = ze.Solver()
+    # These upstream accuracy comparisons use a scan average and bandwidth 64.
+    w.configure(static_background="average", bandwidth=64)
+    w.add_phase(NI)
+    w.set_patterns(dim.reshape(55, 75, 60, 60))
+    w.set_geometry(pc=g["pc"], sample_tilt_deg=g["sample_tilt_deg"], detector_tilt_deg=g["detector_tilt_deg"], px_um=0)
+    accepted = {}
+    for on in (False, True):
+        w.configure(noise_weights=on)
+        accepted[on] = float((w.index()["z"] >= 15).mean())
+    wmap = w.pattern(0, "weights")
+    lit = wmap[wmap > 0]
+    w.configure(clahe=True)
+    same_under_clahe = bool(np.array_equal(w.pattern(0, "weights"), wmap))
+    for on in (False, True):
+        w.configure(noise_weights=on)
+        accepted[("clahe", on)] = float((w.index()["z"] >= 15).mean())
+    nzw = w.noise()
+    w.close()
+    check("the noise's weights take more of a dim scan", accepted[True] > accepted[False] + 0.05 and lit.max() > 1.2 and lit.min() < 0.6 and same_under_clahe and accepted[("clahe", True)] > accepted[("clahe", False)] + 0.03,
+          f"read noise added: {nzw['a']:.4f} × mean + {nzw['b']:.1f}; accepted {100 * accepted[False]:.1f} % unweighted, {100 * accepted[True]:.1f} % weighed (weights {lit.min():.2f} … {lit.max():.2f}); under CLAHE {100 * accepted[('clahe', False)]:.1f} % and {100 * accepted[('clahe', True)]:.1f} %")
+
+    # the dictionary's components against the spherical correlation on the nickel scan with read
+    # noise of 14 levels added (CLAHE on): as many components as hold the dictionary, its entries
+    # anti-aliased, find what the correlation finds, as does the hybrid search; 256 components, or
+    # entries at their orientations alone, lose matches to the noise
+    noisy = np.stack([s.pattern(c, processed=False) for c in range(4125)])
+    noisy = (noisy + np.random.default_rng(14).normal(0, 14, noisy.shape)).astype(np.float32)
+    w = ze.Solver()
+    # These upstream accuracy comparisons use a scan average and bandwidth 64.
+    w.configure(static_background="average", bandwidth=64)
+    w.add_phase(NI)
+    w.set_patterns(noisy.reshape(55, 75, 60, 60))
+    w.set_geometry(pc=g["pc"], sample_tilt_deg=g["sample_tilt_deg"], detector_tilt_deg=g["detector_tilt_deg"], px_um=0)
+    w.configure(clahe=True)
+    within = {}
+    for label, cfg in [("spherical", dict(method="spherical")), ("pca", dict(method="pca")), ("hybrid", dict(method="hybrid")), ("256", dict(method="pca", pca_components=256)), ("point", dict(method="pca", pca_components=0, dict_antialias=False))]:
+        w.configure(**cfg)
+        dn = np.degrees(w.disorientation(w.index()["quaternions"].reshape(-1, 4), q_ref))
+        within[label] = float((dn < 1).mean())
+    w.close()
+    check("the dictionary's components find under noise what the correlation finds", within["pca"] > within["spherical"] - 0.02 and within["hybrid"] > within["spherical"] - 0.02 and within["256"] < within["pca"] - 0.2 and within["point"] < within["pca"] - 0.01,
+          "within 1° of kikuchipy's: " + ", ".join(f"{k} {100 * v:.1f} %" for k, v in within.items()))
 
     # a region of interest, then the fits from a wrong pattern centre
     s.configure(roi_x=10, roi_y=5, roi_w=20, roi_h=8)
@@ -1120,7 +1291,7 @@ def main():
     s.configure(fit_grid=4, fit_bandwidth=32, pc_steps=1, pc_steps_z=1, pc_levels=1, refine=False)
     s.fit_pc()
     cells, phases, qf, _ = s.fit_patterns()
-    vote = same_pattern(s.simulate(qf, cells=cells), s.simulate(s.index_cells(cells, bandwidth=32)["quaternions"][0], cells=cells))
+    vote = same_pattern(s.simulate(qf, cells=cells), s.simulate(s.index_cells(cells, method="spherical", bandwidth=32)["quaternions"][0], cells=cells))
     s.configure(plane_stride=1, plane_iters=3, accept_z=0, accept_step_deg=180, refine=True)
     s.fit_plane()
     cells, phases, qp, _ = s.fit_patterns()

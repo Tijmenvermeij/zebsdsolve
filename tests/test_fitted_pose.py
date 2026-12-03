@@ -111,7 +111,7 @@ class FittedPose(unittest.TestCase):
         s = self.s
         s.configure(fit_grid=4, fit_bandwidth=32, pc_steps=1, pc_steps_z=1,
                     pc_levels=1, refine=False)
-        raw = s.index_cells(np.arange(12), bandwidth=32)["quaternions"][0]
+        raw = s.index_cells(np.arange(12), method="spherical", bandwidth=32)["quaternions"][0]
         s.fit_pc()
         cells, phases, q, _ = s.fit_patterns()
         self.assertTrue(np.all(phases == 0))

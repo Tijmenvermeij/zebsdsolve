@@ -34,10 +34,14 @@ const reduce = @import("reduce.zig");
 const spherical = @import("spherical.zig");
 const detector = @import("detector.zig");
 const pca_mod = @import("pca.zig");
+const hopf_mod = @import("hopf.zig");
+const hybrid_mod = @import("hybrid.zig");
 const nlpar_mod = @import("nlpar.zig");
 const crystal_mod = @import("sim/crystal.zig");
 const simulate_mod = @import("simulate.zig");
 const convention_mod = @import("convention.zig");
+const toy_mod = @import("toy.zig");
+const noise_mod = @import("noise.zig");
 
 const Gpu = gpu_mod.Gpu;
 const Buf = gpu_mod.Buf;
@@ -45,7 +49,7 @@ const Allocator = std.mem.Allocator;
 pub const Settings = settings_mod.Settings;
 pub const Geometry = geometry_mod.Geometry;
 
-pub const version = "0.2.8";
+pub const version = "0.2.9";
 
 /// A pattern resolution: reduced by settings.binning, or as stored.
 pub const Level = enum(u1) { reduced = 0, full = 1 };
@@ -109,10 +113,17 @@ pub const IndexStatus = extern struct {
     pad: u32 = 0,
 };
 
-/// What a phase's dictionary components were learned for.
+/// What a phase's dictionary components were learned for, and how many were kept.
 const PcaKey = struct {
+    /// the entries learned from
+    sample: u32 = 0,
     grid: u32,
+    /// components learned; kept: the leading ones matched in
     k: u32,
+    kept: u32 = 0,
+    auto: bool,
+    /// entries anti-aliased (settings.dict_antialias)
+    antialias: bool,
     epochs: u32,
     level: Level,
     serial: u32,
@@ -121,16 +132,22 @@ const PcaKey = struct {
     mask: [3]f32,
     t: [3]f32,
     c: [9]f32,
+    /// a hash of the noise's weights the entries' norms were taken under (0: none)
+    weights: u64 = 0,
 };
 
 /// What a phase's master was filtered for at one level.
 const BakeKey = struct {
-    /// a pattern pixel of that level on the master's sheets, in sheet pixels, as a step of a
-    /// 5 % ladder (so a pattern centre that moves a little does not rebuild everything);
-    /// i32 minimum: unknown (no scan), the master stays as loaded
+    /// the smoothings stacked (detector.MasterGpu's lo, hi and stride): what the pattern's
+    /// pixels average, from the farthest from the pattern centre to the nearest
+    lo: i32,
+    hi: i32,
+    stride: i32,
+    /// a pattern pixel of that level at the pattern centre on the master's sheets, in sheet
+    /// pixels, as a step of a 5 % ladder (so a pattern centre that moves a little does not
+    /// rebuild everything): the size CLAHE's tiles and the band pass take there (0 when
+    /// neither is on); i32 minimum: unknown (no scan), the master stays as loaded
     px_q: i32,
-    /// in pattern pixels of that level
-    smooth: f64,
     bandpass: bool,
     fine: f64,
     coarse: f64,
@@ -152,12 +169,30 @@ const BgKey = struct {
     kind: settings_mod.Static,
     n: u32,
     bin: f64,
+    /// the generalized Anscombe transform it went through (0, 0: none)
+    anscombe: [2]f32,
 };
+
+/// What the noise's weights at a level were made from (noiseWeights).
+const WtKey = struct {
+    ab: [2]f64,
+    /// the average's patterns, and the noise fit (its count, as fits come and go)
+    n: u32,
+    fits: u32,
+    bin: f64,
+    anscombe: bool,
+    divide: bool,
+};
+
+fn qdot4(a: rot.Quat, b: rot.Quat) f64 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+}
 
 /// A dictionary of one grid, with what was learned of it.
 const Dictionary = struct {
     dict: []f32 = &.{},
     dict_gpu: Buf = .{},
+    dict_jac: Buf = .{},
     dict_grid: u32 = 0,
     pca_w: Buf = .{},
     pca_coef: Buf = .{},
@@ -166,6 +201,7 @@ const Dictionary = struct {
     fn release(self: *Dictionary, g: *Gpu) void {
         g.gpa.free(self.dict);
         g.release(&self.dict_gpu);
+        g.release(&self.dict_jac);
         g.release(&self.pca_w);
         g.release(&self.pca_coef);
         self.* = .{};
@@ -180,14 +216,19 @@ pub const Phase = struct {
     work: [2][]f32 = .{ &.{}, &.{} },
     baked: [2]?BakeKey = .{ null, null },
     serial: [2]u32 = .{ 0, 0 },
-    /// dictionary orientations (4 f32 each) in the phase's fundamental zone, and on the device
+    /// dictionary orientations (4 f32 each, a Hopf grid's), and on the device; each entry's
+    /// change over a third of a grid step along the grid's three axes (detector.wgsl
+    /// project_antialias), on the device
     dict: []f32 = &.{},
     dict_gpu: Buf = .{},
+    dict_jac: Buf = .{},
     dict_grid: u32 = 0,
     /// the dictionary's leading components (k rows of pixels) and every entry's coefficients
     pca_w: Buf = .{},
     pca_coef: Buf = .{},
     pca_key: ?PcaKey = null,
+    /// the hybrid search's templates (hybrid.zig)
+    hybrid: hybrid_mod.Dict = .{},
     /// dictionaries of other grids (sweeps alternate between a few), set aside whole
     spare: [3]Dictionary = .{ .{}, .{}, .{} },
     spare_next: usize = 0,
@@ -196,7 +237,7 @@ pub const Phase = struct {
     /// set aside in its place (or over the oldest). False: none was kept, and the current
     /// fields are empty for a new one.
     fn takeDictionary(self: *Phase, g: *Gpu, N: u32) bool {
-        var cur: Dictionary = .{ .dict = self.dict, .dict_gpu = self.dict_gpu, .dict_grid = self.dict_grid, .pca_w = self.pca_w, .pca_coef = self.pca_coef, .pca_key = self.pca_key };
+        var cur: Dictionary = .{ .dict = self.dict, .dict_gpu = self.dict_gpu, .dict_jac = self.dict_jac, .dict_grid = self.dict_grid, .pca_w = self.pca_w, .pca_coef = self.pca_coef, .pca_key = self.pca_key };
         var found: ?Dictionary = null;
         var slot: usize = self.spare_next;
         for (&self.spare, 0..) |*d, i| {
@@ -217,6 +258,7 @@ pub const Phase = struct {
         const now: Dictionary = found orelse .{};
         self.dict = now.dict;
         self.dict_gpu = now.dict_gpu;
+        self.dict_jac = now.dict_jac;
         self.dict_grid = now.dict_grid;
         self.pca_w = now.pca_w;
         self.pca_coef = now.pca_coef;
@@ -228,6 +270,7 @@ pub const Phase = struct {
         for (&self.spare) |*d| d.release(g);
         g.release(&self.pca_w);
         g.release(&self.pca_coef);
+        self.hybrid.release(g);
         const gpa = g.gpa;
         for (0..2) |k| {
             g.release(&self.det[k].buf);
@@ -236,6 +279,7 @@ pub const Phase = struct {
         }
         gpa.free(self.dict);
         g.release(&self.dict_gpu);
+        g.release(&self.dict_jac);
         self.master.deinit();
     }
 };
@@ -324,7 +368,7 @@ pub const Tune = struct {
         return switch (method) {
             .spherical => if (bandwidth <= 32) 8192 else if (bandwidth <= 64) 4096 else if (bandwidth <= 128) 1024 else 128,
             .dictionary => if (dict_grid <= 30) 1024 else 256,
-            .pca => 4096,
+            .pca, .hybrid => 4096,
         };
     }
 
@@ -637,6 +681,7 @@ pub const Engine = struct {
     prep: prep_mod.Prep,
     det: detector.Detector,
     pca: pca_mod.Pca,
+    hybrid: hybrid_mod.Hybrid,
     /// per level: the batch as uploaded, the batch filtered (n · h · w f32), its items
     /// ((t, pattern index) each), the static background and what it was made for
     raw: [2]Buf = .{ .{}, .{} },
@@ -644,6 +689,15 @@ pub const Engine = struct {
     items_gpu: [2]Buf = .{ .{}, .{} },
     bg_gpu: [2]Buf = .{ .{}, .{} },
     bg_key: [2]?BgKey = .{ null, null },
+    /// each pixel's weight from the noise at each level (noiseWeights), and what it was made from
+    wt_gpu: [2]Buf = .{ .{}, .{} },
+    wt_key: [2]?WtKey = .{ null, null },
+    /// the same on the host (the hybrid search's template norms take them)
+    wt_host: [2][]f32 = .{ &.{}, &.{} },
+    /// noise fits made on this scan (the weights follow the last)
+    noise_fits: u32 = 0,
+    /// a geometry fit is running: its patterns go unweighted (noiseWeights)
+    unweighted: bool = false,
     raw_host: std.ArrayList(u8) = .empty,
     red_host: std.ArrayList(f32) = .empty,
     /// stored patterns by cell (see PatternCache), and scratch for what a read finds missing
@@ -671,6 +725,17 @@ pub const Engine = struct {
     /// shares of the stored patterns around it (`nl_view_side`² of them; 0: it was not averaged)
     nl_view: NlparSummary = .{ .noise = 0, .left = 1, .own = 1 },
     nl_view_shares: []f32 = &.{},
+    /// the scan's noise (fitNoise, or on first need: ensureNoise): its numbers, its curve, each
+    /// stored pixel's noise against the line; each phase's once the scan is indexed; and the
+    /// exact unbiased inverse for the (a, b) last asked of it
+    noise_report: noise_mod.Report = .{},
+    noise_fitted: bool = false,
+    noise_curve: [noise_mod.BINS * 3]f32 = @splat(0),
+    noise_map: []f32 = &.{},
+    noise_phases: std.ArrayList(PhaseNoise) = .empty,
+    /// ensureNoise tried once (a scan it cannot measure is not measured again on every batch)
+    noise_tried: bool = false,
+    noise_inverse: ?struct { ab: [2]f32, inv: noise_mod.Inverse } = null,
     nl_view_side: u32 = 0,
     /// the cells of the batch after the one being indexed, and what the host has ready of them
     /// by the time the device is done with this one: the cells read (`ahead_cells`), their
@@ -683,9 +748,12 @@ pub const Engine = struct {
     ahead_red: std.ArrayList(f32) = .empty,
     ahead_reduced: bool = false,
     ahead_bin: f64 = 0,
-    /// the average pattern at stored size, and how many patterns it was asked over
+    /// the average pattern at stored size, how many patterns it was asked over (0: the
+    /// default's) and taken over, and the patterns' variance about it at each pixel
     avg: []f32 = &.{},
     avg_n: u32 = 0,
+    avg_taken: u32 = 0,
+    avg_var: []f32 = &.{},
     told_no_background: bool = false,
     /// each phase's spherical peaks; the refinement records; chance's mutual information
     peaks: std.ArrayList(Buf) = .empty,
@@ -729,12 +797,13 @@ pub const Engine = struct {
     pub fn create(gpa: Allocator, dev: *gpu_mod.Backend.Device) !*Engine {
         const self = try gpa.create(Engine);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .dev = dev, .g = undefined, .events = .{ .gpa = gpa }, .sp = undefined, .prep = undefined, .det = undefined, .pca = undefined, .nl = undefined };
+        self.* = .{ .gpa = gpa, .dev = dev, .g = undefined, .events = .{ .gpa = gpa }, .sp = undefined, .prep = undefined, .det = undefined, .pca = undefined, .hybrid = undefined, .nl = undefined };
         self.g = try Gpu.init(gpa, dev);
         self.sp = spherical.Spherical.init(&self.g);
         self.prep = prep_mod.Prep.init(&self.g);
         self.det = detector.Detector.init(&self.g);
         self.pca = pca_mod.Pca.init(&self.g);
+        self.hybrid = hybrid_mod.Hybrid.init(&self.g);
         self.nl = nlpar_mod.Nlpar.init(&self.g);
         return self;
     }
@@ -750,6 +819,7 @@ pub const Engine = struct {
         self.prep.deinit();
         self.det.deinit();
         self.pca.deinit();
+        self.hybrid.deinit();
         self.nl.deinit();
         self.nl_cells.deinit(gpa);
         self.nl_index.deinit(gpa);
@@ -759,9 +829,13 @@ pub const Engine = struct {
         gpa.free(self.nl_shares);
         gpa.free(self.nl_where);
         gpa.free(self.nl_view_shares);
+        gpa.free(self.noise_map);
+        self.noise_phases.deinit(gpa);
+        gpa.free(self.avg_var);
         for (self.peaks.items) |*b| self.g.release(b);
         self.peaks.deinit(gpa);
-        for (0..2) |k| inline for (.{ "raw", "pats", "items_gpu", "bg_gpu" }) |f| self.g.release(&@field(self, f)[k]);
+        for (0..2) |k| inline for (.{ "raw", "pats", "items_gpu", "bg_gpu", "wt_gpu" }) |f| self.g.release(&@field(self, f)[k]);
+        for (self.wt_host) |w| gpa.free(w);
         self.g.release(&self.records);
         self.g.release(&self.chance);
         gpa.free(self.chance_med);
@@ -856,16 +930,31 @@ pub const Engine = struct {
         self.clearFit();
         self.gpa.free(self.avg);
         self.avg = &.{};
+        self.gpa.free(self.avg_var);
+        self.avg_var = &.{};
         self.avg_n = 0;
+        self.avg_taken = 0;
         self.bg_key = .{ null, null };
+        self.wt_key = .{ null, null };
         self.told_no_background = false;
+        self.gpa.free(self.noise_map);
+        self.noise_map = &.{};
+        self.noise_fitted = false;
+        self.noise_phases.clearRetainingCapacity();
+        self.noise_tried = false;
     }
 
     /// The frame the maker's orientations in `ref` are in (with none, the scan file's own),
     /// found against this engine's results (convention.identify). The exports take it when it
     /// was told clearly: its median under 5°, and the best other convention's at least twice
     /// that and 5° more. The misorientation left is reported, never applied.
-    pub fn identifyFrame(self: *Engine, ref: ?convention_mod.Reference) !struct { found: convention_mod.Found, installed: bool } {
+    const FrameIdentification = struct { found: convention_mod.Found, installed: bool };
+
+    pub fn identifyFrame(self: *Engine, ref: ?convention_mod.Reference) !FrameIdentification {
+        return self.identifyFrameUsing(ref, self.res.phase);
+    }
+
+    pub fn identifyFrameUsing(self: *Engine, ref: ?convention_mod.Reference, phases: []const i32) !FrameIdentification {
         if (self.phases.items.len == 0) return error.NoPhases;
         var stored: ?scan_mod.Stored = null;
         defer if (stored) |*st| st.deinit(self.gpa);
@@ -881,7 +970,7 @@ pub const Engine = struct {
         const n_ph = @min(self.phases.items.len, convention_mod.max_phases);
         for (self.phases.items[0..n_ph], 0..) |*p, i| views[i] = .{ .rotations = p.master.rotations(), .lattice = p.master.lattice };
         const cols: usize = if (self.info()) |i| i.cols else |_| 0;
-        const found = try convention_mod.identify(self.gpa, self.res.quat, self.res.phase, cols, r, views[0..n_ph]);
+        const found = try convention_mod.identify(self.gpa, self.res.quat, phases, cols, r, views[0..n_ph]);
         const holds = found.median_deg < 5 and found.runner_up_deg >= 2 * found.median_deg + 5;
         if (holds) self.convention = found.frame;
         var line: [256]u8 = undefined;
@@ -1048,10 +1137,16 @@ pub const Engine = struct {
         if (rows == 0 or cols == 0 or h == 0 or w == 0) return error.BadShape;
         if (data.len != @as(usize, rows) * cols * h * w * bpp) return error.BadLength;
         const copy = try self.gpa.dupe(u8, data);
-        self.closeScan();
-        self.source = .{ .memory = .{ .data = copy, .info = .{ .rows = rows, .cols = cols, .pat_h = h, .pat_w = w, .pixel = pixel } } };
-        wholeMap(&self.set);
+        self.takePatterns(copy, pixel, rows, cols, h, w);
         try self.res.resize(self.gpa, @as(usize, rows) * cols);
+    }
+
+    /// Take over `data` (allocated with the engine's allocator, rows · cols · h · w pixels) as
+    /// the scan, in place of the one open. The results are left for the caller to size.
+    fn takePatterns(self: *Engine, data: []u8, pixel: scan_mod.Pixel, rows: u32, cols: u32, h: u32, w: u32) void {
+        self.closeScan();
+        self.source = .{ .memory = .{ .data = data, .info = .{ .rows = rows, .cols = cols, .pat_h = h, .pat_w = w, .pixel = pixel } } };
+        wholeMap(&self.set);
         if (!self.mask_explicit) self.set.mask = true;
         // (patterns from memory come with no geometry: a pixel size set by hand stays)
         if (!(self.geo.px_um > 0)) self.geo.px_um = self.defaultPx();
@@ -1414,13 +1509,16 @@ pub const Engine = struct {
         const px = hw[0] * hw[1];
         const n_win: u32 = @intCast(self.nl_cells.items.len);
         g.ensure(&self.nl.a, @as(u64, n_win) * px * 4);
+        const stab = self.anscombeAt(lv);
         if (self.binOf(lv) == 1) {
             g.ensure(&self.raw[k], bytes.len);
             g.upload(self.raw[k], 0, bytes);
-            self.prep.load(self.raw[k], n_win, hw[0], hw[1], @intFromEnum(i.pixel), self.nl.a);
+            self.prep.load(self.raw[k], n_win, hw[0], hw[1], @intFromEnum(i.pixel), stab, self.nl.a);
         } else {
             try self.reduceLevel(lv, self.nl_cells.items, bytes);
-            g.writeSlice(self.nl.a, 0, f32, self.red_host.items);
+            g.ensure(&self.raw[k], self.red_host.items.len * 4);
+            g.upload(self.raw[k], 0, std.mem.sliceAsBytes(self.red_host.items));
+            self.prep.load(self.raw[k], n_win, hw[0], hw[1], 2, stab, self.nl.a);
         }
         self.nl.average(win, px, self.set.nlpar_lambda, self.pats[k], out0);
     }
@@ -1488,34 +1586,41 @@ pub const Engine = struct {
         return cells;
     }
 
-    /// The average pattern at stored size, over settings.static_patterns patterns of a lattice.
+    /// Patterns the static background is averaged over when settings.static_patterns is 0:
+    /// every pattern of the map, up to this many on a lattice over it. Its own noise is then
+    /// 1 / 256 of one pattern's or less, where 1024 patterns leave 1 / 32 (and a few grains'
+    /// bands, on a coarse-grained map) in every pattern it is subtracted from.
+    pub const static_auto: u32 = 1 << 16;
+
+    /// The average pattern at stored size, over settings.static_patterns patterns of a lattice
+    /// (static_auto when it is 0), with the patterns' variance about it at every pixel.
     fn ensureAverage(self: *Engine) !void {
         if (self.avg.len != 0 and self.avg_n == self.set.static_patterns) return;
         const gpa = self.gpa;
         const i = try self.info();
         const px = @as(usize, i.pat_h) * i.pat_w;
         const bpp = bytesPerPixel(i.pixel);
-        const cells = try self.lattice(self.set.static_patterns);
+        const want = if (self.set.static_patterns == 0) static_auto else self.set.static_patterns;
+        const cells = try self.lattice(want);
         defer gpa.free(cells);
         const sum = try gpa.alloc(f64, px);
         defer gpa.free(sum);
         @memset(sum, 0);
+        const sq = try gpa.alloc(f64, px);
+        defer gpa.free(sq);
+        @memset(sq, 0);
+        const one = try gpa.alloc(f64, px);
+        defer gpa.free(one);
         var done: usize = 0;
         while (done < cells.len) {
+            if (self.cancel) return error.Cancelled;
             const n = @min(cells.len - done, 256);
             const bytes = try self.readCells(cells[done..][0..n], false);
             for (0..n) |k| {
-                const pat = bytes[k * px * bpp ..][0 .. px * bpp];
-                switch (i.pixel) {
-                    .u8 => for (sum, pat) |*a, v| {
-                        a.* += @floatFromInt(v);
-                    },
-                    .u16 => for (sum, 0..) |*a, j| {
-                        a.* += @floatFromInt(std.mem.readInt(u16, pat[2 * j ..][0..2], .little));
-                    },
-                    .f32 => for (sum, 0..) |*a, j| {
-                        a.* += @as(f32, @bitCast(std.mem.readInt(u32, pat[4 * j ..][0..4], .little)));
-                    },
+                noise_mod.decode(i.pixel, bytes[k * px * bpp ..][0 .. px * bpp], one);
+                for (sum, sq, one) |*a, *b, v| {
+                    a.* += v;
+                    b.* += v * v;
                 }
             }
             done += n;
@@ -1525,12 +1630,81 @@ pub const Engine = struct {
             gpa.free(self.avg);
             self.avg = &.{};
             self.avg = try gpa.alloc(f32, px);
+            gpa.free(self.avg_var);
+            self.avg_var = &.{};
+            self.avg_var = try gpa.alloc(f32, px);
         }
-        const k = 1.0 / @as(f64, @floatFromInt(cells.len));
-        for (self.avg, sum) |*a, v| a.* = @floatCast(v * k);
+        const nf: f64 = @floatFromInt(cells.len);
+        for (self.avg, self.avg_var, sum, sq) |*a, *v, s1, s2| {
+            const m = s1 / nf;
+            a.* = @floatCast(m);
+            v.* = @floatCast(if (cells.len > 1) @max(s2 - nf * m * m, 0) / (nf - 1) else 0);
+        }
         self.avg_n = self.set.static_patterns;
+        self.avg_taken = @intCast(cells.len);
         self.bg_key = .{ null, null };
-        self.events.log("static background: the average of {d} patterns over the map", .{cells.len});
+        self.events.log("static background: the average of {d} patterns over the map{s}", .{ cells.len, if (cells.len == i.rows * i.cols) " (all of them)" else "" });
+    }
+
+    /// The static background as averaged (settings.static_background "average"): how many
+    /// patterns, and per bin of its levels (noise.BINS between its extremes) the bin's mean
+    /// level, the patterns' mean variance about the average there, and its pixels.
+    pub const BackgroundStats = extern struct {
+        taken: u32 = 0,
+        bins: u32 = 0,
+        /// of the map's patterns
+        cells: u64 = 0,
+        lo: f64 = 0,
+        hi: f64 = 0,
+        /// the average's own noise against one pattern's (the noise fit's line at each
+        /// pixel's level, over the pixels): sqrt(mean variance / taken / mean line); 0 without
+        /// a noise model
+        error_ratio: f64 = 0,
+    };
+
+    pub fn backgroundStats(self: *Engine, curve: *[noise_mod.BINS * 3]f32) !BackgroundStats {
+        if (self.set.static_background != .average) return error.NoAverage;
+        try self.ensureAverage();
+        const i = try self.info();
+        var lo: f64 = std.math.inf(f64);
+        var hi: f64 = -std.math.inf(f64);
+        for (self.avg) |v| {
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+        }
+        if (!(hi > lo)) hi = lo + 1;
+        var cnt: [noise_mod.BINS]f64 = @splat(0);
+        var smu: [noise_mod.BINS]f64 = @splat(0);
+        var sv: [noise_mod.BINS]f64 = @splat(0);
+        const model = self.noiseModel();
+        var vsum: f64 = 0;
+        var lsum: f64 = 0;
+        for (self.avg, self.avg_var) |m, v| {
+            const k: usize = @min(@as(usize, @intFromFloat((m - lo) / (hi - lo) * noise_mod.BINS)), noise_mod.BINS - 1);
+            cnt[k] += 1;
+            smu[k] += m;
+            sv[k] += v;
+            if (model) |ab| {
+                const line = ab[0] * m + ab[1];
+                if (line > 0) {
+                    vsum += v;
+                    lsum += line;
+                }
+            }
+        }
+        for (0..noise_mod.BINS) |k| {
+            curve[3 * k] = if (cnt[k] > 0) @floatCast(smu[k] / cnt[k]) else std.math.nan(f32);
+            curve[3 * k + 1] = if (cnt[k] > 0) @floatCast(sv[k] / cnt[k]) else std.math.nan(f32);
+            curve[3 * k + 2] = @floatCast(cnt[k]);
+        }
+        return .{
+            .taken = self.avg_taken,
+            .bins = noise_mod.BINS,
+            .cells = @as(u64, i.rows) * i.cols,
+            .lo = lo,
+            .hi = hi,
+            .error_ratio = if (lsum > 0) @sqrt(vsum / @as(f64, @floatFromInt(@max(self.avg_taken, 1))) / lsum) else 0,
+        };
     }
 
     /// The static background of a level on the device (null: none is subtracted).
@@ -1557,12 +1731,19 @@ pub const Engine = struct {
         }
         const i = try self.info();
         const k = @intFromEnum(lv);
-        const key: BgKey = .{ .kind = kind, .n = if (kind == .average) self.avg_n else 0, .bin = self.binOf(lv) };
+        const stab = self.anscombeAt(lv);
+        const key: BgKey = .{ .kind = kind, .n = if (kind == .average) self.avg_n else 0, .bin = self.binOf(lv), .anscombe = stab orelse .{ 0, 0 } };
         if (self.bg_key[k] == null or !std.meta.eql(self.bg_key[k].?, key)) {
             const hw = try self.patternShape(lv);
             const out = try self.gpa.alloc(f32, @as(usize, hw[0]) * hw[1]);
             defer self.gpa.free(out);
             try reduce.patterns(self.gpa, std.mem.sliceAsBytes(src), 1, i.pat_h, i.pat_w, 4, key.bin, out);
+            // (the background of patterns that went through the transform: the transform of
+            // the mean, a smooth bias of a fraction of the noise below the mean of the
+            // transformed, which the dynamic background takes away)
+            if (stab) |ab| for (out) |*v| {
+                v.* = noise_mod.anscombe(v.*, ab);
+            };
             self.g.ensure(&self.bg_gpu[k], out.len * 4);
             self.g.writeSlice(self.bg_gpu[k], 0, f32, out);
             self.bg_key[k] = key;
@@ -1570,8 +1751,102 @@ pub const Engine = struct {
         return self.bg_gpu[k];
     }
 
+    /// Each pixel's weight at a level for the correlation (settings.noise_weights; null: none),
+    /// the noise's matched filter. A pattern's bands are a modulation of its background: once
+    /// the static background is taken away, a pixel's signal is in proportion to its expected
+    /// light (the patterns' average there, μ, less the camera's offset d, which the line bounds)
+    /// and its noise variance is v = a μ + b (the scan's line; a reduced pixel averages
+    /// binning² stored ones, which divides a and b). The weight is the signal over the
+    /// variance, (μ − d) / v; (μ − d) μ / v when the dynamic background divides (the hump is
+    /// then divided out of the signal, into the noise); through the Anscombe transform, whose
+    /// noise is the same in every pixel, (μ − d) / σ(μ). Under shot noise alone μ / v is the same
+    /// everywhere and nothing changes; the brighter pixels count for more as read noise takes
+    /// over. (Each pixel's own measured factor on the line is left out: on the nickel scan the
+    /// weights with it accepted fewer and were less precise at every noise level tried.) Prep
+    /// weighs each pattern about its weighted mean (its weigh), and the templates' norms are
+    /// taken under the same weights (detector.wgsl's sim_norm_w, the hybrid search's): the
+    /// weighted correlation. None for the geometry fits: indexing and the scores use them.
+    /// Normalized to a mean of 1 in the mask. None where the noise or the average is not known.
+    fn noiseWeights(self: *Engine, lv: Level) !?Buf {
+        // (under CLAHE too: a plain product printed the weights' own shape on CLAHE's levels,
+        // which are not zero-mean, and cost matches (the EDAX scan with read noise added: 80 %
+        // accepted became 55 %); about the weighted mean they gain there as without it)
+        // (nor in the geometry fits: on six-column strips of the nickel scan the weighted fit
+        // told the tilt line from one centre by less on three of five and put the source
+        // further off on four; over the whole map it came 0.00042 from kikuchipy's pattern
+        // centre where unweighted 0.00051: no clear gain, so the fits stay as tested)
+        if (!self.set.noise_weights or self.unweighted) return null;
+        // (the signal the weights are worked out for is what is left when a background is taken
+        // away: with none taken, the patterns' own hump would be weighed)
+        if (self.set.static_background == .none and self.set.dynamic_background == .none) return null;
+        const ab = self.noiseModel() orelse return null;
+        try self.ensureAverage();
+        const i = try self.info();
+        if (self.avg.len != @as(usize, i.pat_h) * i.pat_w) return null;
+        const k = @intFromEnum(lv);
+        const f = self.binOf(lv);
+        const gat = self.set.anscombe;
+        const divide = self.set.dynamic_background == .divide;
+        const key: WtKey = .{ .ab = ab, .n = self.avg_n, .fits = self.noise_fits, .bin = f, .anscombe = gat, .divide = divide };
+        if (self.wt_key[k] != null and std.meta.eql(self.wt_key[k].?, key)) return self.wt_gpu[k];
+        const gpa = self.gpa;
+        const hw = try self.patternShape(lv);
+        const px = @as(usize, hw[0]) * hw[1];
+        const mu = try gpa.alloc(f32, px);
+        defer gpa.free(mu);
+        try reduce.patterns(gpa, std.mem.sliceAsBytes(self.avg), 1, i.pat_h, i.pat_w, 4, f, mu);
+        const a = ab[0] / (f * f);
+        const b = ab[1] / (f * f);
+        // (the signal is in proportion to the light, the level above the camera's offset d;
+        // with read noise r the line's b is r² − a d, so d is at least −b / a, and nothing
+        // says more: with b ≤ 0 the weights come out the same for every pixel)
+        const d = @max(0, -b / a);
+        const wts = try gpa.alloc(f32, px);
+        defer gpa.free(wts);
+        const m = self.maskOf(hw[0], hw[1]);
+        var sum: f64 = 0;
+        var cnt: f64 = 0;
+        var counts = true;
+        for (0..px) |p| {
+            const u: f64 = mu[p];
+            const line = a * u + b;
+            const r_: f64 = @as(f64, @floatFromInt(p / hw[1])) - m[0];
+            const c_: f64 = @as(f64, @floatFromInt(p % hw[1])) - m[1];
+            const inside = m[2] <= 0 or r_ * r_ + c_ * c_ <= m[2];
+            // (patterns that are not a detector's counts, light above an offset with a positive
+            // noise variance everywhere in the mask, get none: the line says nothing of them)
+            if (inside and !(u > d and line > 0)) counts = false;
+            if (!counts) break;
+            const lit = @max(u - d, 0);
+            const v = @max(line, 1e-12);
+            const w: f64 = if (gat) lit / @sqrt(v + 0.375 * a * a) else if (divide) lit * @max(u, 0) / v else lit / v;
+            wts[p] = @floatCast(w);
+            if (inside) {
+                sum += w;
+                cnt += 1;
+            }
+        }
+        if (!counts or !(sum > 0)) return null;
+        const norm: f32 = @floatCast(cnt / sum);
+        for (wts) |*w| w.* *= norm;
+        self.g.ensure(&self.wt_gpu[k], px * 4);
+        self.g.writeSlice(self.wt_gpu[k], 0, f32, wts);
+        gpa.free(self.wt_host[k]);
+        self.wt_host[k] = &.{};
+        self.wt_host[k] = try gpa.dupe(f32, wts);
+        self.wt_key[k] = key;
+        return self.wt_gpu[k];
+    }
+
+    /// What the weights `wt` at a level (noiseWeights') are, for the keys of what is built
+    /// under them: a hash of their values (0: none).
+    fn weightsHash(self: *const Engine, lv: Level, wt: ?Buf) u64 {
+        if (wt == null) return 0;
+        return std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(self.wt_host[@intFromEnum(lv)]));
+    }
+
     /// The pattern filters at a level; the band pass keeps its size on the detector.
-    pub fn prepOptions(self: *const Engine, lv: Level, hw: [2]u32, static: ?Buf) prep_mod.Options {
+    pub fn prepOptions(self: *const Engine, lv: Level, hw: [2]u32, static: ?Buf, weights: ?Buf) prep_mod.Options {
         const s = &self.set;
         const f = self.binOf(lv);
         return .{
@@ -1586,7 +1861,27 @@ pub const Engine = struct {
             .bp_fine = s.bp_fine / f,
             .bp_coarse = s.bp_coarse / f,
             .mask = self.maskOf(hw[0], hw[1]),
+            .anscombe = self.anscombeAt(lv),
+            .weights = weights,
         };
+    }
+
+    /// The detector's noise, variance = a × mean + b in stored levels: settings noise_a and
+    /// noise_b when noise_a is set, else the scan's as fitted (null before a fit).
+    pub fn noiseModel(self: *const Engine) ?[2]f64 {
+        if (self.set.noise_a > 0) return .{ self.set.noise_a, self.set.noise_b };
+        if (self.noise_fitted and self.noise_report.a > 0) return .{ self.noise_report.a, self.noise_report.b };
+        return null;
+    }
+
+    /// The generalized Anscombe transform's (a, b) at a level (settings.anscombe, the noise
+    /// model): a reduced pixel averages binning² stored ones, which divides both. Null when it
+    /// is off or nothing is known of the noise.
+    pub fn anscombeAt(self: *const Engine, lv: Level) ?[2]f32 {
+        if (!self.set.anscombe) return null;
+        const ab = self.noiseModel() orelse return null;
+        const f = self.binOf(lv);
+        return .{ @floatCast(ab[0] / (f * f)), @floatCast(ab[1] / (f * f)) };
     }
 
     fn maskOf(self: *const Engine, h: u32, w: u32) [3]f32 {
@@ -1633,19 +1928,29 @@ pub const Engine = struct {
     };
 
     fn uploadCellsAs(self: *Engine, cells: []const u64, levels: []const Level, how: Upload) !void {
+        // (the transform and the weights need the noise: the scan's own, measured on first
+        // need, or none when the scan cannot be measured)
+        if ((self.set.anscombe or (self.set.noise_weights and how.filter)) and !(self.set.noise_a > 0)) self.ensureNoise() catch |err| switch (err) {
+            error.Cancelled => return err,
+            else => self.events.log("noise: not measured ({s}), so the patterns go untransformed and unweighted", .{@errorName(err)}),
+        };
         var need = [2]bool{ false, false };
         for (levels) |lv| need[@intFromEnum(lv)] = true;
         // the backgrounds first: averaging reads patterns through the same host buffer
         var bg: [2]?Buf = .{ null, null };
+        var wt: [2]?Buf = .{ null, null };
         for (0..2) |k| {
-            if (need[k] and how.filter) bg[k] = try self.staticBackground(@enumFromInt(k));
+            if (need[k] and how.filter) {
+                bg[k] = try self.staticBackground(@enumFromInt(k));
+                wt[k] = try self.noiseWeights(@enumFromInt(k));
+            }
         }
         if (!self.set.nlpar) {
             const bytes = try self.readCells(cells, true);
             for (0..2) |k| {
                 if (!need[k]) continue;
                 const lv: Level = @enumFromInt(k);
-                try self.uploadLevel(lv, cells, bytes, if (how.filter) self.prepOptions(lv, try self.patternShape(lv), bg[k]) else null);
+                try self.uploadLevel(lv, cells, bytes, if (how.filter) self.prepOptions(lv, try self.patternShape(lv), bg[k], wt[k]) else null);
             }
             return;
         }
@@ -1706,7 +2011,7 @@ pub const Engine = struct {
             if (!need[k]) continue;
             const lv: Level = @enumFromInt(k);
             const hw = try self.patternShape(lv);
-            self.prep.filter(self.pats[k], n, hw[0], hw[1], self.prepOptions(lv, hw, bg[k]));
+            self.prep.filter(self.pats[k], n, hw[0], hw[1], self.prepOptions(lv, hw, bg[k], wt[k]));
         }
     }
 
@@ -1828,16 +2133,33 @@ pub const Engine = struct {
         return out;
     }
 
-    /// What a phase's master must be filtered for at a level: the patterns' own filters, at
-    /// the sizes they have on the sphere when a pattern pixel has its angular width.
+    /// What a phase's master must be filtered for at a level: the smoothings its pixels need
+    /// (smoothingRange), and the patterns' own filters at the sizes they have on the sphere when
+    /// a pattern pixel has its angular width.
     fn bakeKeyOf(self: *const Engine, p: *const Phase, lv: Level) BakeKey {
         const s = &self.set;
-        var key: BakeKey = .{ .px_q = std.math.minInt(i32), .smooth = s.master_smooth, .bandpass = s.bandpass, .fine = 0, .coarse = 0, .clahe = s.clahe, .tiles = 0, .bins = 0, .clip = 0 };
+        var key: BakeKey = .{ .lo = -1, .hi = -1, .stride = 1, .px_q = std.math.minInt(i32), .bandpass = s.bandpass, .fine = 0, .coarse = 0, .clahe = s.clahe, .tiles = 0, .bins = 0, .clip = 0 };
         const angle = self.pixelAngle(lv);
         const hw = self.patternShape(lv) catch return key;
         if (!(angle > 0)) return key;
+        const side = p.master.side;
+        if (self.smoothingRange(side, lv)) |r| {
+            key.lo = r.lo;
+            key.hi = r.hi;
+            // as many as one table of gradients (four floats a texel) holds within what the
+            // device binds and 128 MiB: every second step (or third, …) when there would be
+            // more
+            const cap = @min(@min(self.g.lim.max_storage_binding, self.g.lim.max_buffer), 128 << 20);
+            const per: u64 = 2 * @as(u64, side) * side * 16;
+            while (@as(u64, @intCast(@divTrunc(key.hi - key.lo + key.stride - 1, key.stride) + 1)) * per > cap and key.stride < 8) key.stride += 1;
+            key.hi = key.lo + key.stride * @divTrunc(key.hi - key.lo + key.stride - 1, key.stride);
+        } else |_| {}
+        if (!(s.bandpass or s.clahe)) {
+            key.px_q = 0;
+            return key;
+        }
         // the sheet spreads 2π steradians over side² pixels
-        const px = angle * @as(f64, @floatFromInt(p.master.side)) / @sqrt(2.0 * std.math.pi);
+        const px = angle * @as(f64, @floatFromInt(side)) / @sqrt(2.0 * std.math.pi);
         key.px_q = @intFromFloat(@round(@log(px) / @log(1.05)));
         const f = self.binOf(lv);
         if (s.bandpass) {
@@ -1847,11 +2169,151 @@ pub const Engine = struct {
         if (s.clahe) {
             // tiles as wide on the sphere as the patterns' are: pattern height / grid pixels
             const tile = @as(f64, @floatFromInt(hw[0])) / @as(f64, @floatFromInt(s.clahe_grid)) * px;
-            key.tiles = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(p.master.side)) / tile), 1, 64));
+            key.tiles = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(side)) / tile), 1, 64));
             key.bins = s.clahe_bins;
             key.clip = s.clahe_clip;
         }
         return key;
+    }
+
+    /// The pattern centre in a level's pixels under the geometry: the row and the column of the
+    /// detector point nearest the source, and the source's distance from the detector (null
+    /// without a scan).
+    fn patternCentrePx(self: *const Engine, lv: Level) ?[3]f32 {
+        const fr = self.frame(lv) catch return null;
+        const t = self.translationOf(&self.geo, lv) catch return null;
+        var d: [3]f64 = .{ 0, 0, 0 };
+        for (0..3) |a| {
+            d[0] -= fr.c0[a] * t[a];
+            d[1] -= fr.c1[a] * t[a];
+            d[2] += fr.c2[a] * t[a];
+        }
+        return .{ @floatCast(d[0]), @floatCast(d[1]), @floatCast(@abs(d[2])) };
+    }
+
+    /// A detector pixel's solid angle as settings.pixel_angle_deg makes it, against the
+    /// geometry's (1 without it).
+    fn pixelScale(self: *const Engine, lv: Level) f64 {
+        if (!(self.set.pixel_angle_deg > 0)) return 1;
+        const fr = self.frame(lv) catch return 1;
+        const t = self.translationOf(&self.geo, lv) catch return 1;
+        const dist = @abs(fr.c2[0] * t[0] + fr.c2[1] * t[1] + fr.c2[2] * t[2]);
+        const r = self.pixelAngle(lv) * dist;
+        return if (r > 0) r * r else 1;
+    }
+
+    /// The steps of the smoothing ladder (detector.MasterGpu) that a level's pixels under the
+    /// mask need, from the pixel farthest from the pattern centre to the nearest: what each
+    /// averages of a master of `side` (settings.master_antialias), with the extra smoothing
+    /// (settings.master_smooth). Taken on a lattice of pixels that holds the pattern's edges,
+    /// and at the pixel nearest the source point.
+    pub fn smoothingRange(self: *const Engine, side: u32, lv: Level) !Footprints {
+        const fr = try self.frame(lv);
+        const t = try self.translationOf(&self.geo, lv);
+        const probe: Probe = .{ .fr = fr, .t = t, .side = side, .antialias = self.set.master_antialias, .extra = self.set.master_smooth, .scale = self.pixelScale(lv) };
+        const h: f64 = @floatFromInt(fr.pat_h);
+        const w: f64 = @floatFromInt(fr.pat_w);
+        var r: Footprints = .{};
+        const nr = @min(fr.pat_h, 64);
+        const nc = @min(fr.pat_w, 64);
+        for (0..nr) |a| for (0..nc) |b| {
+            const row = @as(f64, @floatFromInt(a)) * (h - 1) / @as(f64, @floatFromInt(@max(nr - 1, 1)));
+            const col = @as(f64, @floatFromInt(b)) * (w - 1) / @as(f64, @floatFromInt(@max(nc - 1, 1)));
+            if (inMask(fr.mask, row, col)) probe.take(row, col, &r);
+        };
+        // the pixel nearest the source point: its foot on the detector, held to the pattern
+        // and the mask
+        var row = std.math.clamp(-(fr.c0[0] * t[0] + fr.c0[1] * t[1] + fr.c0[2] * t[2]), 0, h - 1);
+        var col = std.math.clamp(-(fr.c1[0] * t[0] + fr.c1[1] * t[1] + fr.c1[2] * t[2]), 0, w - 1);
+        if (fr.mask[2] > 0 and !inMask(fr.mask, row, col)) {
+            const dr = row - fr.mask[0];
+            const dc = col - fr.mask[1];
+            const f = @sqrt(fr.mask[2] / (dr * dr + dc * dc));
+            row = fr.mask[0] + dr * f;
+            col = fr.mask[1] + dc * f;
+        }
+        probe.take(row, col, &r);
+        if (r.lo > r.hi) return error.NoPixels;
+        return r;
+    }
+
+    /// What a level's pixels average of a master (smoothingRange): the steps of the smoothing
+    /// ladder they need, and the footprints (k², master pixels) of the pixel farthest from
+    /// the pattern centre and the nearest.
+    pub const Footprints = struct {
+        lo: i32 = std.math.maxInt(i32),
+        hi: i32 = std.math.minInt(i32),
+        k2_far: f64 = std.math.inf(f64),
+        k2_near: f64 = 0,
+    };
+
+    const Probe = struct {
+        fr: spherical.Frame,
+        t: rot.Vec3,
+        side: u32,
+        antialias: bool,
+        extra: f64,
+        scale: f64,
+
+        fn take(self: Probe, row: f64, col: f64, r: *Footprints) void {
+            const M = detector.MasterGpu;
+            var u: [3]f64 = undefined;
+            for (0..3) |a| u[a] = self.fr.c0[a] * row + self.fr.c1[a] * col + self.t[a];
+            const k2 = M.footprint(self.side, self.fr.c2, u, self.scale);
+            const j = M.stepOf(M.sigma2Of(k2, self.antialias, self.extra));
+            r.lo = @min(r.lo, j);
+            r.hi = @max(r.hi, j);
+            r.k2_far = @min(r.k2_far, k2);
+            r.k2_near = @max(r.k2_near, k2);
+        }
+    };
+
+    fn inMask(mask: [3]f32, row: f64, col: f64) bool {
+        const dr = row - mask[0];
+        const dc = col - mask[1];
+        return mask[2] <= 0 or dr * dr + dc * dc <= mask[2] * (1 + 1e-6);
+    }
+
+    /// How the first phase's master is smoothed for the level refinement works at
+    /// (`ze_smoothing`): a detector pixel's footprint and the sigma it reads, nearest the
+    /// pattern centre and farthest from it, and the smoothings stacked.
+    pub const Smoothing = extern struct {
+        /// master pixels across a detector pixel's footprint
+        k_near: f64 = 0,
+        k_far: f64 = 0,
+        /// sigma there, master pixels
+        sigma_near: f64 = 0,
+        sigma_far: f64 = 0,
+        side: u32 = 0,
+        levels: u32 = 0,
+        /// the steps stacked (detector.MasterGpu)
+        lo: i32 = -1,
+        hi: i32 = -1,
+        stride: i32 = 1,
+        pad: u32 = 0,
+    };
+
+    pub fn smoothing(self: *const Engine) !Smoothing {
+        if (self.phases.items.len == 0) return error.NoPhases;
+        const lv = self.levelOf(.refine);
+        const p = &self.phases.items[0];
+        const side = p.master.side;
+        const r = try self.smoothingRange(side, lv);
+        const key = self.bakeKeyOf(p, lv);
+        const M = detector.MasterGpu;
+        const s = &self.set;
+        const plain = key.px_q == std.math.minInt(i32) or (key.hi < 0 and !key.bandpass and !key.clahe);
+        return .{
+            .k_near = @sqrt(r.k2_near),
+            .k_far = @sqrt(r.k2_far),
+            .sigma_near = @sqrt(M.sigma2Of(r.k2_near, s.master_antialias, s.master_smooth)),
+            .sigma_far = @sqrt(M.sigma2Of(r.k2_far, s.master_antialias, s.master_smooth)),
+            .side = side,
+            .levels = if (plain) 1 else @intCast(@divTrunc(key.hi - key.lo, key.stride) + 1),
+            .lo = if (plain) -1 else key.lo,
+            .hi = if (plain) -1 else key.hi,
+            .stride = key.stride,
+        };
     }
 
     /// Bring every phase's filtered master up to date with the settings and the geometry, at
@@ -1861,17 +2323,25 @@ pub const Engine = struct {
         for (self.phases.items) |*p| for (levels) |lv| {
             const k = @intFromEnum(lv);
             const key = self.bakeKeyOf(p, lv);
-            if (p.baked[k] != null and std.meta.eql(p.baked[k].?, key)) continue;
-            try self.bakeMaster(p, lv, key);
-            self.prep.gradient(p.det[k].buf, p.master.side, &p.det[k].grad);
-            p.baked[k] = key;
-            p.serial[k] +%= 1;
+            if (p.baked[k] == null or !std.meta.eql(p.baked[k].?, key)) {
+                try self.bakeMaster(p, lv, key);
+                p.baked[k] = key;
+                p.serial[k] +%= 1;
+            }
+            // (which smoothing a pixel reads: set every time; the tables stay)
+            p.det[k].antialias = self.set.master_antialias;
+            p.det[k].extra = @floatCast(self.set.master_smooth);
+            p.det[k].scale = @floatCast(self.pixelScale(lv));
+            p.det[k].centre = self.patternCentrePx(lv) orelse p.det[k].centre;
         };
     }
 
-    /// Filter the master's sheets for a level (on the device), normalize them together and
-    /// keep them on both sides. The order is the patterns': what a pixel averages (smoothing),
-    /// CLAHE, band pass.
+    /// Filter the master's sheets for a level (on the device) at each smoothing the key
+    /// stacks, normalize them all by one mean and one spread (a lighter smoothing keeps more
+    /// contrast, as a smaller pixel does), and keep them on the device with their gradients;
+    /// the host keeps the smoothing at the pattern centre (`work`: the harmonics, the views and
+    /// the plane fit's own masters start from it). The order is the patterns': what a pixel
+    /// averages (smoothing), CLAHE, band pass.
     fn bakeMaster(self: *Engine, p: *Phase, lv: Level, key: BakeKey) !void {
         const g = &self.g;
         const gpa = self.gpa;
@@ -1885,63 +2355,95 @@ pub const Engine = struct {
             p.work[k] = try gpa.alloc(f32, n);
         }
         const work = p.work[k];
-        @memcpy(work, m.raw);
-        g.ensure(&p.det[k].buf, n * 4);
-        p.det[k].side = side;
-        const buf = p.det[k].buf;
-        g.writeSlice(buf, 0, f32, m.raw);
-        if (key.px_q == std.math.minInt(i32)) return;
-        const px = std.math.pow(f64, 1.05, @floatFromInt(key.px_q));
-        const smooth = key.smooth * px;
-        if (!(smooth > 0.05 or key.bandpass or key.clahe)) return;
-        var fine = key.fine * px;
-        if (key.clahe) {
-            self.prep.sphereBlur(buf, side, smooth);
-            self.prep.filter(buf, 2, side, side, .{ .clahe = true, .clahe_grid = key.tiles, .clahe_bins = key.bins, .clahe_clip = key.clip, .normalize = false });
-            // CLAHE works on the sheets as images, which the crystal's symmetry does not
-            // respect: average the result over the master's own point group
-            if (m.ops.len > 1) {
-                const rows = try gpa.alloc([4]f32, m.ops.len * 3);
-                defer gpa.free(rows);
-                for (m.ops, 0..) |op, j| for (0..3) |r| {
-                    rows[j * 3 + r] = .{ @floatCast(op[r * 3]), @floatCast(op[r * 3 + 1]), @floatCast(op[r * 3 + 2]), 0 };
-                };
-                var ops = g.storage(rows.len * 16);
-                defer g.release(&ops);
-                g.writeSlice(ops, 0, [4]f32, rows);
-                self.prep.symmetrize(buf, side, ops, @intCast(m.ops.len));
+        const det = &p.det[k];
+        det.side = side;
+        if (key.px_q == std.math.minInt(i32) or (key.hi < 0 and !key.bandpass and !key.clahe)) {
+            // as loaded
+            det.lo = -1;
+            det.hi = -1;
+            det.stride = 1;
+            @memcpy(work, m.raw);
+            g.ensure(&det.buf, n * 4);
+            g.writeSlice(det.buf, 0, f32, m.raw);
+            self.prep.gradient(det.buf, side, &det.grad);
+            return;
+        }
+        det.lo = key.lo;
+        det.hi = key.hi;
+        det.stride = key.stride;
+        const count: usize = det.levels();
+        g.ensure(&det.buf, count * n * 4);
+        g.ensure(&det.grad, count * n * 16);
+        const px = if (key.px_q == 0) 1 else std.math.pow(f64, 1.05, @floatFromInt(key.px_q));
+        const host = try gpa.alloc(f32, count * n);
+        defer gpa.free(host);
+        const lows = try gpa.alloc(f32, if (key.bandpass) count * n else 0);
+        defer gpa.free(lows);
+        var raw = g.storage(n * 4);
+        defer g.release(&raw);
+        g.writeSlice(raw, 0, f32, m.raw);
+        var buf = g.storage(n * 4);
+        defer g.release(&buf);
+        var low: Buf = .{};
+        defer g.release(&low);
+        if (key.bandpass) low = g.storage(n * 4);
+        // CLAHE works on the sheets as images, which the crystal's symmetry does not respect:
+        // its result is averaged over the master's own point group
+        var ops: Buf = .{};
+        defer g.release(&ops);
+        const symmetric = key.clahe and m.ops.len > 1;
+        if (symmetric) {
+            const rows = try gpa.alloc([4]f32, m.ops.len * 3);
+            defer gpa.free(rows);
+            for (m.ops, 0..) |op, j| for (0..3) |r| {
+                rows[j * 3 + r] = .{ @floatCast(op[r * 3]), @floatCast(op[r * 3 + 1]), @floatCast(op[r * 3 + 2]), 0 };
+            };
+            ops = g.storage(rows.len * 16);
+            g.writeSlice(ops, 0, [4]f32, rows);
+        }
+        for (0..count) |l| {
+            const smooth = detector.MasterGpu.sigmaOf(key.lo + @as(i32, @intCast(l)) * key.stride);
+            g.copy(raw, 0, buf, 0, n * 4);
+            var fine = key.fine * px;
+            if (key.clahe) {
+                self.prep.sphereBlur(buf, side, smooth);
+                self.prep.filter(buf, 2, side, side, .{ .clahe = true, .clahe_grid = key.tiles, .clahe_bins = key.bins, .clahe_clip = key.clip, .normalize = false });
+                if (symmetric) self.prep.symmetrize(buf, side, ops, @intCast(m.ops.len));
+            } else {
+                // what the pixel averages and the band pass's fine Gaussian compose into one
+                fine = @sqrt(smooth * smooth + fine * fine);
+                if (!key.bandpass) self.prep.sphereBlur(buf, side, smooth);
             }
-        } else {
-            // what the pixel averages and the band pass's fine Gaussian compose into one
-            fine = @sqrt(smooth * smooth + fine * fine);
-            if (!key.bandpass) self.prep.sphereBlur(buf, side, smooth);
+            if (key.bandpass) {
+                // the difference of two smoothings on the sphere
+                g.copy(buf, 0, low, 0, n * 4);
+                self.prep.sphereBlur(buf, side, fine);
+                self.prep.sphereBlur(low, side, key.coarse * px);
+                g.read(low, 0, std.mem.sliceAsBytes(lows[l * n ..][0..n]));
+            }
+            g.read(buf, 0, std.mem.sliceAsBytes(host[l * n ..][0..n]));
         }
-        if (key.bandpass) {
-            // the difference of two smoothings on the sphere
-            var low = g.storage(n * 4);
-            defer g.release(&low);
-            g.copy(buf, 0, low, 0, n * 4);
-            self.prep.sphereBlur(buf, side, fine);
-            self.prep.sphereBlur(low, side, key.coarse * px);
-            const lo_h = try gpa.alloc(f32, n);
-            defer gpa.free(lo_h);
-            g.read(buf, 0, std.mem.sliceAsBytes(work));
-            g.read(low, 0, std.mem.sliceAsBytes(lo_h));
-            try g.wait();
-            for (work, lo_h) |*v, l| v.* -= l;
-        } else {
-            g.read(buf, 0, std.mem.sliceAsBytes(work));
-            try g.wait();
-        }
-        // one scale for both sheets again
+        try g.wait();
+        if (key.bandpass) for (host, lows) |*v, lw| {
+            v.* -= lw;
+        };
+        // one mean and one scale for every sheet of every smoothing
         var sum: f64 = 0;
-        for (work) |v| sum += v;
-        const mean = sum / @as(f64, @floatFromInt(n));
+        for (host) |v| sum += v;
+        const mean = sum / @as(f64, @floatFromInt(host.len));
         var ss: f64 = 0;
-        for (work) |v| ss += (v - mean) * (v - mean);
-        const scale = 1.0 / @max(@sqrt(ss / @as(f64, @floatFromInt(n))), 1e-30);
-        for (work) |*v| v.* = @floatCast((v.* - mean) * scale);
-        g.writeSlice(buf, 0, f32, work);
+        for (host) |v| ss += (v - mean) * (v - mean);
+        const scale = 1.0 / @max(@sqrt(ss / @as(f64, @floatFromInt(host.len))), 1e-30);
+        for (host) |*v| v.* = @floatCast((v.* - mean) * scale);
+        g.writeSlice(det.buf, 0, f32, host);
+        var grad: Buf = .{};
+        defer g.release(&grad);
+        for (0..count) |l| {
+            g.copy(det.buf, l * n * 4, buf, 0, n * 4);
+            self.prep.gradient(buf, side, &grad);
+            g.copy(grad, 0, det.grad, l * n * 16, n * 16);
+        }
+        @memcpy(work, host[(count - 1) * n ..][0..n]);
     }
 
     /// Spherical indexing at bandwidth L against every phase's master as filtered for `lv`
@@ -2005,108 +2507,210 @@ pub const Engine = struct {
         }
     }
 
-    /// The phase's dictionary: points of a cubochoric grid of N per half edge whose
-    /// orientation is its own fundamental-zone representative.
+    /// The phase's dictionary: a Hopf grid of its rotations (hopf.zig, Zachary Varley's
+    /// zxtalori), every orientation of SO(3) modulo them once and never cut at the zone's
+    /// boundary, at the frequency whose count is nearest what a cubochoric grid of N points per
+    /// half edge holds, (2N + 1)³ / |rotations|. Each entry comes with its change over a third of
+    /// a step along the grid's three axes, two across its direction (q z) and one along its
+    /// fibre (about the sample's z), by which project_antialias takes the mean of 27 simulations
+    /// over its cell.
     fn prepareDictionary(self: *Engine, p: *Phase, N: u32) !void {
         const gpa = self.gpa;
         if (p.dict_grid == N and p.dict.len != 0) return;
         if (p.takeDictionary(&self.g, N)) return;
+        // per entry: the orientation (4), then its change along each axis (3 × 4)
         var list: std.ArrayList(f32) = .empty;
-        errdefer list.deinit(gpa);
+        defer list.deinit(gpa);
         const ops = p.master.rotations();
-        const a = rot.cubochoric_half_edge;
-        const nf: f64 = @floatFromInt(N);
-        var i: i64 = -@as(i64, N);
-        while (i <= N) : (i += 1) {
-            var j: i64 = -@as(i64, N);
-            while (j <= N) : (j += 1) {
-                var k: i64 = -@as(i64, N);
-                while (k <= N) : (k += 1) {
-                    const q = rot.qstd(rot.fromCubochoric(.{ a * @as(f64, @floatFromInt(i)) / nf, a * @as(f64, @floatFromInt(j)) / nf, a * @as(f64, @floatFromInt(k)) / nf }));
-                    var in_fz = true;
-                    for (ops[1..]) |g| {
-                        if (@abs(rot.qmul(g, q)[0]) > q[0] + 1e-9) {
-                            in_fz = false;
-                            break;
-                        }
-                    }
-                    if (!in_fz) continue;
-                    for (q) |c| try list.append(gpa, @floatCast(c));
-                }
+        const mt = try hopf_mod.match(ops);
+        const side: u64 = 2 * @as(u64, N) + 1;
+        const f = hopf_mod.frequencyForCount(mt.group, side * side * side / ops.len);
+        const pts = try hopf_mod.points(gpa, mt.group, f);
+        defer gpa.free(pts);
+        const across = hopf_mod.spacing(mt.group, f);
+        const along = 2 * std.math.pi / @as(f64, @floatFromInt(hopf_mod.fibreCount(hopf_mod.rootOf(mt.group), f)));
+        try list.ensureTotalCapacity(gpa, 16 * pts.len);
+        for (pts) |q_std| {
+            // into the phase's frame: its rotations are A H A⁻¹
+            const q = rot.qmul(mt.a, q_std);
+            const n = rot.qapply(q, .{ 0, 0, 1 });
+            var t1 = rot.cross(n, .{ 0, 0, 1 });
+            if (rot.norm(t1) < 1e-6) t1 = .{ 1, 0, 0 };
+            t1 = rot.normalize(t1);
+            const t2 = rot.cross(n, t1);
+            // d/dε of exp(ε t) q (turning q z across) and of q exp(ε z) (along the fibre), a
+            // third of a step
+            const j1 = rot.qmul(.{ 0, t1[0], t1[1], t1[2] }, q);
+            const j2 = rot.qmul(.{ 0, t2[0], t2[1], t2[2] }, q);
+            const j3 = rot.qmul(q, .{ 0, 0, 0, 1 });
+            for (q) |c| list.appendAssumeCapacity(@floatCast(c));
+            for ([_]rot.Quat{ j1, j2, j3 }, [_]f64{ across, across, along }) |jq, st| {
+                for (jq) |c| list.appendAssumeCapacity(@floatCast(c * st / 6));
             }
         }
-        p.dict = try list.toOwnedSlice(gpa);
-        p.dict_grid = N;
+        const n_e = list.items.len / 16;
         // in a shuffled order (the same every time): a run of grid neighbours is no sample of
-        // the dictionary, and Oja's rule learns from one run at a time
+        // the dictionary, and its components are learned from a sample
         var prng = std.Random.DefaultPrng.init(0x6469_6374);
         const r = prng.random();
-        var left = p.dict.len / 4;
+        var left = n_e;
         while (left > 1) : (left -= 1) {
             const j = r.uintLessThan(usize, left);
-            const hi = p.dict[4 * (left - 1) ..][0..4];
-            const lo = p.dict[4 * j ..][0..4];
+            const hi = list.items[16 * (left - 1) ..][0..16];
+            const lo = list.items[16 * j ..][0..16];
             const tmp = hi.*;
             hi.* = lo.*;
             lo.* = tmp;
         }
+        p.dict = try gpa.alloc(f32, 4 * n_e);
+        const jac = try gpa.alloc(f32, 12 * n_e);
+        defer gpa.free(jac);
+        for (0..n_e) |e| {
+            @memcpy(p.dict[4 * e ..][0..4], list.items[16 * e ..][0..4]);
+            @memcpy(jac[12 * e ..][0..12], list.items[16 * e + 4 ..][0..12]);
+        }
+        p.dict_grid = N;
         self.g.ensure(&p.dict_gpu, p.dict.len * 4);
         self.g.writeSlice(p.dict_gpu, 0, f32, p.dict);
-        self.events.log("dictionary: {d} orientations for the rotations {s} (grid {d})", .{ p.dict.len / 4, p.master.rotation.rotationName(), N });
+        self.g.ensure(&p.dict_jac, jac.len * 4);
+        self.g.writeSlice(p.dict_jac, 0, f32, jac);
+        self.events.log("dictionary: the Hopf grid of {s} at frequency {d}, {d} orientations ({d:.2}° across the direction, {d:.2}° along the fibre; grid {d}'s size)", .{ @tagName(mt.group), f, p.dict.len / 4, std.math.radiansToDegrees(across), std.math.radiansToDegrees(along), N });
     }
 
-    /// The phase's dictionary as its leading components: learned by Oja's rule while the
-    /// dictionary is simulated (at the reference detector position `t`, the search's level),
-    /// then every entry's coefficients. Kept until the dictionary, the geometry, the filters
-    /// or the settings change.
+    /// The phase's dictionary as its leading components: learned by Oja's rule from a sample of
+    /// the dictionary (its first entries, in their shuffled order) simulated at the reference
+    /// detector position `t` (the search's level), then every entry's coefficients. With
+    /// pca_components 0 the components learned are cut to the fewest leading ones that hold
+    /// 98 % of the sample's variance (Oja's rule with Gram–Schmidt after each step leaves them
+    /// in order of what they hold), and held to what one binding of the device can keep for
+    /// every entry. Kept until the dictionary, the geometry, the filters or the settings change.
     fn preparePca(self: *Engine, p: *Phase, N: u32, lv: Level, fr: spherical.Frame, t: [3]f32) !void {
         const g = &self.g;
         const s = &self.set;
         try self.prepareDictionary(p, N);
         const total: u32 = @intCast(p.dict.len / 4);
         const px: u32 = fr.pat_h * fr.pat_w;
-        const k: u32 = @min(s.pca_components, @min(px, total));
-        const key: PcaKey = .{ .grid = N, .k = k, .epochs = s.pca_epochs, .level = lv, .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] } };
-        if (p.pca_key != null and std.meta.eql(p.pca_key.?, key)) return;
+        // the patterns' dimension: the pixels under the mask
+        var lit: u32 = 0;
+        for (0..fr.pat_h) |r| for (0..fr.pat_w) |c| {
+            if (inMask(fr.mask, @floatFromInt(r), @floatFromInt(c))) lit += 1;
+        };
+        const auto = s.pca_components == 0;
+        const room: u64 = @min(g.lim.max_storage_binding, g.lim.max_buffer) / (@as(u64, total) * 4);
+        var k: u32 = @min(if (auto) 1024 else s.pca_components, @min(lit, total));
+        if (room < k) {
+            if (!auto or room < 16) return error.DictionaryTooLargeForPca;
+            k = @intCast(room);
+        }
+        // the sample: 8192 entries, or 8 per component when more (about what the learned
+        // components need to be those of the whole dictionary)
+        const sample: u32 = @min(total, @max(8192, 8 * k));
+        // (the entries' norms under the noise's weights, which the patterns carry)
+        const wt = try self.noiseWeights(lv);
+        const key: PcaKey = .{ .sample = sample, .grid = N, .k = k, .auto = auto, .antialias = s.dict_antialias, .epochs = s.pca_epochs, .level = lv, .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = self.weightsHash(lv, wt) };
+        if (p.pca_key) |old| {
+            var o = old;
+            o.kept = 0;
+            if (std.meta.eql(o, key)) return;
+        }
         p.pca_key = null;
-        if (@as(u64, total) * k * 4 > @min(g.lim.max_storage_binding, g.lim.max_buffer)) return error.DictionaryTooLargeForPca;
         const m = p.det[@intFromEnum(lv)];
+        const jac: ?Buf = if (s.dict_antialias) p.dict_jac else null;
         // dictionary entries per step: about 64 MiB of simulated patterns
         const chunk: u32 = @min(total, @as(u32, @intCast(std.math.clamp((64 << 20) / (@as(u64, px) * 4), 256, 4096))));
-        try self.pca.begin(&p.pca_w, k, px);
+        const per_pass = (sample + chunk - 1) / chunk;
+        const all_steps = s.pca_epochs * per_pass + per_pass + (total + chunk - 1) / chunk;
         var steps: u32 = 0;
-        const all_steps = s.pca_epochs * ((total + chunk - 1) / chunk);
+        try self.pca.begin(&p.pca_w, k, px);
         for (0..s.pca_epochs) |_| {
             var d0: u32 = 0;
-            while (d0 < total) : (d0 += chunk) {
+            while (d0 < sample) : (d0 += chunk) {
                 if (self.cancel) return error.Cancelled;
-                const nb = @min(chunk, total - d0);
+                const nb = @min(chunk, sample - d0);
                 steps += 1;
                 // a short tail is no sample: it would pull the basis toward its few patterns
                 if (nb < chunk / 2 and d0 != 0) continue;
-                self.det.dictSims(m, fr, t, p.dict_gpu, nb, d0);
+                self.det.dictSims(m, fr, t, p.dict_gpu, jac, wt, nb, d0);
                 try self.pca.learn(p.pca_w, self.det.sims, nb, k, px);
                 self.events.emit(.{ .kind = "progress", .stage = "pca", .done = steps, .total = all_steps });
             }
         }
-        g.ensure(&p.pca_coef, @as(u64, total) * k * 4);
+        // what each component holds of the sample: every entry is a unit pattern, so the sums
+        // of squared coefficients over the sample, over its size, are shares of its variance
+        self.pca.energyBegin(k);
+        {
+            var d0: u32 = 0;
+            while (d0 < sample) : (d0 += chunk) {
+                const nb = @min(chunk, sample - d0);
+                self.det.dictSims(m, fr, t, p.dict_gpu, jac, wt, nb, d0);
+                g.ensure(&self.pca.y, @as(u64, nb) * k * 4);
+                self.pca.project(p.pca_w, self.det.sims, nb, k, px, self.pca.y, 0);
+                self.pca.energyAdd(self.pca.y, nb, k);
+                steps += 1;
+            }
+        }
+        const share = try self.gpa.alloc(f32, k);
+        defer self.gpa.free(share);
+        g.read(self.pca.energy, 0, std.mem.sliceAsBytes(share));
+        try g.wait();
+        var kept: u32 = k;
+        var held: f64 = 0;
+        for (share, 0..) |e, i| {
+            held += @as(f64, e) / @as(f64, @floatFromInt(sample));
+            if (auto and held >= 0.98 and i + 1 >= 16) {
+                kept = @intCast(i + 1);
+                break;
+            }
+        }
+        g.ensure(&p.pca_coef, @as(u64, total) * kept * 4);
         var d0: u32 = 0;
         while (d0 < total) : (d0 += chunk) {
+            if (self.cancel) return error.Cancelled;
             const nb = @min(chunk, total - d0);
-            self.det.dictSims(m, fr, t, p.dict_gpu, nb, d0);
-            self.pca.project(p.pca_w, self.det.sims, nb, k, px, p.pca_coef, d0);
+            // (a submission a chunk: no one submission keeps a slow device busy for long)
+            if (d0 > 0) g.submit();
+            self.det.dictSims(m, fr, t, p.dict_gpu, jac, wt, nb, d0);
+            self.pca.project(p.pca_w, self.det.sims, nb, kept, px, p.pca_coef, d0);
+            steps += 1;
+            self.events.emit(.{ .kind = "progress", .stage = "pca", .done = steps, .total = all_steps });
         }
-        // how much of the dictionary the components hold: a unit pattern's coefficients have
-        // squared norm equal to the share of it they keep
-        const ns: usize = @min(total, 2048);
-        const head = try self.gpa.alloc(f32, ns * k);
-        defer self.gpa.free(head);
-        g.read(p.pca_coef, 0, std.mem.sliceAsBytes(head));
-        try g.wait();
-        var kept: f64 = 0;
-        for (head) |v| kept += @as(f64, v) * v;
-        p.pca_key = key;
-        self.events.log("dictionary components: {d} of {d} pixels hold {d:.1} % of {d} patterns' variance ({d} steps of Oja's rule)", .{ k, px, 100 * kept / @as(f64, @floatFromInt(ns)), total, self.pca.steps });
+        var done = key;
+        done.kept = kept;
+        p.pca_key = done;
+        self.events.log("dictionary components: {d} hold {d:.1} % of its variance ({d} learned from {d} of its {d} entries by {d} steps of Oja's rule; {d} pixels)", .{ kept, 100 * held, k, sample, total, self.pca.steps, lit });
+    }
+
+    /// The phase's hybrid templates (hybrid.zig): the base of the Hopf grid of its rotations
+    /// (hopf.zig) whose mesh is nearest `hybrid_spacing_deg`, in the phase's own frame,
+    /// simulated at the reference detector position `t` (the search's level). Kept until the
+    /// master, the geometry or the settings change.
+    fn prepareHybrid(self: *Engine, p: *Phase, lv: Level, fr: spherical.Frame, t: [3]f32) !void {
+        const s = &self.set;
+        const gpa = self.gpa;
+        const step = std.math.degreesToRadians(s.hybrid_spacing_deg);
+        const mt = try hopf_mod.match(p.master.rotations());
+        const f = hopf_mod.frequencyFor(mt.group, step);
+        // (the detector at the map's corners: the polar grid reaches past the mask from each)
+        const i = try self.info();
+        var reach: [4][3]f32 = undefined;
+        for ([_]u64{ 0, i.cols - 1, (i.rows - 1) * i.cols, i.rows * i.cols - 1 }, 0..) |cell, c| reach[c] = try self.positionOf(&self.geo, cell, lv);
+        // (the patterns come weighted by the noise (noiseWeights): the templates' norms are taken
+        // under the same weights)
+        const k = @intFromEnum(lv);
+        const wbuf = try self.noiseWeights(lv);
+        const wt: ?[]const f32 = if (wbuf != null and self.wt_host[k].len == @as(usize, fr.pat_h) * fr.pat_w) self.wt_host[k] else null;
+        const key: hybrid_mod.Key = .{ .f = f, .n = @intFromEnum(mt.group), .mo = s.hybrid_angles, .kmax = s.hybrid_frequencies, .antialias = s.dict_antialias, .level = @intFromEnum(lv), .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .reach = reach, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = self.weightsHash(lv, wbuf) };
+        if (p.hybrid.key) |old| {
+            if (std.meta.eql(old, key)) return;
+        }
+        const dirs = try hopf_mod.directions(gpa, mt.group, f);
+        defer gpa.free(dirs);
+        // into the phase's frame: its rotations are A H A⁻¹
+        for (dirs) |*d| d.* = hopf_mod.rotate(mt.a, d.*);
+        const actual = hopf_mod.spacing(mt.group, f);
+        try self.hybrid.build(&self.det, p.det[@intFromEnum(lv)], fr, t, &reach, wt, dirs, actual, s.dict_antialias, s.hybrid_angles, s.hybrid_frequencies, &p.hybrid);
+        p.hybrid.key = key;
+        self.events.log("hybrid: the Hopf grid of {s} at frequency {d}, {d} directions {d:.2}° apart{s}; {d} rings of {d}, angular frequencies 0 to {d}, {d} in-plane angles {d:.2}° apart", .{ @tagName(mt.group), f, p.hybrid.n, std.math.radiansToDegrees(actual), if (s.dict_antialias) ", anti-aliased" else "", p.hybrid.r, p.hybrid.m, p.hybrid.k - 1, p.hybrid.mo, 360.0 / @as(f64, @floatFromInt(p.hybrid.mo)) });
     }
 
     // ── the batch ──
@@ -2183,6 +2787,8 @@ pub const Engine = struct {
         // (its components are learned before the batch is recorded: learning waits on the device)
         if (prm.method == .pca) {
             for (self.phases.items) |*p| try self.preparePca(p, prm.dict_grid, ls, try self.frame(ls), t_avg);
+        } else if (prm.method == .hybrid) {
+            for (self.phases.items) |*p| try self.prepareHybrid(p, ls, try self.frame(ls), t_avg);
         }
         // (what chance gives is measured once for the scan, before this batch's patterns go up:
         // it uses the same buffers)
@@ -2244,24 +2850,33 @@ pub const Engine = struct {
             if (spherical_method) {
                 self.det.seed(fr_r, self.items_gpu[@intFromEnum(lr)], self.peaks.items[pi], 0, n);
             } else if (prm.method == .pca) {
-                const k = p.pca_key.?.k;
+                const k = p.pca_key.?.kept;
                 const total: u32 = @intCast(p.dict.len / 4);
                 g.ensure(&self.pca.y, @as(u64, n) * k * 4);
                 self.pca.project(p.pca_w, self.pats[@intFromEnum(ls)], n, k, fr_s.pat_h * fr_s.pat_w, self.pca.y, 0);
                 try self.det.dictBegin(n);
                 self.pca.match(p.pca_coef.at(1), self.pca.y, n, k, total, 0, self.det.dict_best);
                 self.det.seedDict(fr_r, self.items_gpu[@intFromEnum(lr)], p.dict_gpu, n);
+            } else if (prm.method == .hybrid) {
+                g.ensure(&self.peaks.items[pi], @as(u64, n) * 32);
+                self.hybrid.search(&p.hybrid, fr_s, self.items_gpu[@intFromEnum(ls)], self.pats[@intFromEnum(ls)], n, self.peaks.items[pi]);
+                self.det.seed(fr_r, self.items_gpu[@intFromEnum(lr)], self.peaks.items[pi], 0, n);
             } else {
                 // entries per chunk: about 64 MiB of simulated patterns
                 const chunk: u32 = @intCast(std.math.clamp((64 << 20) / (@as(u64, fr_s.pat_h) * fr_s.pat_w * 4), 64, 16384));
                 try self.prepareDictionary(p, prm.dict_grid);
                 const total: u32 = @intCast(p.dict.len / 4);
+                // (the entries' norms under the noise's weights, which the patterns carry)
+                const wt = try self.noiseWeights(ls);
                 try self.det.dictBegin(n);
                 var d0: u32 = 0;
                 while (d0 < total) : (d0 += chunk) {
                     // (a submission a chunk: no one submission keeps a slow device busy for long)
                     if (d0 > 0) g.submit();
-                    self.det.dictChunk(p.det[@intFromEnum(ls)], fr_s, t_avg, self.pats[@intFromEnum(ls)], p.dict_gpu, @min(chunk, total - d0), d0, n);
+                    const nb = @min(chunk, total - d0);
+                    self.det.dictSims(p.det[@intFromEnum(ls)], fr_s, t_avg, p.dict_gpu, if (s.dict_antialias) p.dict_jac else null, wt, nb, d0);
+                    // (pixel by pixel: the components' match with the pixels as its components)
+                    self.pca.match(self.det.sims.at(1), self.pats[@intFromEnum(ls)], n, fr_s.pat_h * fr_s.pat_w, nb, d0, self.det.dict_best);
                 }
                 self.det.seedDict(fr_r, self.items_gpu[@intFromEnum(lr)], p.dict_gpu, n);
             }
@@ -2364,12 +2979,14 @@ pub const Engine = struct {
         if (n_ph == 0) return error.NoPhases;
         // the key: the settings with those that do not touch a score put aside
         var k = s.*;
-        inline for (.{ "batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refine", "sweeps", "sweep_bandwidth", "sweep_dict_grid", "bandwidth", "dict_grid", "fit_bandwidth", "fit_grid", "refine_iters", "sim_halfw", "sim_rank", "pc_steps", "pc_steps_z", "pc_levels", "pc_top_k", "pca_components", "pca_epochs", "pc_nms", "toy_seed", "toy_rows", "toy_cols", "toy_height", "toy_width", "toy_grains", "toy_noise_seed" }) |f| @field(k, f) = 0;
-        inline for (.{ "toy_counts", "toy_spread_deg", "toy_blank", "toy_background_sigma" }) |f| @field(k, f) = 0;
+        inline for (.{ "batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refine", "sweeps", "sweep_bandwidth", "sweep_dict_grid", "bandwidth", "dict_grid", "fit_bandwidth", "fit_grid", "refine_iters", "sim_halfw", "sim_rank", "pc_steps", "pc_steps_z", "pc_levels", "pc_top_k", "pca_components", "pca_epochs", "hybrid_angles", "hybrid_frequencies", "pc_nms", "toy_seed", "toy_rows", "toy_cols", "toy_height", "toy_width", "toy_grains", "toy_noise_seed" }) |f| @field(k, f) = 0;
+        inline for (.{ "toy_counts", "toy_spread_deg", "toy_blank", "toy_background_sigma", "toy_gain", "toy_bias", "toy_read_noise", "toy_row_noise", "toy_psf", "toy_spot", "toy_brightness_spread" }) |f| @field(k, f) = 0;
+        k.toy_bits = 0;
         k.toy_contrast = 1;
-        inline for (.{ "accept_z", "accept_nmi", "accept_step_deg", "refine_step", "pc_span", "pc_span_z", "pc_shrink", "pc_gate", "pc_kde_sigma", "pc_inlier_radius", "pc_z_min" }) |f| @field(k, f) = 0;
+        inline for (.{ "hybrid_spacing_deg", "accept_z", "accept_nmi", "accept_step_deg", "refine_step", "pc_span", "pc_span_z", "pc_shrink", "pc_gate", "pc_kde_sigma", "pc_inlier_radius", "pc_z_min" }) |f| @field(k, f) = 0;
         k.method = .spherical;
         k.sweep_method = .same;
+        k.dict_antialias = false;
         k.pc_vote = .ballots;
         inline for (.{ "sim_voltage_kv", "sim_tilt_deg", "sim_bin_kev", "sim_dmin_nm", "sim_c_strong", "sim_c_cutoff", "sim_dbdiff_cutoff", "sim_stop" }) |f| @field(k, f) = 0;
         k.sim_correct = false;
@@ -2393,6 +3010,8 @@ pub const Engine = struct {
         h.update(std.mem.asBytes(&self.geo));
         self.calibration.hash(&h);
         h.update(std.mem.asBytes(&self.scan_serial));
+        // (a fit's patterns go unweighted: chance is measured for them apart)
+        h.update(std.mem.asBytes(&self.unweighted));
         for (self.phases.items) |*p| h.update(std.mem.asBytes(&p.serial));
         const key = h.final() | 1;
         if (key == self.chance_key and self.chance_med.len == n_ph) return;
@@ -2631,14 +3250,15 @@ pub const Engine = struct {
                 keep += 1;
             }
             self.events.log("sweep {d} of {d} ({s} {d}): {d} of {d} patterns accepted, {d} left", .{
-                self.index_sweep + 1,                                        s.sweeps,
+                self.index_sweep + 1,                                                                                                                                   s.sweeps,
                 switch (sw.method) {
                     .spherical => "spherical, bandwidth",
                     .dictionary => "dictionary, grid",
-                    .pca => "dictionary components, grid",
+                    .pca => "dictionary PCA, grid",
+                    .hybrid => "hybrid, spacing (0.01°)",
                 },
-                if (sw.method == .spherical) sw.bandwidth else sw.dict_grid, self.index_cells.len - keep,
-                self.index_cells.len,                                        keep,
+                if (sw.method == .spherical) sw.bandwidth else if (sw.method == .hybrid) @as(u32, @intFromFloat(@round(100 * s.hybrid_spacing_deg))) else sw.dict_grid, self.index_cells.len - keep,
+                self.index_cells.len,                                                                                                                                   keep,
             });
             if (keep != 0) {
                 self.index_cells = try self.gpa.realloc(self.index_cells, keep);
@@ -2826,6 +3446,220 @@ pub const Engine = struct {
         return false;
     }
 
+    // ── the detector's noise ──
+
+    /// Measure the detector's noise from the scan (noise.zig): settings.noise_quads quads of
+    /// patterns, three side by side along a map row and the middle's neighbour in the next row
+    /// (their middles on a lattice over the map, fewer when the patterns are large), the more
+    /// alike half of them used, inside the mask. The line goes to settings noise_a and noise_b;
+    /// the curve and each detector pixel's noise stay for `noiseCurve` and the pattern view
+    /// `noise`.
+    pub fn fitNoise(self: *Engine) !noise_mod.Report {
+        const rep = try self.fitScanNoise();
+        try self.fitPhaseNoise();
+        return rep;
+    }
+
+    /// The scan's noise, measured once: what the transform and the views use when the noise
+    /// is not set by hand.
+    pub fn ensureNoise(self: *Engine) !void {
+        if (self.noise_fitted or self.noise_tried) return;
+        self.noise_tried = true;
+        _ = try self.fitScanNoise();
+    }
+
+    /// The most quads a measurement reads: at most 2^27 pixels.
+    fn noiseBudget(self: *const Engine) !usize {
+        const i = try self.info();
+        const px: usize = @as(usize, i.pat_h) * i.pat_w;
+        return @min(self.set.noise_quads, @max(16, (@as(usize, 1) << 27) / (4 * px)));
+    }
+
+    /// The scan's noise from quads whose middles lie on a lattice over the map.
+    fn fitScanNoise(self: *Engine) !noise_mod.Report {
+        const gpa = self.gpa;
+        const i = try self.info();
+        if (i.cols < 3 or i.rows < 2) return error.MapTooNarrow;
+        const mids = try self.lattice(@intCast(try self.noiseBudget()));
+        defer gpa.free(mids);
+        for (mids) |*c| {
+            const row = c.* / i.cols;
+            c.* = row * i.cols + std.math.clamp(c.* % i.cols, 1, i.cols - 2);
+        }
+        const px: usize = @as(usize, i.pat_h) * i.pat_w;
+        if (self.noise_map.len != px) {
+            gpa.free(self.noise_map);
+            self.noise_map = &.{};
+            self.noise_map = try gpa.alloc(f32, px);
+        }
+        self.noise_fitted = false;
+        const rep = try self.measureNoise(mids, &self.noise_curve, self.noise_map);
+        self.noise_report = rep;
+        self.noise_fitted = true;
+        self.noise_fits +%= 1;
+        self.noise_inverse = null;
+        self.events.log("noise: variance {d:.5} × mean + {d:.4} (stored levels, means {d:.1} to {d:.1}); each row's own offset {d:.3}, each column's {d:.3}; correlation with the next pixel {d:.3} along a row, {d:.3} along a column; from {d} quads of {d}", .{ rep.a, rep.b, rep.lo, rep.hi, rep.row_sd, rep.col_sd, rep.corr_x, rep.corr_y, rep.used, rep.quads });
+        return rep;
+    }
+
+    /// Each phase's noise once the scan is indexed with more than one phase: from quads whose
+    /// four cells were all indexed as that phase and accepted, evenly over those. A phase's
+    /// screen yield differs with what its electrons leave behind, so its line can too. Phases
+    /// with fewer than 16 such quads get none.
+    fn fitPhaseNoise(self: *Engine) !void {
+        const gpa = self.gpa;
+        self.noise_phases.clearRetainingCapacity();
+        const i = try self.info();
+        const cells: usize = @as(usize, i.rows) * i.cols;
+        if (self.phases.items.len < 2 or self.res.phase.len != cells or i.cols < 3 or i.rows < 2) return;
+        const budget = try self.noiseBudget();
+        var list: std.ArrayList(u64) = .empty;
+        defer list.deinit(gpa);
+        for (0..self.phases.items.len) |pi| {
+            list.clearRetainingCapacity();
+            const want: i32 = @intCast(pi);
+            for (0..i.rows) |r| for (1..i.cols - 1) |c| {
+                const mid = r * i.cols + c;
+                const below = if (r + 1 < i.rows) mid + i.cols else mid - i.cols;
+                const ok = for ([_]usize{ mid - 1, mid, mid + 1, below }) |x| {
+                    if (self.res.phase[x] != want or self.res.sweep[x] < 0) break false;
+                } else true;
+                if (ok) try list.append(gpa, mid);
+            };
+            if (list.items.len < 16) continue;
+            // evenly over them
+            const n = @min(budget, list.items.len);
+            const mids = try gpa.alloc(u64, n);
+            defer gpa.free(mids);
+            for (mids, 0..) |*m, k| m.* = list.items[(2 * k + 1) * list.items.len / (2 * n)];
+            var out: PhaseNoise = .{ .phase = @intCast(pi), .rep = undefined };
+            out.rep = try self.measureNoise(mids, &out.curve, null);
+            try self.noise_phases.append(gpa, out);
+            self.events.log("noise of phase {d}: variance {d:.5} × mean + {d:.4} (means {d:.1} to {d:.1}; {d} quads of {d})", .{ pi, out.rep.a, out.rep.b, out.rep.lo, out.rep.hi, out.rep.used, n });
+        }
+    }
+
+    /// The noise one phase's cells show (fitPhaseNoise).
+    pub const PhaseNoise = struct {
+        phase: u32,
+        rep: noise_mod.Report,
+        curve: [noise_mod.BINS * 3]f32 = @splat(0),
+    };
+
+    /// Measure the noise on the quads with these middles (each with its left and right
+    /// neighbours and the cell below, or above on the last row): the more alike half, every
+    /// stored pixel (the noise is the camera's: a mask would leave out the dim levels that pin
+    /// the line's foot). `map` (when given) gets each pixel's noise against the line.
+    fn measureNoise(self: *Engine, mids: []const u64, curve: *[noise_mod.BINS * 3]f32, map: ?[]f32) !noise_mod.Report {
+        const gpa = self.gpa;
+        const i = try self.info();
+        const h = i.pat_h;
+        const w = i.pat_w;
+        const px: usize = @as(usize, h) * w;
+        const pb = try self.patternBytes();
+        const n = mids.len;
+        if (n == 0) return error.TooFewPixels;
+        const take = try gpa.alloc(bool, px);
+        defer gpa.free(take);
+        @memset(take, true);
+        const clip: [2]f64 = switch (i.pixel) {
+            .u8 => .{ 0, 255 },
+            .u16 => .{ 0, 65535 },
+            .f32 => .{ -std.math.inf(f64), std.math.inf(f64) },
+        };
+        var trio: [4][]f64 = undefined;
+        for (&trio) |*t| t.* = try gpa.alloc(f64, px);
+        defer for (trio) |t| gpa.free(t);
+        // binned to about 12 pixels across, to tell how alike a quad is
+        const bf: usize = @max(1, @min(h, w) / 12);
+        const bh = h / bf;
+        const bw = w / bf;
+        var coarse: [4][]f64 = undefined;
+        for (&coarse) |*t| t.* = try gpa.alloc(f64, bh * bw);
+        defer for (coarse) |t| gpa.free(t);
+        // a read at a time: at most 32 MB of stored patterns
+        const cn: usize = @max(1, (32 << 20) / (4 * pb));
+        const cells = try gpa.alloc(u64, 4 * @min(cn, n));
+        defer gpa.free(cells);
+        const quad = struct {
+            fn of(c: u64, rows: u64, cols: u64, out: []u64) void {
+                const row = c / cols;
+                const below = if (row + 1 < rows) c + cols else c - cols;
+                out[0..4].* = .{ c - 1, c, c + 1, below };
+            }
+        };
+
+        // pass 1: how alike each quad is, and the levels the middles take
+        const score = try gpa.alloc(f64, n);
+        defer gpa.free(score);
+        var sample: std.ArrayList(f64) = .empty;
+        defer sample.deinit(gpa);
+        const stride: usize = @max(1, n * px / (1 << 20));
+        var t0: usize = 0;
+        while (t0 < n) {
+            if (self.cancel) return error.Cancelled;
+            const k = @min(cn, n - t0);
+            for (0..k) |j| quad.of(mids[t0 + j], i.rows, i.cols, cells[4 * j ..]);
+            const bytes = try self.readCells(cells[0 .. 4 * k], false);
+            for (0..k) |j| {
+                for (0..4) |q| {
+                    noise_mod.decode(i.pixel, bytes[(4 * j + q) * pb ..][0..pb], trio[q]);
+                    noise_mod.binDown(trio[q], h, w, bf, coarse[q]);
+                }
+                score[t0 + j] = @min(@min(noise_mod.ncc(coarse[1], coarse[0]), noise_mod.ncc(coarse[1], coarse[2])), noise_mod.ncc(coarse[1], coarse[3]));
+                var p: usize = (t0 + j) % stride;
+                while (p < px) : (p += stride) {
+                    if (trio[1][p] > clip[0] and trio[1][p] < clip[1]) try sample.append(gpa, trio[1][p]);
+                }
+            }
+            t0 += k;
+            self.events.emit(.{ .kind = "progress", .stage = "noise", .done = t0, .total = 2 * n });
+        }
+        if (sample.items.len < 64) return error.TooFewPixels;
+        std.mem.sort(f64, sample.items, {}, std.sort.asc(f64));
+        const q = struct {
+            fn at(v: []const f64, f: f64) f64 {
+                return v[@min(v.len - 1, @as(usize, @intFromFloat(f * @as(f64, @floatFromInt(v.len)))))];
+            }
+        };
+        var range: [2]f64 = .{ q.at(sample.items, 0.005), q.at(sample.items, 0.995) };
+        if (!(range[1] > range[0])) range[1] = range[0] + 1;
+        // the more alike half
+        const sorted = try gpa.dupe(f64, score);
+        defer gpa.free(sorted);
+        std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+        const cut_at = sorted[n / 2];
+
+        // pass 2: the sums over the quads kept
+        var acc = try noise_mod.Acc.init(gpa, h, w, take, clip, range);
+        defer acc.deinit(gpa);
+        var kept: std.ArrayList(u64) = .empty;
+        defer kept.deinit(gpa);
+        for (mids, score) |c, sc| if (sc >= cut_at) try kept.append(gpa, c);
+        t0 = 0;
+        while (t0 < kept.items.len) {
+            if (self.cancel) return error.Cancelled;
+            const k = @min(cn, kept.items.len - t0);
+            for (0..k) |j| quad.of(kept.items[t0 + j], i.rows, i.cols, cells[4 * j ..]);
+            const bytes = try self.readCells(cells[0 .. 4 * k], false);
+            for (0..k) |j| {
+                for (0..4) |qq| noise_mod.decode(i.pixel, bytes[(4 * j + qq) * pb ..][0..pb], trio[qq]);
+                acc.add(trio[0], trio[1], trio[2], trio[3]);
+            }
+            t0 += k;
+            self.events.emit(.{ .kind = "progress", .stage = "noise", .done = n + t0 * n / @max(kept.items.len, 1), .total = 2 * n });
+        }
+        const scratch = try gpa.alloc(f32, if (map == null) px else 0);
+        defer gpa.free(scratch);
+        return acc.finish(@intCast(n), curve, map orelse scratch);
+    }
+
+    /// The variance curve the last noise fit measured: (mean, variance, pixels) per bin; null
+    /// when there was none.
+    pub fn noiseCurve(self: *const Engine) ?[]const f32 {
+        return if (self.noise_fitted) &self.noise_curve else null;
+    }
+
     // ── looking at things ──
 
     /// How far along the pipeline a pattern is looked at.
@@ -2838,6 +3672,12 @@ pub const Engine = struct {
         averaged = 2,
         /// not a pattern: the static background, as it is subtracted at this size
         background = 3,
+        /// not a pattern: each detector pixel's noise against what the last noise fit's line
+        /// gives for its mean (1: as the line says; 0: not measured)
+        noise = 4,
+        /// not a pattern: each pixel's weight from the noise (noiseWeights; 1 everywhere when
+        /// there are none)
+        weights = 5,
     };
 
     /// One pattern as f32 at a level, at a stage of the pipeline. When it was averaged with
@@ -2854,6 +3694,28 @@ pub const Engine = struct {
             try g.wait();
             return;
         }
+        if (view == .weights) {
+            if (self.set.noise_weights and !(self.set.noise_a > 0)) self.ensureNoise() catch |err| switch (err) {
+                error.Cancelled => return err,
+                else => {},
+            };
+            const wt = try self.noiseWeights(lv) orelse {
+                @memset(out, 1);
+                return;
+            };
+            g.read(wt, 0, std.mem.sliceAsBytes(out));
+            try g.wait();
+            return;
+        }
+        if (view == .noise) {
+            if (!self.noise_fitted) return error.NoNoiseFit;
+            const i = try self.info();
+            const full = try self.gpa.alloc(f32, self.noise_map.len);
+            defer self.gpa.free(full);
+            for (full, self.noise_map) |*o, v| o.* = if (std.math.isNan(v)) 0 else v;
+            try reduce.patterns(self.gpa, std.mem.sliceAsBytes(full), 1, i.pat_h, i.pat_w, 4, self.binOf(lv), out);
+            return;
+        }
         if (view == .stored) {
             const bytes = try self.readCells(&.{cell}, false);
             try self.uploadLevel(lv, &.{cell}, bytes, null);
@@ -2862,6 +3724,13 @@ pub const Engine = struct {
         }
         g.read(self.pats[@intFromEnum(lv)], 0, std.mem.sliceAsBytes(out));
         try g.wait();
+        // averaged through the transform: back in stored levels by its exact unbiased inverse
+        if (view == .averaged) if (self.anscombeAt(lv)) |ab| {
+            const hit = if (self.noise_inverse) |c| std.mem.eql(f32, &c.ab, &ab) else false;
+            if (!hit) self.noise_inverse = .{ .ab = ab, .inv = noise_mod.Inverse.init(.{ ab[0], ab[1] }) };
+            const inv = &self.noise_inverse.?.inv;
+            for (out) |*v| v.* = @floatCast(inv.level(v.*));
+        };
         if (!averaged) return;
         self.nl_view = self.nlparSummary();
         const side = 2 * nlpar_mod.Window.reachOf(self.set.nlpar_radius, self.set.nlpar_iterations) + 1;
@@ -2953,147 +3822,199 @@ pub const Engine = struct {
         try self.g.wait();
     }
 
-    /// A toy scan from the phases loaded (settings toy_*), in place of whatever scan was open:
-    /// grains by nearest of toy_grains random points, each with a random orientation and
-    /// phase, every cell simulated as it would be recorded under the present geometry, laid on
-    /// a background and counted as electrons. The microstructure comes from toy_seed and the
-    /// counting from toy_noise_seed; the patterns themselves are the device's arithmetic.
-    /// The answer goes to `quats` (4 per cell: w, x, y, z), `phase` (−1: a blank cell) and
-    /// `grain` (the cell's grain).
+    /// A toy scan from the phases loaded (settings toy_*), in place of whatever scan was open
+    /// (toy.zig draws the microstructure; toy.wgsl is the detector). Every cell is simulated as
+    /// it would be recorded under the present geometry, from each part of its spot, laid on a
+    /// background, counted as electrons and read out by the camera. The microstructure comes
+    /// from toy_seed and the noise from toy_noise_seed; the patterns themselves are the
+    /// device's arithmetic. The answer goes to `quats` (4 per cell: w, x, y, z), `phase` (−1: a
+    /// blank cell) and `grain` (the grain at the cell's centre).
     pub fn synthesize(self: *Engine, quats: []f32, phase: []i32, grain: []i32) !void {
         const gpa = self.gpa;
+        const g = &self.g;
         const s = self.set;
         const n_ph = self.phases.items.len;
         if (n_ph == 0) return error.NoPhases;
         const n: usize = @as(usize, s.toy_rows) * s.toy_cols;
-        const px: usize = @as(usize, s.toy_height) * s.toy_width;
+        const h = s.toy_height;
+        const w = s.toy_width;
+        const px: usize = @as(usize, h) * w;
         if (quats.len != 4 * n or phase.len != n or grain.len != n) return error.BadLength;
-        const data = try gpa.alloc(f32, n * px);
-        defer gpa.free(data);
-        @memset(data, 0);
-        // an empty scan of the shape first: a cell's place in it is part of its geometry
         const calibration = self.calibration;
         const scan_turn = self.scan_turn;
         var geometry = self.geo;
-        try self.setPatterns(std.mem.sliceAsBytes(data), .f32, s.toy_rows, s.toy_cols, s.toy_height, s.toy_width);
-        // A generic scan without a known pixel size takes the default for this new
-        // detector shape. Oxford's unknown scale remains unknown. Resolve once so
-        // simulation and the final scan use exactly the same geometry.
+        const pixel = toy_mod.pixelOf(s.toy_bits);
+        const bpp = bytesPerPixel(pixel);
+        // the scan's shape first (a cell's place in it is part of its geometry); the patterns
+        // land in its memory as the device makes them
+        {
+            const empty = try gpa.alloc(u8, n * px * bpp);
+            @memset(empty, 0);
+            self.takePatterns(empty, pixel, s.toy_rows, s.toy_cols, h, w);
+            try self.res.resize(gpa, n);
+        }
+        // The memory scan supplies its shape. Keep the effective pose, including
+        // Oxford's unknown pixel size and a fitted plane's new map reference.
         if (calibration.metadata == null and !(geometry.px_um > 0)) geometry.px_um = self.geo.px_um;
         geometry.adoptPlaneReference(s.toy_rows, s.toy_cols);
         self.calibration = calibration;
         self.scan_turn = scan_turn;
         self.geo = geometry;
+        const data = self.source.memory.data;
 
-        // the microstructure
-        var structure = std.Random.DefaultPrng.init(s.toy_seed);
-        const r = structure.random();
-        const Grain = struct { x: f64, y: f64, q: rot.Quat, phase: i32 };
-        const grains = try gpa.alloc(Grain, @min(@as(usize, s.toy_grains), n));
-        defer gpa.free(grains);
-        for (grains) |*gr| {
-            gr.x = r.float(f64) * @as(f64, @floatFromInt(s.toy_cols));
-            gr.y = r.float(f64) * @as(f64, @floatFromInt(s.toy_rows));
-            // four normal numbers, normalized: uniform over the rotations
-            gr.q = rot.qstd(.{ r.floatNorm(f64), r.floatNorm(f64), r.floatNorm(f64), r.floatNorm(f64) });
-            gr.phase = @intCast(r.uintLessThan(usize, n_ph));
-        }
-        // (a rotation vector of three equal normal components has their root-sum-square for its angle)
-        const spread = std.math.degreesToRadians(s.toy_spread_deg) / @sqrt(3.0);
-        for (0..s.toy_rows) |row| for (0..s.toy_cols) |col| {
-            const x = @as(f64, @floatFromInt(col)) + 0.5;
-            const y = @as(f64, @floatFromInt(row)) + 0.5;
-            var best: usize = 0;
-            var best_d: f64 = std.math.inf(f64);
-            for (grains, 0..) |gr, i| {
-                const d = (gr.x - x) * (gr.x - x) + (gr.y - y) * (gr.y - y);
-                if (d < best_d) {
-                    best_d = d;
-                    best = i;
-                }
-            }
-            const at = row * s.toy_cols + col;
-            var q = grains[best].q;
-            if (spread > 0) q = rot.qstd(rot.qmul(rot.so3Exp(.{ spread * r.floatNorm(f64), spread * r.floatNorm(f64), spread * r.floatNorm(f64) }), q));
-            quats[4 * at ..][0..4].* = .{ @floatCast(q[0]), @floatCast(q[1]), @floatCast(q[2]), @floatCast(q[3]) };
-            grain[at] = @intCast(best);
-            phase[at] = if (s.toy_blank > 0 and r.float(f64) < s.toy_blank) -1 else grains[best].phase;
-        };
+        var st = try toy_mod.structure(gpa, s, n_ph, quats, phase, grain);
+        defer st.deinit(gpa);
+        var tk = toy_mod.Toy.init(g);
+        defer tk.deinit();
 
-        // each phase's cells, a readback at a time
         const lv = self.viewLevel(true);
-        const chunk: usize = @max(1, (4 << 20) / px);
-        const cells = try gpa.alloc(u64, chunk);
-        defer gpa.free(cells);
-        const qs = try gpa.alloc(f32, 4 * chunk);
-        defer gpa.free(qs);
-        const sims = try gpa.alloc(f32, chunk * px);
-        defer gpa.free(sims);
-        var made: usize = 0;
-        for (0..n_ph) |p| {
-            var at: usize = 0;
-            while (at < n) {
-                var k: usize = 0;
-                while (at < n and k < chunk) : (at += 1) {
-                    if (phase[at] != @as(i32, @intCast(p))) continue;
-                    cells[k] = at;
-                    qs[4 * k ..][0..4].* = quats[4 * at ..][0..4].*;
-                    k += 1;
+        try self.prepareMasters(&.{lv});
+        const fr = try self.frame(lv);
+        // a chunk's patterns as floats: at most 16 MB
+        const chunk: usize = std.math.clamp((16 << 20) / (px * 4), 1, n);
+        const poses = try gpa.alloc(detector.Pose, chunk);
+        defer gpa.free(poses);
+        const desc = try gpa.alloc(u32, 2 * chunk);
+        defer gpa.free(desc);
+
+        // the simulated patterns' darkest pixel and mean, over every part of every cell
+        const n_parts = st.parts.len;
+        var low: f64 = std.math.inf(f64);
+        var mean: f64 = 0;
+        {
+            const stats = try gpa.alloc(f32, 2 * @max(n_parts, 1));
+            defer gpa.free(stats);
+            const owner = try gpa.alloc(u32, n_parts);
+            defer gpa.free(owner);
+            for (0..n) |c| for (st.first[c]..st.first[c + 1]) |j| {
+                owner[j] = @intCast(c);
+            };
+            var done: usize = 0;
+            for (0..n_ph) |p| {
+                var j: usize = 0;
+                while (j < n_parts) {
+                    var k: usize = 0;
+                    while (j < n_parts and k < chunk) : (j += 1) {
+                        if (st.parts[j].phase != p) continue;
+                        poses[k] = .{ .t = try self.positionOf(&self.geo, owner[j], lv), .pat = 0, .q = st.parts[j].q };
+                        k += 1;
+                    }
+                    if (k == 0) continue;
+                    if (self.cancel) return error.Cancelled;
+                    self.det.setPoses(poses[0..k]);
+                    self.det.project(self.phases.items[p].det[@intFromEnum(lv)], fr, @intCast(k));
+                    tk.measure(self.det.sims, @intCast(k), @intCast(px));
+                    g.read(tk.stats, 0, std.mem.sliceAsBytes(stats[2 * done ..][0 .. 2 * k]));
+                    // (each read has a buffer of its own: the next chunk may reuse the device's)
+                    done += k;
                 }
-                if (k == 0) continue;
-                if (self.cancel) return error.Cancelled;
-                try self.simulate(@intCast(p), cells[0..k], qs[0 .. 4 * k], lv, sims[0 .. k * px]);
-                for (cells[0..k], 0..) |c, i| @memcpy(data[@intCast(c * px)..][0..px], sims[i * px ..][0..px]);
-                made += k;
-                self.events.emit(.{ .kind = "progress", .stage = "synthesize", .done = made, .total = n });
             }
+            try g.wait();
+            for (0..n_parts) |j| {
+                low = @min(low, stats[2 * j]);
+                mean += stats[2 * j + 1];
+            }
+            if (n_parts > 0) mean /= @floatFromInt(n_parts * px);
+        }
+        const norm_gain: f64 = if (n_parts > 0 and mean > low) 1.0 / (mean - low) else 0;
+
+        // the background (mean 1): flat, or a hump over the detector's centre
+        {
+            const back = try gpa.alloc(f32, px);
+            defer gpa.free(back);
+            @memset(back, 1);
+            if (s.toy_background_sigma > 0) {
+                const sg = s.toy_background_sigma * @as(f64, @floatFromInt(w));
+                const hump = try gpa.alloc(f64, px);
+                defer gpa.free(hump);
+                var sum: f64 = 0;
+                for (0..h) |yy| for (0..w) |xx| {
+                    const dx = @as(f64, @floatFromInt(xx)) + 0.5 - 0.5 * @as(f64, @floatFromInt(w));
+                    const dy = @as(f64, @floatFromInt(yy)) + 0.5 - 0.5 * @as(f64, @floatFromInt(h));
+                    const v = @exp(-(dx * dx + dy * dy) / (2 * sg * sg));
+                    hump[yy * w + xx] = v;
+                    sum += v;
+                };
+                for (back, hump) |*b, v| b.* = @floatCast(v * @as(f64, @floatFromInt(px)) / sum);
+            }
+            tk.setBackground(back);
         }
 
-        // the detector: the simulation (its darkest pixel 0, its mean 1) on a background (mean 1)
-        var mean: f64 = 0;
-        var low: f64 = std.math.inf(f64);
-        var crystals: usize = 0;
-        for (0..n) |c| {
-            if (phase[c] < 0) continue;
-            crystals += 1;
-            for (data[c * px ..][0..px]) |v| {
-                mean += v;
-                low = @min(low, v);
+        const cam: toy_mod.Toy.Camera = .{
+            .counts = @floatCast(s.toy_counts),
+            .contrast = @floatCast(s.toy_contrast),
+            .norm_gain = @floatCast(norm_gain),
+            .low = @floatCast(if (n_parts > 0) low else 0),
+            .gain = @floatCast(s.toy_gain),
+            .bias = @floatCast(s.toy_bias),
+            .read_noise = @floatCast(s.toy_read_noise),
+            .row_noise = @floatCast(s.toy_row_noise),
+            .psf = @floatCast(s.toy_psf),
+            .bits = s.toy_bits,
+            .seed = if (s.toy_noise_seed != 0) s.toy_noise_seed else s.toy_seed ^ 0x9E3779B9,
+        };
+        // chunks of whole cells in map order: each mixed from its cells' parts, layer by layer,
+        // counted and read out, then read back while the next one is made
+        tk.reserve(chunk, px, bpp);
+        const cellv = try gpa.alloc([2]f32, chunk);
+        defer gpa.free(cellv);
+        const pb = px * bpp;
+        var host: [2][]u8 = undefined;
+        host[0] = try gpa.alloc(u8, std.mem.alignForward(usize, chunk * pb, 4));
+        defer gpa.free(host[0]);
+        host[1] = try gpa.alloc(u8, std.mem.alignForward(usize, chunk * pb, 4));
+        defer gpa.free(host[1]);
+        const Pending = struct { ticket: u64, c0: usize, k: usize, slot: usize };
+        var pending: ?Pending = null;
+        var c0: usize = 0;
+        var slot: usize = 0;
+        while (c0 < n or pending != null) {
+            var now: ?Pending = null;
+            if (c0 < n) {
+                if (self.cancel) return error.Cancelled;
+                const k = @min(chunk, n - c0);
+                g.clear(tk.mixed);
+                for (0..st.layers) |layer| for (0..n_ph) |p| {
+                    var m: usize = 0;
+                    for (c0..c0 + k) |c| {
+                        const j = st.first[c] + layer;
+                        if (j >= st.first[c + 1] or st.parts[j].phase != p) continue;
+                        poses[m] = .{ .t = try self.positionOf(&self.geo, c, lv), .pat = 0, .q = st.parts[j].q };
+                        desc[2 * m] = @intCast(c - c0);
+                        desc[2 * m + 1] = @bitCast(st.parts[j].share);
+                        m += 1;
+                    }
+                    if (m == 0) continue;
+                    self.det.setPoses(poses[0..m]);
+                    self.det.project(self.phases.items[p].det[@intFromEnum(lv)], fr, @intCast(m));
+                    tk.mix(self.det.sims, desc[0 .. 2 * m], @intCast(m), @intCast(px));
+                };
+                for (0..k) |i| cellv[i] = .{ st.crystalShare(c0 + i), st.bright[c0 + i] };
+                tk.record(cam, cellv[0..k], @intCast(c0), @intCast(k), h, w);
+                g.read(tk.out, 0, host[slot][0..std.mem.alignForward(usize, k * pb, 4)]);
+                now = .{ .ticket = g.readTicket(), .c0 = c0, .k = k, .slot = slot };
+                c0 += k;
+                slot ^= 1;
             }
-        }
-        if (crystals > 0) mean /= @floatFromInt(crystals * px);
-        const gain = if (crystals > 0 and mean > low) 1.0 / (mean - low) else 0;
-        const back = try gpa.alloc(f64, px);
-        defer gpa.free(back);
-        @memset(back, 1);
-        if (s.toy_background_sigma > 0) {
-            const sg = s.toy_background_sigma * @as(f64, @floatFromInt(s.toy_width));
-            var sum: f64 = 0;
-            for (0..s.toy_height) |yy| for (0..s.toy_width) |xx| {
-                const dx = @as(f64, @floatFromInt(xx)) + 0.5 - 0.5 * @as(f64, @floatFromInt(s.toy_width));
-                const dy = @as(f64, @floatFromInt(yy)) + 0.5 - 0.5 * @as(f64, @floatFromInt(s.toy_height));
-                const v = @exp(-(dx * dx + dy * dy) / (2 * sg * sg));
-                back[yy * s.toy_width + xx] = v;
-                sum += v;
-            };
-            for (back) |*v| v.* *= @as(f64, @floatFromInt(px)) / sum;
-        }
-        // counted: the mean pixel toy_counts electrons, every pixel a Poisson draw at its own intensity
-        var counting = std.Random.DefaultPrng.init(if (s.toy_noise_seed != 0) s.toy_noise_seed else @as(u64, s.toy_seed) ^ 0x9E3779B97F4A7C15);
-        const rn = counting.random();
-        for (0..n) |c| {
-            const blank = phase[c] < 0 or gain == 0;
-            for (data[c * px ..][0..px], back) |*v, bg| {
-                const signal = if (blank) 1.0 else (v.* - low) * gain;
-                const intensity = (1 - s.toy_contrast) * bg + s.toy_contrast * signal;
-                v.* = if (s.toy_counts > 0) @floatFromInt(poisson(rn, s.toy_counts * intensity)) else @floatCast(intensity);
+            if (pending) |q| {
+                try g.waitFor(q.ticket);
+                @memcpy(data[q.c0 * pb ..][0 .. q.k * pb], host[q.slot][0 .. q.k * pb]);
+                self.events.emit(.{ .kind = "progress", .stage = "synthesize", .done = q.c0 + q.k, .total = n });
             }
+            pending = now;
         }
-        try self.setPatterns(std.mem.sliceAsBytes(data), .f32, s.toy_rows, s.toy_cols, s.toy_height, s.toy_width);
+        // the scan anew, so that nothing made while it was empty outlives it
+        self.source = .none;
+        self.takePatterns(data, pixel, s.toy_rows, s.toy_cols, h, w);
         self.calibration = calibration;
         self.scan_turn = scan_turn;
         self.geo = geometry;
-        self.events.log("toy scan: {d} × {d} patterns of {d} × {d}, {d} grains of {d} phase(s), {d} blank cells, contrast {d:.2}, {d:.4} electrons a pixel, seed {d}", .{ s.toy_rows, s.toy_cols, s.toy_height, s.toy_width, grains.len, n_ph, n - crystals, s.toy_contrast, s.toy_counts, s.toy_seed });
+        try self.res.resize(gpa, n);
+        var crystals: usize = 0;
+        for (phase) |ph| crystals += @intFromBool(ph >= 0);
+        var across: usize = 0;
+        for (0..n) |c| across += @intFromBool(st.first[c + 1] - st.first[c] > 1);
+        self.events.log("toy scan: {d} × {d} patterns of {d} × {d}, {d} grains of {d} phase(s), {d} blank cells, {d} cells across a boundary, contrast {d:.2}, {d:.4} electrons a pixel, seed {d}", .{ s.toy_rows, s.toy_cols, h, w, @min(@as(usize, s.toy_grains), n), n_ph, n - crystals, across, s.toy_contrast, s.toy_counts, s.toy_seed });
     }
 
     /// A phase's master as the search compares patterns with it (filtered for the search's
@@ -3107,33 +4028,6 @@ pub const Engine = struct {
         @memcpy(out, work);
     }
 };
-
-/// A Poisson draw of mean `lam`: by multiplying uniform numbers for small means (Knuth), by
-/// transformed rejection for larger ones (Hörmann 1993, PTRS).
-fn poisson(r: std.Random, lam: f64) u32 {
-    if (!(lam > 0)) return 0;
-    if (lam < 10) {
-        const limit = @exp(-lam);
-        var k: u32 = 0;
-        var p: f64 = r.float(f64);
-        while (p > limit) : (k += 1) p *= r.float(f64);
-        return k;
-    }
-    const slam = @sqrt(lam);
-    const b = 0.931 + 2.53 * slam;
-    const a = -0.059 + 0.02483 * b;
-    const inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
-    const vr = 0.9277 - 3.6224 / (b - 2);
-    while (true) {
-        const u = r.float(f64) - 0.5;
-        const v = r.float(f64);
-        const us = 0.5 - @abs(u);
-        const kf = @floor((2 * a / us + b) * u + lam + 0.43);
-        if (us >= 0.07 and v <= vr) return @intFromFloat(kf);
-        if (kf < 0 or (us < 0.013 and v > us)) continue;
-        if (@log(v) + @log(inv_alpha) - @log(a / (us * us) + b) <= -lam + kf * @log(lam) - std.math.lgamma(f64, kf + 1)) return @intFromFloat(kf);
-    }
-}
 
 fn bytesPerPixel(pixel: scan_mod.Pixel) usize {
     return switch (pixel) {

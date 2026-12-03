@@ -96,14 +96,14 @@ try {
       document.getElementById('btn-batch-current').click();
       await waitBatch(()=>document.querySelectorAll('#batch-jobs tr').length===expected.length+1);
       const row=[...document.querySelectorAll('#batch-jobs tr')].at(-1);
-      require(row.querySelector('.batch-output-name').textContent.includes('_ZEBSDsolve_BW'+settings.bandwidth),'Default name lacks bandwidth');
+      require(row.querySelector('.batch-output-name').textContent.includes(settings.method==='hybrid'?'_ZEBSDsolve_Hybrid':'_ZEBSDsolve_BW'+settings.bandwidth),'Default name lacks indexing method');
       await editOutputName(row,'Ni_test');
       await ze.index();
       expected.push({chance:ze.resultChance(),snapshot:ze.exportSnapshot(),ang:new TextDecoder().decode(ze.exportText('ang')),ipf:Array.from(ze.map('ipf_z')),ncc:Array.from(ze.map('ncc')),settings:ze.settings,geometry:ze.geometry});
     };
-    await addConfigured({bandwidth:16,fit_bandwidth:16,refine_iters:1,accept_nmi:0.2,roi_x:10,roi_y:10,roi_w:2,roi_h:1});
+    await addConfigured({method:"spherical",bandwidth:16,fit_bandwidth:16,refine_iters:1,accept_nmi:0.2,roi_x:10,roi_y:10,roi_w:2,roi_h:1});
     const geo=ze.geometry;geo.pc=[geo.pc[0]+0.001,geo.pc[1],geo.pc[2]];
-    await addConfigured({bandwidth:24,binning:2,roi_x:20,roi_y:20,roi_w:1,roi_h:2},geo);
+    await addConfigured({method:"hybrid",bandwidth:24,binning:2,roi_x:20,roi_y:20,roi_w:1,roi_h:2},geo);
     window.beforeBatch={settings:ze.settings,geometry:ze.geometry,selected:ze.exportSnapshot().results.quaternions};
     const root=await navigator.storage.getDirectory();
     window.testOutput=await root.getDirectoryHandle('zebsdsolve-batch-'+Date.now(),{create:true});
@@ -113,6 +113,7 @@ try {
     document.getElementById('btn-batch-folder').click();
     await waitBatch(()=>[...document.querySelectorAll('#batch-jobs tr')].every(row=>row.children[1].textContent===testOutput.name));
     document.getElementById('btn-batch-run').click();
+    await waitBatch(()=>document.getElementById('app').dataset.batchLive==='1' && !document.getElementById('batch-live-workspace').hidden);
     await waitBatch(()=>document.querySelectorAll('#batch-jobs tr[data-status=complete]').length===2 && document.getElementById('app').dataset.busy==='0');
     require(JSON.stringify(ze.settings)===JSON.stringify(beforeBatch.settings),'Interactive settings changed');
     require(JSON.stringify(ze.geometry)===JSON.stringify(beforeBatch.geometry),'Interactive geometry changed');
@@ -180,9 +181,9 @@ try {
       require(document.getElementById('btn-ang').disabled===false,'Restored export disabled');
       const chance=expected[k].chance;
       const threshold=(expected[k].settings.accept_nmi-chance.median)/chance.spread;
-      require(document.getElementById('z-hint').textContent.includes('(z '+threshold.toFixed(1)+')'),'Restored absolute NMI threshold lost measured chance: '+document.getElementById('z-hint').textContent);
-      await waitBatch(()=>document.getElementById('pat-sim-cap').textContent.includes('indexed'));
-      require(!document.getElementById('pat-sim-cap').textContent.includes('live'),'Overlay reindexed');
+      require(document.getElementById('zhist').getAttribute('aria-label').includes('(z '+threshold.toFixed(1)+')'),'Restored absolute NMI threshold lost measured chance: '+document.getElementById('zhist').getAttribute('aria-label'));
+      await waitBatch(()=>document.getElementById('pat-facts').textContent.includes('indexed'));
+      require(!document.getElementById('pat-facts').textContent.includes('live'),'Overlay reindexed');
     }
     require(indexes===0,'Completed Load performed indexing: '+indexes);
     const before=ze.exportResultCheckpoint(),state=JSON.stringify(ze.results());

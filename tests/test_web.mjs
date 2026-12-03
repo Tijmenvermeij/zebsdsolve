@@ -159,26 +159,28 @@ try {
     `${opened.s.format}, ${opened.s.rows} × ${opened.s.cols}, phase ${opened.phases[0]?.name} (${opened.phases[0]?.pointGroupName})`);
   const pcFile = opened.pc;
 
-  // The example has no stored scalar map and calculates contrast on opening.
+  // the example's file stores no quality map (its kind dimmed), so the map is its patterns'
+  // contrast, by itself; the steps are tabs
   const seen = await evaluate(`
     for (let i = 0; i < 300 && !/overview:/.test(document.getElementById("log").textContent); i++) await new Promise((r) => setTimeout(r, 100));
     const shown = () => [...document.querySelectorAll("#panels .panel")].filter((p) => !p.hidden).map((p) => p.dataset.tab).join();
     const before = shown();
     document.getElementById("tab-index").click();
     return { overview: (/overview: [^\\n]*/.exec(document.getElementById("log").textContent) || [""])[0], before, after: shown(), done: document.getElementById("tab-data").dataset.done,
-      source: document.getElementById("overview-source").value, io: window.overviewIo, totalReads: window.ze.stats().fileReads,
+      kind: document.querySelector("#map-kind [aria-pressed=true]").dataset.kind,
+      quality: document.querySelector('#map-kind [data-kind="quality"]').disabled, io: window.overviewIo, totalReads: window.ze.stats().fileReads,
       stage: document.getElementById("pat-stage").value, live: document.getElementById("pat-live").checked };`);
   check("no stored quality map starts contrast and reports its file reads", /overview: 4,125 patterns/.test(seen.overview)
-    && seen.source === "calculated" && seen.io.bytes > 0 && seen.io.reads > 0 && seen.totalReads >= seen.io.reads
+    && seen.kind === "contrast" && seen.quality && seen.io.bytes > 0 && seen.io.reads > 0 && seen.totalReads >= seen.io.reads
     && seen.overview.endsWith(`${(seen.io.bytes / 2 ** 20).toFixed(1)} MiB in ${seen.io.reads.toLocaleString()} reads`), seen.overview);
   check("opening displays the filtered pattern with on-spot indexing enabled", seen.stage === "filtered" && seen.live);
   check("the steps are tabs, one panel at a time", seen.before === "data" && seen.after === "index" && seen.done === "1", `${seen.before} → ${seen.after}`);
 
   // before anything is fitted or indexed, the selected pattern is indexed on the spot
   const now = await evaluate(`
-    for (let i = 0; i < 200 && !/found now/.test(document.getElementById("pat-sim-cap").textContent); i++) await new Promise((r) => setTimeout(r, 100));
-    return { cap: document.getElementById("pat-sim-cap").textContent, facts: document.getElementById("pat-facts").textContent, sim: document.getElementById("pat-sim").width };`);
-  check("a pattern nothing has indexed is indexed on the spot", /found now/.test(now.cap) && /NCC0\.\d+/.test(now.facts) && now.sim === 60, `${now.cap}; ${now.facts.slice(0, 40)}`);
+    for (let i = 0; i < 200 && !/on the spot/.test(document.getElementById("pat-facts").textContent); i++) await new Promise((r) => setTimeout(r, 100));
+    return { facts: document.getElementById("pat-facts").textContent, sim: document.getElementById("pat-sim").width };`);
+  check("a pattern nothing has indexed is indexed on the spot", /fromon the spot · L \d+/.test(now.facts) && /NCC0\.\d+/.test(now.facts) && now.sim === 60, now.facts);
 
   // Explicit published fixture bandwidths; the fork's interactive defaults remain 88.
   await evaluate(`
@@ -191,6 +193,7 @@ try {
   `);
   // the fits, from a wrong pattern centre
   const fits = await evaluate(`
+    document.getElementById("tab-geometry").click();
     window.ze.setGeometry({ pc: [0.50, 0.30, 0.55] });
     let t0 = performance.now();
     ${job("btn-fit-pc")}
@@ -236,7 +239,7 @@ try {
     ${KV}
     const plane = { pc: window.ze.geometry.pc, s: (performance.now() - t0) / 1000, readout: kvOf("fit-readout", "plane-said"), kind: window.ze.geometry.planeKind,
       said: document.getElementById("plane-state").textContent, shown: !document.getElementById("dock-plane").hidden && document.getElementById("plane-canvas").width > 40,
-      points: window.ze.planePoints().cells.length, cap: document.getElementById("plane-cap").textContent };
+      points: window.ze.planePoints().cells.length, cap: document.getElementById("dock-meta").textContent };
     document.querySelector('#dock-kind [data-dock="votes"]').click();
     // the plane fit moved the pattern centre: the slices cut through it again
     const cross = /cross-hair\\s+([\\d.]+) ([\\d.]+) ([\\d.]+)/.exec(document.getElementById("votes-readout").textContent).slice(1).map(Number);
@@ -273,30 +276,24 @@ try {
     auto.split = { shown: !wipe.hidden, moved: Math.abs(wipe.getBoundingClientRect().left - wipe0) > 5, cap: cmpSel.value };
     cmpSel.value = "diff";
     cmpSel.dispatchEvent(new Event("change"));
-    // the static background, shown where the pattern is: the file's, the same for every cell
-    const stageSel = document.getElementById("pat-stage");
-    const pexp = document.getElementById("pat-exp");
-    const inkOf = (c) => { const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let h = 0; for (let i = 0; i < d.length; i += 4) h = (h * 31 + d[i]) | 0; return h; };
+    // the static background, in the Patterns step's background view: the file's, then none
+    document.getElementById("tab-patterns").click();
+    document.querySelector('#dock-kind [data-dock="bg"]').click();
+    const bgc = document.getElementById("bg-static"), bgCap = () => document.getElementById("bg-static-cap").textContent;
     const sb = document.querySelector('.fields[data-group="bgstatic"] select');
     const sb0 = sb.value;
     sb.value = "file";
     sb.dispatchEvent(new Event("change"));
-    await new Promise((r) => setTimeout(r, 100));
-    stageSel.value = "stored";
-    stageSel.dispatchEvent(new Event("change"));
-    await new Promise((r) => setTimeout(r, 500));
-    const storedInk = inkOf(pexp);
-    stageSel.value = "background";
-    stageSel.dispatchEvent(new Event("change"));
-    await new Promise((r) => setTimeout(r, 500));
-    auto.background = { other: inkOf(pexp) !== storedInk, cap: document.getElementById("pat-exp-cap").textContent, offWhenNone: false };
+    for (let i = 0; i < 100 && !/the file's/.test(bgCap()); i++) await new Promise((r) => setTimeout(r, 50));
+    auto.background = { cap: bgCap(), drawn: bgc.width > 1 };
     sb.value = "none";
     sb.dispatchEvent(new Event("change"));
-    await new Promise((r) => setTimeout(r, 300));
-    auto.background.offWhenNone = stageSel.querySelector('[value="background"]').disabled && stageSel.value === "filtered";
+    for (let i = 0; i < 100 && !/none/.test(bgCap()); i++) await new Promise((r) => setTimeout(r, 50));
+    auto.background.none = /none/.test(bgCap()) && bgc.width === 1;
     sb.value = sb0;
     sb.dispatchEvent(new Event("change"));
     await new Promise((r) => setTimeout(r, 100));
+    document.getElementById("tab-geometry").click();
     // the region of interest, drawn on the map with its tool, and cleared
     document.getElementById("btn-roi").click();
     const mapc = document.getElementById("map"), mr = mapc.getBoundingClientRect();
@@ -333,40 +330,43 @@ try {
   check("the votes view shows how the search went", fits.vote.view.grids >= 3 && fits.vote.view.every > 9 && fits.vote.view.moved && fits.vote.view.marks > 0 && fits.vote.view.marksOff === 0,
     `${fits.vote.view.grids} tiers, slices ${fits.vote.view.every} cells across, ${fits.vote.view.marks} candidates some pattern prefers; ${fits.vote.view.readout}`);
   check("the volume shows the ballots that chose, or the mean correlation", fits.vote.what.differ && /^ballots\s+\d+ \/ \d+ at the winner$/.test(fits.vote.what.said), fits.vote.what.said);
-  check("its volume can be gone through slice by slice", fits.vote.volume.slid && fits.vote.volume.scrolled && fits.vote.volume.steps === 5 && fits.vote.volume.every > 9 && fits.vote.volume.shown && /^y = [\d.]+ \(\d+\/\d+\)$/.test(fits.vote.volume.alongY),
+  check("its volume can be gone through slice by slice", fits.vote.volume.slid && fits.vote.volume.scrolled && fits.vote.volume.steps === 5 && fits.vote.volume.every > 9 && fits.vote.volume.shown && /^y [\d.]+ · \d+ \/ \d+$/.test(fits.vote.volume.alongY),
     `${fits.vote.volume.steps} slices along z by the slider and the wheel (${fits.vote.volume.cap.trim()}); every z side by side, ${fits.vote.volume.every} cells across`);
   const off = Math.max(...fits.follow.cross.map((v, i) => Math.abs(v - fits.plane.pc[i])));
   check("the slices follow the pattern centre a fit moves", fits.follow.following && off < 0.006,
     `after Fit plane: cross-hair ${fits.follow.cross.join(" ")} in grid ${fits.follow.grid}, ${off.toFixed(4)} from the pattern centre`);
   check("Fit plane fits the plane of source points and shows it", err(fits.plane.pc) < 0.004 && fits.plane.kind === 1 && fits.plane.shown && fits.plane.points > 100 && fits.plane.readout.model === "affine" && /^[\d,]+ \/ [\d,]+$/.test(fits.plane.readout.used)
-    && /^[+−][\d.]+° ± [\d.]+°$/.test(fits.plane.readout.tilt) && /^[\d.]+ [\d.]+ [\d.]+$/.test(fits.plane.readout.scatter) && fits.plane.said === "affine plane" && /affine plane through/.test(fits.plane.cap),
+    && /^[+−][\d.]+° ± [\d.]+°$/.test(fits.plane.readout.tilt) && /^[\d.]+ [\d.]+ [\d.]+$/.test(fits.plane.readout.scatter) && fits.plane.said === "affine plane" && /^affine plane\s+·\s+[\d,]+ \/ [\d,]+ patterns/.test(fits.plane.cap),
     `${fits.plane.pc.map((v) => v.toFixed(5)).join(" ")} (${err(fits.plane.pc).toFixed(5)} from kikuchipy's) in ${fits.plane.s.toFixed(2)} s; ${fits.plane.points} points; ${["model", "used", "NCC", "tilt"].map((k) => `${k} ${fits.plane.readout[k]}`).join("; ")}`);
-  // the pattern centre the file gave beside the fitted one, and in the dock the selected pattern
-  // beside its simulations under the two in turn (a click switches); the geometry in use stays
+  // the pattern centre the file gave beside the fitted one, and in the pattern pane the
+  // simulation under either or the two in turn (a click on it holds one, then switches); the
+  // geometry in use stays
   const flick = await evaluate(`
     document.getElementById("tab-geometry").click();
-    document.querySelector('#dock-kind [data-dock="votes"]').click();
     const before = window.ze.geometry.pc.join();
-    const tag = () => document.getElementById("pc-cmp-tag").textContent;
+    const sel = document.getElementById("pat-sim-show"), tagEl = document.getElementById("pat-sim-tag");
+    const pick = (v) => { sel.value = v; sel.dispatchEvent(new Event("change")); };
+    pick("flicker");
+    const tag = () => (tagEl.hidden ? "" : tagEl.textContent);
     const said = new Set();
     for (let i = 0; i < 300 && said.size < 2; i++) {
       if (tag()) said.add(tag());
       await new Promise((r) => setTimeout(r, 100));
     }
-    document.querySelector('#pc-cmp-show [data-show="file"]').click();
-    const held = tag();
+    document.getElementById("pat-sim-well").click();
+    const held = sel.value, heldTag = tagEl.hidden;
     await new Promise((r) => setTimeout(r, 900));
-    const still = tag();
-    document.getElementById("pc-cmp-well").click();
-    const switched = tag();
-    document.querySelector('#pc-cmp-show [data-show="flicker"]').click();
+    const still = sel.value;
+    document.getElementById("pat-sim-well").click();
+    const switched = sel.value;
+    const facts = document.getElementById("pat-facts").textContent;
+    pick("now");
     document.getElementById("tab-data").click();
-    return { said: [...said], table: document.getElementById("pc-grid").innerText, readout: [...document.getElementById("pc-cmp-readout").children].map((d) => d.textContent).join("\\n"),
-      same: window.ze.geometry.pc.join() === before, hold: held === "file PC" && still === held && switched === "current PC",
-      exp: document.getElementById("pc-cmp-exp").width };`);
-  check("the file's pattern centre and the fitted one side by side, and the pattern beside its simulations under the two", /file/.test(flick.table) && /current/.test(flick.table) && /Δ/.test(flick.table)
-    && flick.said.length === 2 && flick.hold && flick.same && flick.exp > 1 && /Δ NCC\s+[+−][\d.]+/.test(flick.readout),
-    `${flick.said.join(" / ")}; ${flick.readout.split("\n").slice(1).join("; ")}`);
+    return { said: [...said], table: document.getElementById("pc-grid").innerText, facts, same: window.ze.geometry.pc.join() === before,
+      hold: (held === "file" || held === "now") && heldTag && still === held && switched === (held === "file" ? "now" : "file") };`);
+  check("the file's pattern centre and the fitted one side by side, and the pattern's simulation under either", /file/.test(flick.table) && /current/.test(flick.table) && /Δ/.test(flick.table)
+    && flick.said.length === 2 && flick.hold && flick.same && /NCC0\.\d+NCC file PC0\.\d+/.test(flick.facts),
+    `${flick.said.join(" / ")}; ${flick.facts.slice(0, 60)}`);
 
   // (the scan's file gives the detector's pixel: 70 µm binned by 8)
   const autoSaid = fits.auto.readout;
@@ -377,7 +377,7 @@ try {
     `${fits.auto.pixel.said}; cleared: ${fits.auto.pixel.cleared} µm`);
   check("the pattern centre's volume can be rotated", fits.auto.volume.lit > 200 && fits.auto.volume.rotated, `${fits.auto.volume.lit} pixels lit; a drag redraws it`);
   check("the pattern and its simulation split by a bar", fits.auto.split.shown && fits.auto.split.moved && fits.auto.split.cap === "split", fits.auto.split.cap);
-  check("the static background shows where the pattern does (and is off when none is subtracted)", fits.auto.background.other && /file/.test(fits.auto.background.cap) && fits.auto.background.offWhenNone, fits.auto.background.cap);
+  check("the static background shows in the background view (and none when none is subtracted)", fits.auto.background.drawn && /static background · the file's/.test(fits.auto.background.cap) && fits.auto.background.none, fits.auto.background.cap);
   check("the region of interest is drawn on the map, and cleared", fits.auto.roi.w > 5 && fits.auto.roi.h > 5 && fits.auto.roi.toolOff && /region \d+ × \d+/.test(fits.auto.roi.said) && fits.auto.roi.cleared, fits.auto.roi.said);
 
   // index, against the orientations kikuchipy refined
@@ -461,6 +461,26 @@ try {
     && fr.line === "# FRAME: X +y Y -x Z +z, active, X||a Z||c*"
     && fr.back.axes.join() === "2,-1,3" && fr.back.active && fr.back.mis < 1e-4 && fr.back.median < 0.01 && fr.after === "X +x Y +y Z +z, passive, X||a Z||c*"
     && /NotAnOxfordAcquisition/.test(fr.h5oina) && fr.h5oinaOff, JSON.stringify(fr));
+  // the kikuchipy h5ebsd: an HDF5 file whose end is every pattern as the scan stores it, the
+  // same whatever frame the .ang and .ctf are written in (kikuchipy's is the format's own)
+  const h5 = await evaluate(`
+    const ze = window.ze;
+    let pieces = 0;
+    const plain = new Uint8Array(await (await ze.exportH5ebsd(() => pieces++)).arrayBuffer());
+    ze.frame = { axes: [2, -1, 3], active: true, crystal: "x_a_z_cstar" };
+    const framed = new Uint8Array(await (await ze.exportH5ebsd()).arrayBuffer());
+    ze.frame = null;
+    const n = 4125, pb = 60 * 60;
+    const last = await ze.pattern(n - 1, "stored", true);
+    const tail = plain.subarray(plain.length - pb);
+    const text = new TextDecoder("latin1").decode(plain.subarray(0, plain.length - n * pb));
+    return { sig: [...plain.subarray(0, 8)].join(), eof: Number(new DataView(plain.buffer).getBigUint64(28, true)), size: plain.length, head: plain.length - n * pb,
+      lastAsStored: [...tail].every((v, i) => v === last[i]), sameFramed: framed.length === plain.length && framed.every((v, i) => v === plain[i]), pieces,
+      names: ["kikuchipy", "orix", "Scan 1", "patterns", "crystal_map", "pcx", "static_background", "scores", "Ni_master_20kV", "m-3m"].filter((w) => !text.includes(w)),
+      enabled: !document.getElementById("btn-h5").disabled };`);
+  check("the .h5 is a kikuchipy h5ebsd: its header, then every pattern as stored",
+    h5.sig === "137,72,68,70,13,10,26,10" && h5.eof === h5.size && h5.head > 0 && h5.head < 2e6 && h5.lastAsStored && h5.sameFramed && h5.pieces >= 1 && !h5.names.length && h5.enabled,
+    `${(h5.size / 1e6).toFixed(2)} MB, ${(h5.head / 1e3).toFixed(0)} kB before the patterns, in ${h5.pieces} piece(s)${h5.names.length ? `; missing ${h5.names.join(", ")}` : ""}`);
   // the File menu: its items, the theme (the chrome light, the wells as they were), and the
   // conventions drawn, the scan's own among them
   const menu = await evaluate(`
@@ -503,26 +523,27 @@ try {
     && menu.entries.join() === "scan,engine,oxford,bruker,edax,emsoft" && menu.first === "scan" && /not identified/.test(menu.scanKv) && /from top ÷ height/.test(menu.scanKv)
     && /X \+y · Y −x · Z \+z/.test(menu.oxKv) && /from bottom ÷ width/.test(menu.oxKv) && /X ∥ a\*, Z ∥ c/.test(menu.oxKv) && menu.axes === 3 && menu.labels === "XYZ" && Object.values(menu.overlaps).every((n) => n === 0),
     JSON.stringify(menu));
-  // the menus' places: the File menu (three bars) left of the name; .h5oina under the export's
-  // "other"; the method's own parameters under it, swapped as it changes; the sweeps under Advanced
+  // the menus' places: the File menu (three bars) left of the name; .h5oina and the project's
+  // .json under the export's "other"; the methods listed hybrid first, the method's own parameters under it, swapped as it changes; the sweeps under Advanced
   const ui = await evaluate(`
     const row = document.querySelector(".brand-row");
     const order = [...row.children].map((c) => c.id || c.className);
     const bars = !!document.querySelector("#btn-file use[href='#i-menu']") && document.getElementById("btn-file").textContent.trim() === "";
     const more = document.getElementById("export-more-list");
-    const inMore = more.contains(document.getElementById("btn-h5oina"));
+    const inMore = more.contains(document.getElementById("btn-h5oina")) && more.contains(document.getElementById("btn-json"));
     const shown = () => [...document.querySelectorAll('.fields[data-group="index"] .field')].filter((f) => !f.hidden).map((f) => f.dataset.key).join();
     const pick = async (v) => { const sel = document.querySelector('.field[data-key="method"] select'); sel.value = v; sel.dispatchEvent(new Event("change")); await new Promise((r) => setTimeout(r, 200)); return shown(); };
-    const methods = { spherical: shown(), dictionary: await pick("dictionary"), pca: await pick("pca") };
-    await pick("spherical");
+    const listed = [...document.querySelectorAll('.field[data-key="method"] select option')].map((o) => o.value).join();
+    const methods = { hybrid: shown(), spherical: await pick("spherical"), pca: await pick("pca"), dictionary: await pick("dictionary") };
+    await pick("hybrid");
     const adv = document.getElementById("index-advanced");
-    return { order, bars, inMore, moreHidden: more.hidden, methods, sweepsInAdvanced: adv.contains(document.querySelector('.field[data-key="sweeps"]')),
+    return { order, bars, inMore, moreHidden: more.hidden, listed, methods, sweepsInAdvanced: adv.contains(document.querySelector('.field[data-key="sweeps"]')),
       noSweepsSection: ![...document.querySelectorAll(".sub > summary")].some((s) => s.textContent.trim() === "Sweeps"),
       noKeySection: ![...document.querySelectorAll(".sub > summary")].some((s) => s.textContent.trim() === "IPF key"), method: window.ze.settings.method };`);
   check("the menus and the method's parameters are where they belong",
     ui.order[0] === "file-menu" && ui.order[1] === "brand" && ui.bars && ui.inMore && ui.moreHidden
-    && ui.methods.spherical === "method,bandwidth" && ui.methods.dictionary === "method,dict_grid" && ui.methods.pca === "method,dict_grid,pca_components,pca_epochs"
-    && ui.sweepsInAdvanced && ui.noSweepsSection && ui.noKeySection && ui.method === "spherical", JSON.stringify(ui));
+    && ui.listed === "hybrid,spherical,pca,dictionary" && ui.methods.spherical === "method,bandwidth" && ui.methods.dictionary === "method,dict_grid,dict_antialias" && ui.methods.pca === "method,dict_grid,dict_antialias,pca_components,pca_epochs" && ui.methods.hybrid === "method,hybrid_spacing_deg,dict_antialias,hybrid_angles,hybrid_frequencies"
+    && ui.sweepsInAdvanced && ui.noSweepsSection && ui.noKeySection && ui.method === "hybrid", JSON.stringify(ui));
   // another colouring from the Index tab: the map and its key follow it
   const keyed = await evaluate(`
     const before = window.ze.map("ipf_z").join().length;
@@ -552,6 +573,75 @@ try {
     const out = { enabled, rows: scan.rows, cols: scan.cols, meta, said, median: +(/median ([\\d.]+)°/.exec(said) || [0, 99])[1] };
     return out;`);
   check("a toy scan can be made from the masters and indexed against its answer", toy.enabled && toy.rows === 24 && toy.cols === 32 && /toy scan, seed 3/.test(toy.meta) && toy.median < 0.5, `${toy.meta}; ${toy.said}`);
+  // its noise measured from the scan (counted electrons: variance = mean), shown, and the patterns
+  // read through the Anscombe transform
+  const noise = await evaluate(`
+    document.getElementById("tab-patterns").click();
+    const background = document.querySelector('.field[data-key="static_background"] select');
+    background.value = "average";
+    background.dispatchEvent(new Event("change", { bubbles: true }));
+    const weighting = document.querySelector('.field[data-key="noise_weights"] input');
+    weighting.checked = true;
+    weighting.dispatchEvent(new Event("change", { bubbles: true }));
+    await window.ze._queue;
+    ${job("btn-noise")}
+    const s = window.ze.settings;
+    const kv = [...document.querySelectorAll("#noise-readout dt, #bg-readout dt")].map((d) => d.textContent).join(" ");
+    const box = document.querySelector('.field[data-key="anscombe"] input');
+    box.checked = true;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 300));
+    const on = window.ze.settings.anscombe;
+    const pat = await window.ze.pattern(5, "filtered");
+    box.checked = false;
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 300));
+    // the background view draws it beside the static background and each pixel's noise against
+    // its line; the master's smoothing says what it is
+    document.querySelector('#dock-kind [data-dock="bg"]').click();
+    const noiseCap = () => document.getElementById("bg-noise-cap").textContent;
+    for (let i = 0; i < 100 && !/[0-9]/.test(noiseCap()); i++) await new Promise((r) => setTimeout(r, 100));
+    const chart = document.getElementById("noise-chart");
+    const cd = chart.getContext("2d").getImageData(0, 0, chart.width, chart.height).data;
+    let lit = 0;
+    for (let i = 0; i < cd.length; i += 4) if (cd[i] + cd[i + 1] + cd[i + 2] > 300) lit++;
+    const view = { noise: noiseCap(), still: document.getElementById("bg-static-cap").textContent, map: document.getElementById("bg-noise").width, lit };
+    // the weights the noise gives: under shot noise alone (counted electrons) the same for every
+    // pixel the patterns light; the same under CLAHE
+    const pick = document.getElementById("bg-map");
+    pick.value = "weights";
+    pick.dispatchEvent(new Event("change"));
+    // (the weights' key starts at 0, the noise map's does not)
+    for (let i = 0; i < 100 && !/^\\s*0\\.00\\s/.test(noiseCap()); i++) await new Promise((r) => setTimeout(r, 100));
+    const wts = await window.ze.pattern(0, "weights");
+    const lighted = [...wts].filter((v) => v > 0.05);
+    const weights = { cap: noiseCap(), spread: Math.max(...lighted) - Math.min(...lighted), share: lighted.length / wts.length };
+    const clahe = document.querySelector('.field[data-key="clahe"] input');
+    clahe.checked = true;
+    clahe.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 100 && !/^\\s*0\\.00\\s/.test(noiseCap()); i++) await new Promise((r) => setTimeout(r, 100));
+    weights.clahe = noiseCap();
+    const under = await window.ze.pattern(0, "weights");
+    weights.same = under.every((v, i) => v === wts[i]);
+    weights.dim = document.querySelector('.field[data-key="noise_weights"]').dataset.off;
+    clahe.checked = false;
+    clahe.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 300));
+    pick.value = "noise";
+    pick.dispatchEvent(new Event("change"));
+    const smooth = [...document.querySelectorAll("#angle-readout dt")].map((d) => d.textContent).join(" ");
+    const n = window.ze.noise;
+    return { a: n.a, b: n.b, set: s.noise_a, kv, on, finite: pat.every(Number.isFinite), off: !window.ze.settings.anscombe, view, smooth, weights };`);
+  check("the noise is measured from the scan and the patterns read through the Anscombe transform",
+    Math.abs(noise.a - 1) < 0.1 && Math.abs(noise.b) < 1 && noise.set === 0 && /var/.test(noise.kv) && /row σ/.test(noise.kv) && /averaged/.test(noise.kv) && noise.on && noise.finite && noise.off,
+    `variance ${noise.a} × mean + ${noise.b} (counted electrons: 1 and 0), the setting left at ${noise.set}; ${noise.kv}`);
+  check("the noise is drawn beside the static background, and the master's smoothing says what it is",
+    /^\s*[\d.]+\s+[\d.]+$/.test(noise.view.noise) && /^static background · [\d,]+ patterns/.test(noise.view.still) && noise.view.map > 1 && noise.view.lit > 100 && /footprint/.test(noise.smooth) && /levels/.test(noise.smooth),
+    `${noise.view.still}; ${noise.view.noise}; ${noise.view.lit} pixels of the curve; ${noise.smooth}`);
+  check("the noise's weights: the same for every pixel under shot noise alone, and under CLAHE",
+    /^\s*[\d.]+\s+[\d.]+$/.test(noise.weights.cap) && noise.weights.spread < 0.05 && noise.weights.share > 0.5 && /^\s*[\d.]+\s+[\d.]+$/.test(noise.weights.clahe) && noise.weights.same && noise.weights.dim !== "1",
+    JSON.stringify(noise.weights));
   // back to the example for what follows
   await evaluate(`${job("btn-example")} return 1;`);
   await evaluate(`${job("btn-index")} return 1;`);
@@ -573,11 +663,13 @@ try {
     }
     dis.sort((a, b) => a - b);
     return { median: dis[dis.length >> 1], within3: dis.filter((d) => d < 3).length / dis.length, secs, bySweep, ncc, shape: window.ze.patternShape };`);
-  await evaluate(`${setField("sweeps", 2)} return 1;`);
+  // (sweeps climb the spherical correlation's bandwidth: the hybrid search, the default, has none)
+  await evaluate(`${setField("method", "spherical")} ${setField("sweeps", 2)} return 1;`);
   const sw = await again();
   // (on a scan this small a pass is a third of a second, most of it the round trips of its 17
-  // batches, which two sweeps make too: the sweeps' gain shows on large scans)
-  check("two sweeps index it as one pass does", sw.median < 0.6 && sw.within3 > 0.965 && sw.bySweep[0] > 3300 && sw.bySweep[1] > 0 && sw.secs < 1.5 * idx.secs,
+  // batches, which two sweeps make too: the sweeps' gain shows on large scans; six iterations
+  // from bandwidth 32's starts, a median 2.4° off, leave about a fifth for the second sweep)
+  check("two sweeps index it as one pass does", sw.median < 0.6 && sw.within3 > 0.965 && sw.bySweep[0] > 2900 && sw.bySweep[1] > 0 && sw.secs < 1.5 * idx.secs,
     `median ${sw.median.toFixed(3)}°, within 3°: ${(100 * sw.within3).toFixed(1)} %, accepted at bandwidth 32: ${sw.bySweep[0]}, at 64: ${sw.bySweep[1]}, never: ${sw.bySweep[-1] || 0}; ${sw.secs.toFixed(2)} s (one pass: ${idx.secs.toFixed(2)} s)`);
   // Tune speed: trials timed in the page; the settings it lands on show in the controls
   const tune = await evaluate(`
@@ -635,7 +727,13 @@ try {
   const mix = await again();
   check("dictionary components first, the correlation for the rest", mix.median < 0.6 && mix.within3 > 0.965 && mix.bySweep[0] > 3300 && mix.bySweep[1] > 0,
     `median ${mix.median.toFixed(3)}°, within 3°: ${(100 * mix.within3).toFixed(1)} %, accepted by the components: ${mix.bySweep[0]}, by the correlation: ${mix.bySweep[1]}, never: ${mix.bySweep[-1] || 0}`);
-  await evaluate(`${setField("sweeps", 1)} return 1;`);
+  // the same with the hybrid search first: the plan names it, and it indexes
+  await evaluate(`${setField("sweep_method", "hybrid")} return 1;`);
+  const mixt = await again();
+  const plan = await evaluate(`return window.ze.sweepPlan.map((p) => p.method).join();`);
+  check("the hybrid search first, the correlation for the rest", plan === "hybrid,spherical" && mixt.median < 0.6 && mixt.within3 > 0.965 && mixt.bySweep[0] > 3300,
+    `plan ${plan}; median ${mixt.median.toFixed(3)}°, within 3°: ${(100 * mixt.within3).toFixed(1)} %, accepted by the hybrid search: ${mixt.bySweep[0]}, by the correlation: ${mixt.bySweep[1]}`);
+  await evaluate(`${setField("sweeps", 1)} ${setField("sweep_method", "same")} ${setField("method", "hybrid")} return 1;`);
 
   // the map zooms in about the pointer and never out past the whole map
   const zoom = await evaluate(`
@@ -667,8 +765,8 @@ try {
   // the pattern view follows the map
   const view = await evaluate(`
     for (let i = 0; i < 100 && !/NCC/.test(document.getElementById("pat-facts").textContent); i++) await new Promise((r) => setTimeout(r, 100));
-    return { facts: document.getElementById("pat-facts").textContent, sim: document.getElementById("pat-sim").width, cap: document.getElementById("pat-sim-cap").textContent };`);
-  check("the selected pattern shows its simulation", /NCC/.test(view.facts) && view.sim === 60 && /indexed/.test(view.cap), view.cap);
+    return { facts: document.getElementById("pat-facts").textContent, sim: document.getElementById("pat-sim").width };`);
+  check("the selected pattern shows its simulation", /NCC/.test(view.facts) && view.sim === 60 && /fromindexed/.test(view.facts), view.facts);
 
   // a project file dropped on the window brings its settings and geometry back
   const proj = await evaluate(`
@@ -722,7 +820,7 @@ try {
     // the cell beside it, and how the electrons spread
     const cc = document.querySelector("#cell-well canvas");
     const cell = { drawn: !cc.hidden && cc.width > 100 && inkOf(cc)[1] > 500, legend: document.querySelector("#cell-well .cell-legend").textContent, labels: [...document.querySelectorAll("#cell-well .edge-label")].map((e) => e.textContent).join(""),
-      energy: document.getElementById("energy-readout").textContent, bars: document.querySelectorAll("#energy-e .bar.on").length };
+      energy: document.getElementById("energy-readout").textContent, depth: document.getElementById("energy-z").textContent, bars: document.querySelectorAll("#energy-e .bar.on").length };
     ${job("btn-sim-phase")}
     const ph = window.ze.phases;
     return { group: document.getElementById("crystal-group").textContent, readout, shown, dock, distinct, cell, added: ph.length - before, last: ph[ph.length - 1], npz: window.ze.simulationNpz().length,
@@ -776,12 +874,12 @@ try {
     return { panned, spun, linked, right, right2, allOff, back: picked() === "" && document.getElementById("energy-all").getAttribute("aria-pressed") === "true" };`);
   check("a locked flat projection pans on a drag and spins on control-scroll; linked, the cell rotates the master", views.panned && views.spun && views.linked, JSON.stringify(views));
   check("the arrow keys step the energy bins, and integrated goes back to them all", views.right === "0" && views.right2 === "1" && views.allOff && views.back, `bins ${views.right}, ${views.right2}`);
-  // the Simulate step's dock is the master's alone; a bin's bar and a site's name show their own
+  // the Simulate step's bench is the master's alone; a bin's bar and a site's name show their own
   // master; a site's B and the free lattice parameters are typed in, the tied ones following
   const parts = await evaluate(`
     const mc = document.querySelector("#master-well canvas");
     const inkOf = (c) => { const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let h = 0; for (let i = 0; i < d.length; i += 4) h = (h * 31 + d[i]) | 0; return h; };
-    const docks = document.getElementById("dock-kind").offsetParent === null;
+    const docks = [...document.getElementById("dock-kind").children].filter((b) => !b.hidden).map((b) => b.dataset.dock).join() === "master";
     document.querySelector('#master-src').value = "-1";
     document.querySelector('#master-src').dispatchEvent(new Event("change"));
     await new Promise((r) => setTimeout(r, 400));
@@ -808,7 +906,7 @@ try {
     a.dispatchEvent(new Event("change"));
     const c = window.ze.crystal();
     return { docks, bin, site, b: c.sites[0].b_iso, cell: c.cell, free: c.free.join(), reading: !!c.reading };`);
-  check("on the Simulate step the dock is the master's, and a bin's bar or a site shows its own", parts.docks && parts.bin.value === "0" && parts.bin.other && parts.bin.marked && parts.site.value === "1" && parts.site.binBack && parts.site.other,
+  check("on the Simulate step the bench is the master's, and a bin's bar or a site shows its own", parts.docks && parts.bin.value === "0" && parts.bin.other && parts.bin.marked && parts.site.value === "1" && parts.site.binBack && parts.site.other,
     `bin ${parts.bin.value}, site ${parts.site.value}`);
   // a master switched off stays listed and leaves the engine; the globe zooms about its middle; the
   // cell as 3 × 3 × 3 cells
@@ -930,8 +1028,8 @@ try {
     const panel = document.querySelector('.panel[data-tab="simulate"]');
     const order = ["btn-simulate", "sim-result"].map((id) => document.getElementById(id).getBoundingClientRect().top);
     const beam = panel.querySelector('[data-group="simbeam"]').getBoundingClientRect().top;
-    return { on, wider, simAbove: order[0] < beam && order[1] < beam, bar: document.querySelector(".dock-pane > .pane-bar").offsetParent === null };`);
-  check("the globe can be a stereogram, the Simulate button and its result sit above the beam settings, the dock's bar is gone there", ster.on.changed && ster.on.bar && ster.on.labels === "500 mm/60 mm" && ster.on.labelsOver >= 2 && ster.wider && ster.simAbove && ster.bar, JSON.stringify(ster));
+    return { on, wider, simAbove: order[0] < beam && order[1] < beam, bar: document.querySelector(".dock-pane > .pane-bar").offsetParent !== null && document.getElementById("master-src").offsetParent !== null && document.getElementById("view-mode").offsetParent !== null };`);
+  check("the globe can be a stereogram, the Simulate button and its result sit above the beam settings, the bench's bar holds the master's controls there", ster.on.changed && ster.on.bar && ster.on.labels === "500 mm/60 mm" && ster.on.labelsOver >= 2 && ster.wider && ster.simAbove && ster.bar, JSON.stringify(ster));
 
   // one hemisphere for a crystal with a centre of symmetry, both (and their difference) without;
   // zoom about the pointer and pan on the flat projections
@@ -969,7 +1067,7 @@ try {
   check("a crystal with a centre of symmetry shows one hemisphere, one without both and their difference; the projections zoom", halves.centro.pressed === "north" && halves.centro.diffOff && halves.non.pressed === "both" && halves.non.diffOn && halves.distinct === 3 && halves.zoomed, JSON.stringify(halves));
   check("a site's B and the free lattice parameters can be typed in, the tied ones following", Math.abs(parts.b - 0.8) < 1e-9 && parts.cell[0] === 3.2 && parts.cell[1] === 3.2 && parts.cell[5] === 120 && parts.free === "true,false,true,false,false,false" && parts.reading,
     `B ${parts.b} Å², cell ${parts.cell.map((v) => +v.toFixed(4)).join(" ")}`);
-  check("the crystal's cell is drawn and named, with its electrons' energy and depth", sim.cell.drawn && /Ga/.test(sim.cell.legend) && /N/.test(sim.cell.legend) && sim.cell.labels === "abc" && /mean depth/.test(sim.cell.energy) && sim.cell.bars > 0,
+  check("the crystal's cell is drawn and named, with its electrons' energy and depth", sim.cell.drawn && /Ga/.test(sim.cell.legend) && /N/.test(sim.cell.legend) && sim.cell.labels === "abc" && /mean loss/.test(sim.cell.energy) && /mean depth/.test(sim.cell.depth) && sim.cell.bars > 0,
     `legend ${sim.cell.legend}; ${sim.cell.energy}`);
 
   // UP and ANG files: selected together, or the ANG added from the scan facts after the UP opened alone

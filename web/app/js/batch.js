@@ -10,7 +10,7 @@ const RESERVATION_LOCK = "zebsdsolve-batch-output-reservations-v1";
 const MAX_JOURNAL_BYTES = 4 * 1024 * 1024;
 const MAX_STEM_BYTES = 200; // Leaves room for every result extension on 255-byte filesystems.
 const MAX_STEM_POINTS = 160;
-const BANDWIDTH_TAIL = /(_ZEBSDsolve_BW[-+\deE.]{1,32}(?:_\d{1,7})?)$/;
+const METHOD_TAIL = /(_ZEBSDsolve_(?:BW[-+\deE.]{1,32}|Hybrid|Dictionary|PCA)(?:_\d{1,7})?)$/;
 const utf8 = new TextEncoder();
 let reservationTail = Promise.resolve();
 async function reserveOutput(operation) {
@@ -39,7 +39,7 @@ function fitStem(base, tail = "") {
   return prefix.replace(/[. ]+$/g, "") + tail;
 }
 function collisionStem(base, suffix = "") {
-  const preserved = base.match(BANDWIDTH_TAIL)?.[0] || "";
+  const preserved = base.match(METHOD_TAIL)?.[0] || "";
   return fitStem(preserved ? base.slice(0, -preserved.length) : base, preserved + suffix);
 }
 function artifactSize(data) {
@@ -54,8 +54,16 @@ export function outputStem(value) {
   const bounded = collisionStem(name) || "scan";
   return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(bounded) ? fitStem(`_${bounded}`) : bounded;
 }
-export function defaultOutputStem(file, bandwidth) {
-  const suffix = `_ZEBSDsolve_BW${Number.isFinite(Number(bandwidth)) ? Math.trunc(Number(bandwidth)) : 0}`;
+export function batchMethodLabel(settings) {
+  if (settings.method === "hybrid") return `Hybrid ${settings.hybrid_spacing_deg}°`;
+  if (settings.method === "dictionary") return `Dictionary · grid ${settings.dict_grid}`;
+  if (settings.method === "pca") return `Dictionary PCA · grid ${settings.dict_grid}`;
+  return `Spherical · BW${settings.bandwidth}`;
+}
+export function defaultOutputStem(file, settings) {
+  const bandwidth = settings?.bandwidth ?? settings;
+  const method = { hybrid: "Hybrid", dictionary: "Dictionary", pca: "PCA" }[settings?.method];
+  const suffix = `_ZEBSDsolve_${method || `BW${Number.isFinite(Number(bandwidth)) ? Math.trunc(Number(bandwidth)) : 0}`}`;
   const base = outputStem(String(file?.name || file || "scan").replace(/\.[^.]+$/, ""));
   return fitStem(base, suffix);
 }
@@ -92,7 +100,7 @@ export class BatchQueue {
   }
   _change(kind) { this.onChange(kind); }
   add(spec) {
-    const automatic = defaultOutputStem(spec.sourceFiles[0], spec.settings?.bandwidth);
+    const automatic = defaultOutputStem(spec.sourceFiles[0], spec.settings);
     const stem = spec.outputStem ? outputStem(spec.outputStem) : automatic;
     const job = { id: `job-${this._nextId++}`, ...snapshot(spec), outputStem: stem, autoName: spec.autoName ?? stem === automatic,
       status: "queued", progress: null, error: null, outputs: [], folderName: null, directoryName: null };
@@ -101,7 +109,7 @@ export class BatchQueue {
   replace(id, spec) {
     const job = this._job(id);
     if (this.running || job.status !== "queued" || job.folderName) throw new Error("Only an unstarted queued job can be updated.");
-    const automatic = defaultOutputStem(spec.sourceFiles[0], spec.settings?.bandwidth);
+    const automatic = defaultOutputStem(spec.sourceFiles[0], spec.settings);
     const autoName = spec.autoName ?? (job.autoName && (spec.outputStem == null || outputStem(spec.outputStem) === job.outputStem || outputStem(spec.outputStem) === automatic));
     const directory = Object.hasOwn(spec, "directory") ? spec.directory : job.directory;
     Object.assign(job, snapshot(spec), { directory, autoName, outputStem: autoName ? automatic : outputStem(spec.outputStem ?? job.outputStem) });

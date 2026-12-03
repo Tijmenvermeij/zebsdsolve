@@ -91,6 +91,7 @@ assert.equal(outputStem('bad:/name. '), "bad__name");
 assert.equal(outputStem(".".repeat(200) + "a"), "scan");
 assert.ok(new TextEncoder().encode(outputStem("custom_ZEBSDsolve_BW" + "1".repeat(300))).byteLength <= 200);
 assert.equal(defaultOutputStem(file("scan.ebsp"), 123), "scan_ZEBSDsolve_BW123");
+assert.equal(defaultOutputStem(file("scan.ebsp"), { method: "hybrid", bandwidth: 88 }), "scan_ZEBSDsolve_Hybrid");
 assert.ok(defaultOutputStem(file("a".repeat(250) + ".h5"), 123).endsWith("_ZEBSDsolve_BW123"));
 assert.ok(defaultOutputStem(file("a".repeat(250) + ".h5"), 123).length <= 160);
 for (const base of ["漢".repeat(80), "🧪".repeat(70), "長🧪".repeat(80)]) {

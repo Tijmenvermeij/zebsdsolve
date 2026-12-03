@@ -8,6 +8,7 @@
 //
 //   project       simulated patterns
 //   project_dict  simulated patterns of dictionary orientations at one detector position
+//   project_antialias  the same, each the mean of 3 × 3 × 3 simulations over its grid step
 //   seed          items with the orientations a search found (spherical peaks or dictionary hits)
 //   decoy         items with random orientations, for what mutual information chance gives
 //   sums          per item, the sums from which the host (plane fit) and refine_step build the
@@ -23,7 +24,8 @@
 //                 record, stamped with its batch's number
 //   nmi           normalized mutual information between each item's pattern and simulation
 //   sim_norm      zero mean and unit norm of simulated patterns under the mask
-//   dict_score    best dictionary entry per pattern, by inner product
+//   sim_norm_w    the same under the noise's weights as well
+//   hybrid_templates the hybrid search's templates on its polar grid (hybrid.zig)
 //
 // Experimental patterns arrive already zero-mean and unit-norm under the mask (prep.wgsl) and
 // zero outside it, so NCC = Σ (I − Ī) b / |I − Ī|.
@@ -60,6 +62,14 @@ struct DetP {
     num: vec4<f32>,
     // project_dict: the detector position every dictionary pattern is simulated at
     t0: vec4<f32>,
+    // the master's smoothings (level_of): the pattern centre the smoothings are chosen for
+    // (row, col, distance from the source, pixels) and side² / 2π
+    lod: vec4<f32>,
+    // the first and last step j of the ladder stacked in the master's tables, the steps
+    // between those stacked, and 1 when a pixel's own footprint counts (0: the extra alone)
+    lods: vec4<f32>,
+    // the extra smoothing's s²
+    lodx: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> dp: DetP;
@@ -77,9 +87,6 @@ struct DetP {
 @group(0) @binding(9) var<storage, read_write> state: array<f32>;
 @group(0) @binding(10) var<storage, read_write> poses_rw: array<vec4<f32>>;
 @group(0) @binding(11) var<storage, read_write> score: array<f32>;
-@group(0) @binding(12) var<storage, read> sims_in: array<f32>;
-// per pattern: bitcast best inner product, entry index
-@group(0) @binding(13) var<storage, read_write> dict_best: array<u32>;
 @group(0) @binding(14) var<storage, read> state_in: array<f32>;
 @group(0) @binding(15) var<storage, read> score_in: array<f32>;
 // per item: orientation (w, x, y, z), NCC, NMI, the last improving step, the batch's stamp
@@ -91,6 +98,11 @@ struct DetP {
 @group(0) @binding(19) var<storage, read> dict_q: array<vec4<f32>>;
 @group(0) @binding(20) var<storage, read> dict_hit: array<u32>;
 @group(0) @binding(21) var<storage, read> mgrad: array<vec4<f32>>;
+// per dictionary entry: its orientation's change over a third of a grid step along each of the
+// grid's three axes, two across its direction and one along its fibre (project_antialias)
+@group(0) @binding(22) var<storage, read> dict_jac: array<vec4<f32>>;
+// each pixel's weight from the noise (Engine.noiseWeights), which prep has put into the patterns
+@group(0) @binding(23) var<storage, read> nweights: array<f32>;
 
 fn in_mask(row: f32, col: f32) -> bool {
     let dr = row - dp.mask.x;
@@ -98,15 +110,51 @@ fn in_mask(row: f32, col: f32) -> bool {
     return dp.mask.z <= 0.0 || dr * dr + dc * dc <= dp.mask.z;
 }
 
-// Bilinear master intensity in crystal direction v (its own hemisphere's sheet).
-fn master_at(v: vec3<f32>) -> f32 {
+// Which of the master's stacked smoothings pixel (row, col) reads. A detector pixel averages
+// the master over its footprint, k × k master pixels; a sample of a master smoothed by
+// sigma² = (k² − 1) / 12 (that box's variance less a master pixel's own) is that average, and
+// the extra smoothing adds (s k)². The tables hold sigma = 0.25 · √2^j master pixels for steps
+// j of a ladder (j = −1: none, below 0.125); the pixel takes the nearest. The footprint follows
+// the pixel's solid angle, L / d³ for a pixel d from the source and L from the detector, so it
+// shrinks away from the pattern centre. It is taken under the pattern centre the engine set
+// (`lod`), not each item's own: a fit that moves a pattern's source or the detector does not
+// move a pixel from one smoothing to the next, and its score stays smooth.
+fn level_of(row: u32, col: u32) -> u32 {
+    let dr = f32(row) - dp.lod.x;
+    let dc = f32(col) - dp.lod.y;
+    return level_at(dr * dr + dc * dc);
+}
+
+// The same for a point of the detector `in2` (squared pixels) from the pattern centre.
+fn level_at(in2: f32) -> u32 {
+    let lo = i32(dp.lods.x);
+    let hi = i32(dp.lods.y);
+    if (hi <= lo) { return 0u; }
+    let d = in2 + dp.lod.z * dp.lod.z;
+    let k2 = dp.lod.z * dp.lod.w / (d * sqrt(d));
+    let s2 = dp.lods.w * max(k2 - 1.0, 0.0) / 12.0 + dp.lodx.x * k2;
+    var j = -1;
+    // (j = 2 log2(sigma / 0.25) = log2(16 sigma²))
+    if (s2 >= 0.015625) { j = max(i32(round(log2(16.0 * s2))), 0); }
+    let st = max(i32(dp.lods.z), 1);
+    return u32((clamp(j, lo, hi) - lo + st / 2) / st);
+}
+
+// Where smoothing l of the master's tables begins.
+fn level_base(l: u32) -> u32 {
+    return l * 2u * dp.side * dp.side;
+}
+
+// Bilinear master intensity in crystal direction v (its own hemisphere's sheet), of
+// smoothing l.
+fn master_at(v: vec3<f32>, l: u32) -> f32 {
     let uv = sphere_to_square(v);
     let last = f32(dp.side - 1u);
     let fj = clamp((uv.x + 1.0) * 0.5 * last, 0.0, last);
     let fi = clamp((uv.y + 1.0) * 0.5 * last, 0.0, last);
     let c0 = min(u32(fj), dp.side - 2u);
     let r0 = min(u32(fi), dp.side - 2u);
-    var o = r0 * dp.side + c0;
+    var o = level_base(l) + r0 * dp.side + c0;
     if (v.z < 0.0) { o = o + dp.side * dp.side; }
     let tj = fj - f32(c0);
     let top = mix(master[o], master[o + 1u], tj);
@@ -117,14 +165,14 @@ fn master_at(v: vec3<f32>) -> f32 {
 // The master's gradient on the sphere (.xyz) and its intensity (.w) in crystal direction v:
 // mastersph.wgsl laid them side by side at the sheets' pixels, so one bilinear lookup reads
 // both from the same four places.
-fn grad_at(v: vec3<f32>) -> vec4<f32> {
+fn grad_at(v: vec3<f32>, l: u32) -> vec4<f32> {
     let uv = sphere_to_square(v);
     let last = f32(dp.side - 1u);
     let fj = clamp((uv.x + 1.0) * 0.5 * last, 0.0, last);
     let fi = clamp((uv.y + 1.0) * 0.5 * last, 0.0, last);
     let c0 = min(u32(fj), dp.side - 2u);
     let r0 = min(u32(fi), dp.side - 2u);
-    var o = r0 * dp.side + c0;
+    var o = level_base(l) + r0 * dp.side + c0;
     if (v.z < 0.0) { o = o + dp.side * dp.side; }
     let tj = fj - f32(c0);
     let top = mix(mgrad[o], mgrad[o + 1u], tj);
@@ -143,15 +191,15 @@ fn sheet_at(o: u32, r: i32, c: i32) -> f32 {
 // smooth across the sheet's pixels, where the bilinear one has a kink at every pixel's edge,
 // and the gradient is the derivative of the very surface the score is taken from, where
 // grad_at's is a finite difference a master pixel wide, interpolated. Sixteen texels for four.
-fn grad_at_cubic(v: vec3<f32>) -> vec4<f32> {
+fn grad_at_cubic(v: vec3<f32>, l: u32) -> vec4<f32> {
     let uv = sphere_to_square(v);
     let last = f32(dp.side - 1u);
     let fj = clamp((uv.x + 1.0) * 0.5 * last, 0.0, last);
     let fi = clamp((uv.y + 1.0) * 0.5 * last, 0.0, last);
     let c0 = min(i32(fj), i32(dp.side) - 2);
     let r0 = min(i32(fi), i32(dp.side) - 2);
-    var o = 0u;
-    if (v.z < 0.0) { o = dp.side * dp.side; }
+    var o = level_base(l);
+    if (v.z < 0.0) { o = o + dp.side * dp.side; }
     let tj = fj - f32(c0);
     let ti = fi - f32(r0);
     // Catmull–Rom weights of the four texels along each way, and their slopes
@@ -191,15 +239,15 @@ fn keys6(a: f32) -> vec2<f32> {
 }
 
 // grad_at_cubic with that kernel: thirty-six texels.
-fn grad_at_keys6(v: vec3<f32>) -> vec4<f32> {
+fn grad_at_keys6(v: vec3<f32>, l: u32) -> vec4<f32> {
     let uv = sphere_to_square(v);
     let last = f32(dp.side - 1u);
     let fj = clamp((uv.x + 1.0) * 0.5 * last, 0.0, last);
     let fi = clamp((uv.y + 1.0) * 0.5 * last, 0.0, last);
     let c0 = min(i32(fj), i32(dp.side) - 2);
     let r0 = min(i32(fi), i32(dp.side) - 2);
-    var o = 0u;
-    if (v.z < 0.0) { o = dp.side * dp.side; }
+    var o = level_base(l);
+    if (v.z < 0.0) { o = o + dp.side * dp.side; }
     let tj = fj - f32(c0);
     let ti = fi - f32(r0);
     var wj: array<vec2<f32>, 6>;
@@ -241,10 +289,10 @@ fn grad_at_keys6(v: vec3<f32>) -> vec4<f32> {
 
 // The master and its gradient for the pose fit's kernels: bicubic (flags bit 4) or Keys'
 // six-point kernel (bit 8) when asked.
-fn grad_fit(v: vec3<f32>) -> vec4<f32> {
-    if ((dp.flags & 4u) != 0u) { return grad_at_cubic(v); }
-    if ((dp.flags & 8u) != 0u) { return grad_at_keys6(v); }
-    return grad_at(v);
+fn grad_fit(v: vec3<f32>, l: u32) -> vec4<f32> {
+    if ((dp.flags & 4u) != 0u) { return grad_at_cubic(v, l); }
+    if ((dp.flags & 8u) != 0u) { return grad_at_keys6(v, l); }
+    return grad_at(v, l);
 }
 
 fn ray_of(b: u32, row: u32, col: u32) -> vec3<f32> {
@@ -258,8 +306,10 @@ fn project(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     if (tid >= dp.n_items * hw) { return; }
     let b = tid / hw;
     let pix = tid % hw;
-    let u = ray_of(b, pix / dp.pat_w, pix % dp.pat_w);
-    sims[tid] = master_at(qrot(poses[b * 2u + 1u], normalize(u)));
+    let row = pix / dp.pat_w;
+    let col = pix % dp.pat_w;
+    let u = ray_of(b, row, col);
+    sims[tid] = master_at(qrot(poses[b * 2u + 1u], normalize(u)), level_of(row, col));
 }
 
 @compute @workgroup_size(256)
@@ -268,8 +318,69 @@ fn project_dict(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
     let hw = dp.pat_h * dp.pat_w;
     if (tid >= dp.n_items * hw) { return; }
     let pix = tid % hw;
-    let u = dp.c0.xyz * f32(pix / dp.pat_w) + dp.c1.xyz * f32(pix % dp.pat_w) + dp.t0.xyz;
-    sims[tid] = master_at(qrot(dict_q[dp.dict0 + tid / hw], normalize(u)));
+    let row = pix / dp.pat_w;
+    let col = pix % dp.pat_w;
+    let u = dp.c0.xyz * f32(row) + dp.c1.xyz * f32(col) + dp.t0.xyz;
+    sims[tid] = master_at(qrot(dict_q[dp.dict0 + tid / hw], normalize(u)), level_of(row, col));
+}
+
+// A dictionary entry anti-aliased in orientation: the mean of the simulations at 27
+// orientations, the entry's own and those a third of a grid step from it along each of the
+// grid's axes and their combinations (q + Σ s_a J_a with s_a ∈ {−1, 0, 1}, J_a the step's third
+// along axis a), a box filter over the step before the grid samples. A pattern's true orientation
+// lies anywhere within the step; the mean is the template that correlates best with it on the
+// whole.
+@compute @workgroup_size(256)
+fn project_antialias(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let tid = flat_id(wid, lid, dp.grid_x, 256u);
+    let hw = dp.pat_h * dp.pat_w;
+    if (tid >= dp.n_items * hw) { return; }
+    let pix = tid % hw;
+    let row = pix / dp.pat_w;
+    let col = pix % dp.pat_w;
+    let u = normalize(dp.c0.xyz * f32(row) + dp.c1.xyz * f32(col) + dp.t0.xyz);
+    let l = level_of(row, col);
+    let e = dp.dict0 + tid / hw;
+    let q = dict_q[e];
+    let j0 = dict_jac[e * 3u];
+    let j1 = dict_jac[e * 3u + 1u];
+    let j2 = dict_jac[e * 3u + 2u];
+    var acc = 0.0;
+    for (var a = -1; a <= 1; a = a + 1) {
+        for (var b = -1; b <= 1; b = b + 1) {
+            let qab = q + f32(a) * j0 + f32(b) * j1;
+            acc = acc + master_at(qrot(normalize(qab - j2), u), l);
+            acc = acc + master_at(qrot(normalize(qab), u), l);
+            acc = acc + master_at(qrot(normalize(qab + j2), u), l);
+        }
+    }
+    sims[tid] = acc * (1.0 / 27.0);
+}
+
+// Templates of the hybrid search (hybrid.zig): the master on a polar grid about the
+// pattern centre, ring j at gnomonic radius (j + ½) ρ0 (lodx.y), n_exp samples a ring and n_dict
+// rings, the ray c2 + ρ (cos θ c1 + sin θ c0) (here c2 is the pattern centre's ray and c1, c0 an
+// orthonormal pair across it), the master's smoothing as a detector pixel that far from the
+// pattern centre reads it. Template t (from out0) is the mean over its dict0 sub-orientations,
+// dict_q[t · dict0 + s] (the anti-aliasing over its direction step).
+@compute @workgroup_size(256)
+fn hybrid_templates(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let id = flat_id(wid, lid, dp.grid_x, 256u);
+    let per = dp.n_dict * dp.n_exp;
+    if (id >= dp.n_items * per) { return; }
+    let t = dp.out0 + id / per;
+    let s = id % per;
+    let j = s / dp.n_exp;
+    let rho = (f32(j) + 0.5) * dp.lodx.y;
+    let th = TAU * f32(s % dp.n_exp) / f32(dp.n_exp);
+    let u = normalize(dp.c2.xyz + rho * (cos(th) * dp.c1.xyz + sin(th) * dp.c0.xyz));
+    let x = rho * dp.lod.z;
+    let l = level_at(x * x);
+    var acc = 0.0;
+    for (var i = 0u; i < dp.dict0; i = i + 1u) {
+        acc = acc + master_at(qrot(dict_q[t * dp.dict0 + i], u), l);
+    }
+    sims[id] = acc / f32(dp.dict0);
 }
 
 @compute @workgroup_size(64)
@@ -342,7 +453,7 @@ fn rot_sums(b: u32, chunk: u32) -> RotSums {
     for (var pix = chunk; pix < hw; pix = pix + nc) {
         if (in_mask(f32(row), f32(col))) {
             let c = qrot(q, normalize(ray_of(b, row, col)));
-            let m = grad_at(c);
+            let m = grad_at(c, level_of(row, col));
             let d = cross(c, m.xyz);
             let e = pats[pbase + pix];
             t.s0 = t.s0 + vec4<f32>(1.0, m.w, m.w * m.w, m.w * e);
@@ -460,7 +571,7 @@ fn sums(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             let u = ray_of(b, row, col);
             let dist = length(u);
             let c = qrot(q, u / dist);
-            let m = grad_fit(c);
+            let m = grad_fit(c, level_of(row, col));
             let val = m.w;
             // d = (∂I/∂ detector shift, ∂I/∂ crystal rotation)
             let a = cross(c, m.xyz);
@@ -595,6 +706,9 @@ fn refine_item(b: u32, t: RotSums) {
         if (state[st + 22u] > 0.5 && promised > 1e-6) {
             let rho = (ncc - state[st + 8u]) / promised;
             mu = clamp(mu * (2.0 - rho), mu / 3.0, mu * 3.0);
+        } else if (state[st + 22u] < 0.5) {
+            // the starting point: its curvature is about its NCC times J'J's
+            mu = mu * max(ncc, 0.05);
         }
         // accept: the current point becomes the best
         state[st + 4u] = cur.x;
@@ -610,8 +724,11 @@ fn refine_item(b: u32, t: RotSums) {
         state[st + 19u] = state[st + 21u];
         state[st + 22u] = state[st + 22u] + 1.0;
     } else {
-        // reject: step again from the best point, more cautiously
+        // reject: step again from the best point, more cautiously. A step that failed bounds,
+        // as the one that arrived does, how far the best is from where it stands (near it the
+        // gains are below what the NCC resolves, and steps fail by chance)
         mu = mu * 3.0;
+        state[st + 19u] = min(state[st + 19u], state[st + 21u]);
     }
     mu = clamp(mu, dp.num.z, dp.num.w);
     state[st + 9u] = mu;
@@ -698,43 +815,50 @@ fn sim_norm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
     }
 }
 
-var<workgroup> red: array<vec2<f32>, 256>;
-var<workgroup> redi: array<u32, 256>;
-
+// The same under the noise's weights w as well: zero weighted mean, Σ w t² = 1. The patterns
+// come as w (p − p̄_w) (prep's weigh), so a template's product with them is the weighted
+// correlation's numerator, and this its norm.
 @compute @workgroup_size(256)
-fn dict_score(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let e = wid.y * dp.grid_x + wid.x;
+fn sim_norm_w(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let b = wid.y * dp.grid_x + wid.x;
     let hw = dp.pat_h * dp.pat_w;
-    var bv = -3.4e38;
-    var bi = 0u;
-    if (e < dp.n_exp) {
-        for (var d = lid; d < dp.n_dict; d = d + 256u) {
-            var acc = 0.0;
-            for (var i = 0u; i < hw; i = i + 1u) { acc = acc + pats[e * hw + i] * sims_in[d * hw + i]; }
-            if (acc > bv) {
-                bv = acc;
-                bi = d;
-            }
+    let live = b < dp.n_items;
+    var acc = vec2<f32>(0.0, 0.0);
+    if (live) {
+        for (var i = lid; i < hw; i = i + 256u) {
+            if (in_mask(f32(i / dp.pat_w), f32(i % dp.pat_w))) { acc = acc + nweights[i] * vec2<f32>(sims[b * hw + i], 1.0); }
         }
     }
-    red[lid] = vec2<f32>(bv, 0.0);
-    redi[lid] = bi;
+    red[lid] = acc;
     workgroupBarrier();
     for (var off = 128u; off > 0u; off = off >> 1u) {
-        if (lid < off) {
-            let o = lid + off;
-            if (red[o].x > red[lid].x || (red[o].x == red[lid].x && redi[o] < redi[lid])) {
-                red[lid] = red[o];
-                redi[lid] = redi[o];
-            }
-        }
+        if (lid < off) { red[lid] = red[lid] + red[lid + off]; }
         workgroupBarrier();
     }
-    if (lid == 0u && e < dp.n_exp && red[0].x > bitcast<f32>(dict_best[e * 2u])) {
-        dict_best[e * 2u] = bitcast<u32>(red[0].x);
-        dict_best[e * 2u + 1u] = dp.dict0 + redi[0];
+    let mean = red[0].x / max(red[0].y, 1e-30);
+    workgroupBarrier();
+    var ss = 0.0;
+    if (live) {
+        for (var i = lid; i < hw; i = i + 256u) {
+            var v = 0.0;
+            if (in_mask(f32(i / dp.pat_w), f32(i % dp.pat_w))) { v = sims[b * hw + i] - mean; }
+            sims[b * hw + i] = v;
+            ss = ss + nweights[i] * v * v;
+        }
+    }
+    red[lid] = vec2<f32>(ss, 0.0);
+    workgroupBarrier();
+    for (var off = 128u; off > 0u; off = off >> 1u) {
+        if (lid < off) { red[lid] = red[lid] + red[lid + off]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(max(red[0].x, 1e-30));
+    if (live) {
+        for (var i = lid; i < hw; i = i + 256u) { sims[b * hw + i] = sims[b * hw + i] * inv; }
     }
 }
+
+var<workgroup> red: array<vec2<f32>, 256>;
 
 var<workgroup> hist: array<atomic<u32>, 1024>;
 var<workgroup> lim: array<vec4<f32>, 256>;
@@ -761,7 +885,7 @@ fn nmi(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l
             let col = i % dp.pat_w;
             if (!in_mask(f32(row), f32(col))) { continue; }
             let e = pats[pbase + i];
-            let s = master_at(qrot(q, normalize(ray_of(b, row, col))));
+            let s = master_at(qrot(q, normalize(ray_of(b, row, col))), level_of(row, col));
             ext = vec4<f32>(min(ext.x, e), max(ext.y, e), min(ext.z, s), max(ext.w, s));
         }
     }
@@ -786,7 +910,7 @@ fn nmi(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l
             let col = i % dp.pat_w;
             if (!in_mask(f32(row), f32(col))) { continue; }
             let e = pats[pbase + i];
-            let s = master_at(qrot(q, normalize(ray_of(b, row, col))));
+            let s = master_at(qrot(q, normalize(ray_of(b, row, col))), level_of(row, col));
             let be = min(u32((e - r.x) * ke), nb - 1u);
             let bs = min(u32((s - r.z) * ks), nb - 1u);
             atomicAdd(&hist[be * nb + bs], 1u);

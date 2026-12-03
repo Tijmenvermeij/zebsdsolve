@@ -16,6 +16,7 @@ const pcfit = @import("pcfit.zig");
 const planefit = @import("planefit.zig");
 const output = @import("output.zig");
 const convention = @import("convention.zig");
+const noise = @import("noise.zig");
 
 const Engine = engine.Engine;
 
@@ -432,9 +433,12 @@ export fn ze_pattern_shape(e: *Engine, full: u32, out: *[2]u32) i32 {
 /// stage of the pipeline: `processed` 0 as it is stored, 1 as it is indexed (averaged with its
 /// neighbours when settings.nlpar, then filtered), 2 averaged with its neighbours and not
 /// filtered; 3 not the cell's pattern but the static background subtracted from every pattern
-/// (settings.static_background; an error when none is).
+/// (settings.static_background; an error when none is); 4 not a pattern but each detector
+/// pixel's noise against the last noise fit's line (an error before one); 5 not a pattern but
+/// each pixel's weight from the noise (settings.noise_weights; 1 everywhere when there are
+/// none). With settings.anscombe, 2 comes back in stored levels by the exact unbiased inverse.
 export fn ze_pattern(e: *Engine, cell: u64, processed: u32, full: u32, out: [*]f32, len: usize) i32 {
-    if (processed > 3) return failed(e, "pattern", error.UnknownKind);
+    if (processed > 5) return failed(e, "pattern", error.UnknownKind);
     e.pattern(cell, @enumFromInt(processed), e.viewLevel(full != 0), out[0..len]) catch |err| return failed(e, "pattern", err);
     return 0;
 }
@@ -468,6 +472,16 @@ export fn ze_pixel_angle(e: *Engine) f64 {
     return std.math.radiansToDegrees(e.pixelAngle(.full));
 }
 
+/// How the first phase's master is smoothed against aliasing (Engine.Smoothing); 1 without a
+/// scan or a phase.
+export fn ze_smoothing(e: *Engine, out: *Engine.Smoothing) i32 {
+    out.* = e.smoothing() catch |err| switch (err) {
+        error.NoScan, error.NoPhases => return 1,
+        else => return failed(e, "smoothing", err),
+    };
+    return 0;
+}
+
 /// Mean and standard deviation of the stored patterns of n cells (2 f32 per cell).
 export fn ze_pattern_stats(e: *Engine, cells: [*]const u64, n: usize, out: [*]f32, len: usize) i32 {
     e.patternStats(cells[0..n], out[0..len]) catch |err| return failed(e, "pattern_stats", err);
@@ -499,8 +513,61 @@ export fn ze_simulate(e: *Engine, phase: u32, cells: [*]const u64, quats: [*]con
 
 // ── fits ──
 
+/// Measure the detector's noise from the scan (Engine.fitNoise): settings noise_a and noise_b
+/// take the line.
+export fn ze_fit_noise(e: *Engine, out: *noise.Report) i32 {
+    out.* = e.fitNoise() catch |err| return failed(e, "fit_noise", err);
+    return 0;
+}
+
+/// The last noise fit's curve, (mean, variance, pixels) per bin, into `out` when `cap` holds it;
+/// returns how many floats (0: no fit yet).
+export fn ze_noise_curve(e: *Engine, out: ?[*]f32, cap: usize) u32 {
+    const c = e.noiseCurve() orelse return 0;
+    if (out) |o| if (cap >= c.len) @memcpy(o[0..c.len], c);
+    return @intCast(c.len);
+}
+
+/// The scan's noise as last fitted (no new fit): 0, or 1 when there is none yet.
+export fn ze_noise_report(e: *Engine, out: *noise.Report) i32 {
+    if (!e.noise_fitted) return 1;
+    out.* = e.noise_report;
+    return 0;
+}
+
+/// How many phases the last noise fit measured on their own cells (after indexing).
+export fn ze_noise_phase_count(e: *Engine) u32 {
+    return @intCast(e.noise_phases.items.len);
+}
+
+/// The i-th phase's noise: its report and, when `cap` holds it, its curve ((mean, variance,
+/// pixels) per bin); returns the phase's index, or -1.
+export fn ze_noise_phase(e: *Engine, i: u32, out: *noise.Report, curve: ?[*]f32, cap: usize) i32 {
+    if (i >= e.noise_phases.items.len) return -1;
+    const p = &e.noise_phases.items[i];
+    out.* = p.rep;
+    if (curve) |c| if (cap >= p.curve.len) @memcpy(c[0..p.curve.len], &p.curve);
+    return @intCast(p.phase);
+}
+
+/// The static background as averaged (Engine.BackgroundStats), with its curve ((mean level,
+/// the patterns' variance about the average, pixels) per bin) when `cap` holds it: 0, or 1
+/// when the static background is not the patterns' average.
+export fn ze_background_stats(e: *Engine, out: *Engine.BackgroundStats, curve: ?[*]f32, cap: usize) i32 {
+    var c: [noise.BINS * 3]f32 = undefined;
+    out.* = e.backgroundStats(&c) catch |err| switch (err) {
+        error.NoAverage, error.NoScan => return 1,
+        else => return failed(e, "background_stats", err),
+    };
+    if (curve) |o| if (cap >= c.len) @memcpy(o[0..c.len], &c);
+    return 0;
+}
+
 /// Fit the pattern centre by the search of settings pc_*; the geometry takes the result.
 export fn ze_fit_pc(e: *Engine, out: *pcfit.Result) i32 {
+    // (the fits' patterns go unweighted: Engine.noiseWeights)
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = pcfit.run(e) catch |err| return failed(e, "fit_pc", err);
     return 0;
 }
@@ -578,6 +645,8 @@ export fn ze_pc_level_ballots(e: *Engine, i: u32, out: ?[*]f32, cap: usize, info
 /// The vote for the pattern centre and then the plane of source points, from the geometry as
 /// it was given (planefit.auto); the geometry takes the result.
 export fn ze_fit_auto(e: *Engine, out: *planefit.PlaneResult) i32 {
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = planefit.auto(e) catch |err| return failed(e, "fit_auto", err);
     return 0;
 }
@@ -586,6 +655,8 @@ export fn ze_fit_auto(e: *Engine, out: *planefit.PlaneResult) i32 {
 /// the affine or projective transformation of the scan's indices through them. The geometry
 /// takes the plane.
 export fn ze_fit_plane(e: *Engine, out: *planefit.PlaneResult) i32 {
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = planefit.plane(e) catch |err| return failed(e, "fit_plane", err);
     return 0;
 }
@@ -704,7 +775,7 @@ export fn ze_cell_under(e: *Engine, cell: u64, geo: *const engine.Geometry, band
 export fn ze_index_cells_by(e: *Engine, cells: [*]const u64, n: usize, method: u32, bandwidth: u32, dict_grid: u32, out: [*]f32, len: usize) i32 {
     const n_ph = e.phases.items.len;
     if (len != n_ph * n * 8) return failed(e, "index_cells", error.BadLength);
-    if (method > 2 or bandwidth < 8 or bandwidth > 256 or dict_grid < 2 or dict_grid > 200) return failed(e, "index_cells", error.BadSetting);
+    if (method >= @typeInfo(@FieldType(engine.Search, "method")).@"enum".fields.len or bandwidth < 8 or bandwidth > 256 or dict_grid < 2 or dict_grid > 200) return failed(e, "index_cells", error.BadSetting);
     const recs: []engine.Record = @as([*]engine.Record, @ptrCast(@alignCast(out)))[0 .. n_ph * n];
     e.indexCells(cells[0..n], .{ .method = @enumFromInt(method), .bandwidth = bandwidth, .dict_grid = dict_grid }, recs) catch |err| return failed(e, "index_cells", err);
     return 0;
@@ -842,6 +913,39 @@ export fn ze_export_h5oina(e: *Engine, buf: ?[*]u8, cap: usize) i64 {
         @memcpy(b[0..n], e.export_held);
         e.gpa.free(e.export_held);
         e.export_held = &.{};
+    }
+    return @intCast(n);
+}
+
+/// The results with the patterns as a kikuchipy h5ebsd file (kikuchipy_h5ebsd.zig), but for
+/// the patterns, which go at its end (ze_export_h5ebsd_patterns). With a null buf it makes it
+/// and returns its size, holding it for the next call, which copies it into buf (when cap
+/// suffices) and lets it go.
+export fn ze_export_h5ebsd(e: *Engine, buf: ?[*]u8, cap: usize) i64 {
+    if (buf == null or e.export_held.len == 0) {
+        e.gpa.free(e.export_held);
+        e.export_held = &.{};
+        e.export_held = @import("kikuchipy_h5ebsd.zig").head(e) catch |err| return failed(e, "export_h5ebsd", err);
+    }
+    const n = e.export_held.len;
+    if (buf) |b| {
+        if (cap < n) return failed(e, "export_h5ebsd", error.BufferTooSmall);
+        @memcpy(b[0..n], e.export_held);
+        e.gpa.free(e.export_held);
+        e.export_held = &.{};
+    }
+    return @intCast(n);
+}
+
+/// The kikuchipy h5ebsd file's patterns [first, first + count) as the scan stores them, to
+/// follow its head and each other. Returns their size; they are read into buf when cap
+/// suffices.
+export fn ze_export_h5ebsd_patterns(e: *Engine, first: u64, count: u64, buf: ?[*]u8, cap: usize) i64 {
+    const k = @import("kikuchipy_h5ebsd.zig");
+    const n = count * (k.patternBytes(e) catch |err| return failed(e, "export_h5ebsd", err));
+    if (buf) |b| {
+        if (cap < n) return failed(e, "export_h5ebsd", error.BufferTooSmall);
+        k.patterns(e, first, count, b[0..@intCast(n)]) catch |err| return failed(e, "export_h5ebsd", err);
     }
     return @intCast(n);
 }
