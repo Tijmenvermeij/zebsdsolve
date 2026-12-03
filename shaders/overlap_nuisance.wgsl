@@ -7,6 +7,7 @@ struct Progress { retained_order:u32, proposed_count:u32, active_count:u32, stop
 @group(0) @binding(1) var<storage,read_write> raw:array<f32>;
 @group(0) @binding(2) var<storage,read_write> transformed:array<f32>;
 @group(0) @binding(3) var<storage,read_write> mid:array<f32>;
+// For the identity transfer, mean_blurred and gain bind centered pixels here.
 @group(0) @binding(4) var<storage,read_write> blurred:array<f32>;
 @group(0) @binding(5) var<storage,read_write> cells:array<f32>;
 @group(0) @binding(6) var<storage,read_write> trial:array<State>;
@@ -95,7 +96,7 @@ var<workgroup> lo:array<f32,64>;var<workgroup> hi:array<f32,64>;var<workgroup> v
 @compute @workgroup_size(64)
 fn validate(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let b=image_id(w);if(b>=p.n){return;}
- for(var j=0u;j<STAGED_COLUMNS;j++){
+ for(var j=0u;j<select(STAGED_COLUMNS,1u,p.seed==1u);j++){
   var l=1e30;var h=-1e30;var ok=1u;
   for(var i=lane;i<p.px;i+=64u){
    let v=raw[(j*p.n+b)*p.px+i];
@@ -163,17 +164,21 @@ fn blur_cols(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index)
 }
 @compute @workgroup_size(1)
 fn cache_sigma(@builtin(workgroup_id) w:vec3<u32>){let b=image_id(w);if(b<p.n){cells[ci(b,65u)]=cells[ci(b,0u)];}}
+fn center_contrast(value:f32,b:u32,j:u32)->f32 {
+ return (value-cells[ci(b,132u+j)])-cells[ci(b,128u+j)];
+}
 @compute @workgroup_size(256)
 fn gain(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let tid=(w.y*p.grid_x+w.x)*256u+lane;if(tid>=STAGED_COLUMNS*p.n*p.px){return;}
  let j=tid/(p.n*p.px);let b=(tid/p.px)%p.n;let i=tid%p.px;let k=select(count(b),1u,p.mode==1u);
  if(j>=k){transformed[tid]=0.0;return;}
  let col=column(b,j);if(cells[ci(b,84u+col)]<0.5){transformed[tid]=0.0;return;}
+ if(p.seed==1u){transformed[tid]=center_contrast(blurred[tid],b,j);return;}
  let h=f32(p.px/p.width);let ww=f32(p.width);let y=(f32(i/p.width)-(h*0.5+cells[ci(b,5u)]*h))/(cells[ci(b,3u)]*h*0.5);let x=(f32(i%p.width)-(ww*0.5+cells[ci(b,6u)]*ww))/(cells[ci(b,4u)]*ww*0.5);
  let shape=pow(max(1.0-sqrt(x*x+y*y),0.0),cells[ci(b,2u)]);let delta=exp(cells[ci(b,1u)])-1.0;
  let dc=select(cells[ci(b,60u+col)],cells[ci(b,64u)],col+1u==count(b));
  if(p.contrast==1u){
-  transformed[tid]=(1.0+delta*shape)*((blurred[tid]-cells[ci(b,132u+j)])-cells[ci(b,128u+j)]);
+  transformed[tid]=(1.0+delta*shape)*center_contrast(blurred[tid],b,j);
  }else{
   transformed[tid]=(1.0+delta*shape)*blurred[tid]+delta*shape*dc;
  }
@@ -343,7 +348,7 @@ fn component_norms(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_
 // Original raw/committed references remain unchanged in their declared units.
 @compute @workgroup_size(256)
 fn center_raw(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32){
- let tid=(w.y*p.grid_x+w.x)*256u+lane;if(tid>=STAGED_COLUMNS*p.n*p.px){return;}
+ let tid=(w.y*p.grid_x+w.x)*256u+lane;if(tid>=select(STAGED_COLUMNS,1u,p.seed==1u)*p.n*p.px){return;}
  let image=tid/p.px;let j=image/p.n;let b=image%p.n;
  centered[tid]=raw[tid]-cells[ci(b,136u+j)];
 }
@@ -362,7 +367,7 @@ var<workgroup> radix_rank:u32;
 @compute @workgroup_size(256)
 fn raw_median(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let b=image_id(w);if(b>=p.n){return;}
- for(var j=0u;j<STAGED_COLUMNS;j++){
+ for(var j=0u;j<select(STAGED_COLUMNS,1u,p.seed==1u);j++){
   if(lane==0u){atomicStore(&radix_count,0u);radix_prefix=0u;radix_mask=0u;}
   workgroupBarrier();
   var count=0u;
