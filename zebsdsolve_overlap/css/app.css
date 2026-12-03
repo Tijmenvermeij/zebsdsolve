@@ -400,7 +400,7 @@ body[data-resize="col"] * { cursor: col-resize !important; }
 /* (each image as large as a quarter of the pane allows in the pattern's own shape, the four
    packed together in the middle: the captions on the pictures, no bands between them) */
 .pats { flex: 1; min-height: 0; display: grid; gap: 1px; background: var(--bg); grid-template: repeat(2, auto) / repeat(2, auto); place-content: center; container-type: size; }
-.pats > .tile { width: min(calc(50cqw - .5px), calc((50cqh - .5px) * var(--pat-aspect, 1))); aspect-ratio: var(--pat-aspect, 1); box-shadow: 0 0 0 1px var(--line); }
+#pats > .tile { width: min(calc(50cqw - .5px), calc((50cqh - .5px) * var(--pat-aspect, 1))); aspect-ratio: var(--pat-aspect, 1); box-shadow: 0 0 0 1px var(--line); }
 /* (the numbers take the row the images make, and scroll if they need more) */
 .pats .facts-cell { background: var(--bg); overflow: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; contain: size; box-shadow: 0 0 0 1px var(--line); }
 /* an image tile: the picture filling it, its caption (or a choice of what it shows) in its corner */
@@ -689,9 +689,9 @@ a.batch-download:focus-visible { outline: 2px solid var(--accent); outline-offse
 .overlap-map-control { flex-wrap:wrap; padding:5px 8px; gap:4px; }
 .overlap-map-control select { width:auto; min-width:0; max-width:100%; flex:1 1 7rem; }
 .overlap-map-control select:first-child { flex:0 1 auto; }
-.overlap-pats { grid-template:repeat(2,minmax(140px,1fr)) minmax(125px,.55fr) / repeat(2,minmax(0,1fr)); overflow:auto; }
+.overlap-pats { grid-template:repeat(2,minmax(140px,1fr)) minmax(125px,.55fr) / repeat(2,minmax(0,1fr)); background:var(--line); overflow:auto; }
 .overlap-pats .facts-cell { grid-column:1 / -1; min-width:0; }
-.overlap-pats figcaption { position:static; background:var(--bg); border-radius:0; white-space:normal; }
+.overlap-pats figcaption { position:static; flex:none; background:var(--bg); border-radius:0; white-space:normal; }
 #overlap-gain-empty { color:var(--muted); font-size:11px; }
 #overlap-progress { width:100%; }
 #overlap-point-status { font-size:12px; color:var(--muted); }
