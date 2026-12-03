@@ -45,26 +45,73 @@ const P = extern struct {
     mask: [4]f32 = @splat(0),
     num: [4]f32 = @splat(0),
     t0: [4]f32 = @splat(0),
+    lod: [4]f32 = @splat(0),
+    lods: [4]f32 = @splat(0),
+    lodx: [4]f32 = @splat(0),
 };
 
-/// A phase's master on the device: [north | south] sheets of side × side.
+/// A phase's master on the device: [north | south] sheets of side × side, at one or more
+/// smoothings stacked one after the other (2 · side² texels each, the least smoothed first).
 pub const MasterGpu = struct {
     buf: Buf = .{},
     side: u32 = 0,
     /// its gradient on the sphere, a vec4 per sheet pixel
     grad: Buf = .{},
+    /// the smoothings stacked: steps lo, lo + stride, …, hi of the ladder sigma = 0.25 · √2^j
+    /// master pixels (j = −1: none). Each detector pixel reads the one nearest what its own
+    /// footprint averages (detector.wgsl level_of); one smoothing: lo = hi.
+    lo: i32 = -1,
+    hi: i32 = -1,
+    stride: i32 = 1,
+    /// whether a pixel's footprint counts, and the extra smoothing (sigma in detector pixels)
+    antialias: bool = false,
+    extra: f32 = 0,
+    /// the pattern centre the smoothings are chosen for: row, column and the source's distance
+    /// from the detector, in the patterns' pixels (the geometry's when the engine last
+    /// prepared the masters; a fit that moves the source leaves it)
+    centre: [3]f32 = .{ 0, 0, 1 },
+    /// a detector pixel's solid angle against the geometry's (settings.pixel_angle_deg)
+    scale: f32 = 1,
+
+    pub fn sigmaOf(j: i32) f64 {
+        return if (j < 0) 0 else 0.25 * std.math.pow(f64, 2, 0.5 * @as(f64, @floatFromInt(j)));
+    }
+
+    pub fn levels(self: MasterGpu) u32 {
+        return @intCast(@divTrunc(self.hi - self.lo, @max(self.stride, 1)) + 1);
+    }
+
+    /// k² of a detector pixel at u (its ray, unnormalized, in pixels; `normal`: the
+    /// detector's): its solid angle in master pixels of a master of `side`, whose sheets
+    /// spread 2π steradians over side² pixels. level_of's arithmetic, as the rest below.
+    pub fn footprint(side: u32, normal: [3]f32, u: [3]f64, scale: f64) f64 {
+        const d = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+        const sq = @as(f64, @floatFromInt(side)) * @as(f64, @floatFromInt(side)) / (2 * std.math.pi) * scale;
+        return @abs(normal[0] * u[0] + normal[1] * u[1] + normal[2] * u[2]) * sq / (d * @sqrt(d));
+    }
+
+    /// The smoothing's sigma² (master pixels) for a pixel of footprint k².
+    pub fn sigma2Of(k2: f64, antialias: bool, extra: f64) f64 {
+        return (if (antialias) @max(k2 - 1, 0) / 12 else 0) + extra * extra * k2;
+    }
+
+    /// The step of the ladder nearest a sigma², before it is held to the stacked ones.
+    pub fn stepOf(s2: f64) i32 {
+        if (!(s2 >= 0.015625)) return -1;
+        return @max(@as(i32, @intFromFloat(@round(std.math.log2(16 * s2)))), 0);
+    }
 };
 
 pub const RefineOptions = struct {
-    iters: u32 = 8,
+    iters: u32 = 6,
     /// largest rotation of one iteration, radians
     max_step: f32 = 0.035,
     /// largest angular displacement from the seed in conditional refinement, radians
     /// (zero disables the cap)
     max_total: f32 = 0,
-    /// the scale of the Gauss–Newton curvature a refinement starts with, and its bounds (the
-    /// steps adapt it; see refine_step)
-    scale0: f32 = 1,
+    /// the scale of the Gauss–Newton curvature a refinement starts with, times its starting
+    /// orientation's NCC, and its bounds (the steps adapt it; see refine_step)
+    scale0: f32 = 0.5,
     scale_min: f32 = 0.02,
     scale_max: f32 = 1e4,
     nmi_bins: u32 = 16,
@@ -107,6 +154,8 @@ pub const Detector = struct {
 
     fn params(self: *const Detector, m: MasterGpu, fr: Frame, n_items: u32) P {
         const hw = fr.pat_h * fr.pat_w;
+        // a detector pixel's solid angle in master pixels per unit of L / d³
+        const sq: f32 = @floatCast(@as(f64, @floatFromInt(m.side)) * @as(f64, @floatFromInt(m.side)) / (2 * std.math.pi) * m.scale);
         return .{
             .n_items = n_items,
             .pat_h = fr.pat_h,
@@ -119,6 +168,9 @@ pub const Detector = struct {
             .mask = .{ fr.mask[0], fr.mask[1], fr.mask[2], 0 },
             // differences on the sphere a master pixel apart
             .num = .{ @floatCast(@sqrt(2.0 * std.math.pi) / @as(f64, @floatFromInt(@max(m.side, 2)))), 0, 0, 0 },
+            .lod = .{ m.centre[0], m.centre[1], m.centre[2], sq },
+            .lods = .{ @floatFromInt(m.lo), @floatFromInt(m.hi), @floatFromInt(m.stride), if (m.antialias) 1 else 0 },
+            .lodx = .{ m.extra * m.extra, 0, 0, 0 },
         };
     }
 
@@ -276,6 +328,25 @@ pub const Detector = struct {
         self.run("seed_dict", self.params(.{}, fr, n), (n + 63) / 64, &.{ self.poses.at(10), items.at(17), dict_q.at(19), self.dict_best.at(20) });
     }
 
+    /// Record: the hybrid search's templates [t0, t0 + nt) into `sims` (nt · rings ·
+    /// samples, hybrid.zig): the master on a polar grid about the pattern centre, rings
+    /// rho0 apart in gnomonic units, the ray a + ρ (cos θ e1 + sin θ e2), each template the mean
+    /// over its `nsub` orientations in `quats` (detector.wgsl dir_templates).
+    pub fn hybridTemplates(self: *Detector, m: MasterGpu, fr: Frame, a: [3]f32, e1: [3]f32, e2: [3]f32, rho0: f32, quats: Buf, nsub: u32, t0: u32, nt: u32, rings: u32, samples: u32) void {
+        const total: u64 = @as(u64, nt) * rings * samples;
+        self.g.ensure(&self.sims, total * 4);
+        var p = self.params(m, fr, nt);
+        p.c0 = .{ e2[0], e2[1], e2[2], 0 };
+        p.c1 = .{ e1[0], e1[1], e1[2], 0 };
+        p.c2 = .{ a[0], a[1], a[2], 0 };
+        p.n_dict = rings;
+        p.n_exp = samples;
+        p.dict0 = nsub;
+        p.out0 = t0;
+        p.lodx[1] = rho0;
+        self.run("hybrid_templates", p, @intCast((total + 255) / 256), &.{ m.buf.at(1), self.sims.at(4), quats.at(19) });
+    }
+
     /// Record: reset the dictionary's running best for `n_exp` patterns.
     pub fn dictBegin(self: *Detector, n_exp: u32) !void {
         const g = self.g;
@@ -290,26 +361,22 @@ pub const Detector = struct {
     }
 
     /// Record: simulate dictionary entries [dict0, dict0 + n) of `dict_q` at detector position
-    /// `t` into `sims`, zero-mean and unit-norm under the mask.
-    pub fn dictSims(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, dict_q: Buf, n: u32, dict0: u32) void {
+    /// `t` into `sims`, zero-mean and unit-norm under the mask: each anti-aliased, the mean of
+    /// 27 simulations over its grid step, when `jac` (per entry, the orientation's change over a
+    /// third of a step along each of the grid's three axes) is given, else at its orientation
+    /// alone. Their mean and norm are taken under the noise's weights `wt` when given (the
+    /// patterns carry them: Engine.noiseWeights).
+    pub fn dictSims(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, dict_q: Buf, jac: ?Buf, wt: ?Buf, n: u32, dict0: u32) void {
         const hw: u64 = @as(u64, fr.pat_h) * fr.pat_w;
         self.g.ensure(&self.sims, n * hw * 4);
         var p = self.params(m, fr, n);
         p.dict0 = dict0;
         p.t0 = .{ t[0], t[1], t[2], 0 };
-        self.run("project_dict", p, @intCast((n * hw + 255) / 256), &.{ m.buf.at(1), self.sims.at(4), dict_q.at(19) });
-        self.run("sim_norm", p, n, &.{self.sims.at(4)});
-    }
-
-    /// Record: simulate dictionary entries [dict0, dict0 + n) and fold their inner products
-    /// with the first `n_exp` patterns into the running best.
-    pub fn dictChunk(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, pats: Buf, dict_q: Buf, n: u32, dict0: u32, n_exp: u32) void {
-        self.dictSims(m, fr, t, dict_q, n, dict0);
-        var p = self.params(m, fr, n);
-        p.dict0 = dict0;
-        p.n_dict = n;
-        p.n_exp = n_exp;
-        self.run("dict_score", p, n_exp, &.{ pats.at(3), self.sims.at(12), self.dict_best.at(13) });
+        const groups: u32 = @intCast((n * hw + 255) / 256);
+        if (jac) |j| {
+            self.run("project_antialias", p, groups, &.{ m.buf.at(1), self.sims.at(4), dict_q.at(19), j.at(22) });
+        } else self.run("project_dict", p, groups, &.{ m.buf.at(1), self.sims.at(4), dict_q.at(19) });
+        if (wt) |w| self.run("sim_norm_w", p, n, &.{ self.sims.at(4), w.at(23) }) else self.run("sim_norm", p, n, &.{self.sims.at(4)});
     }
 
     /// Overlap-private raw-score pool, rank-major [rank][experimental item].
@@ -324,8 +391,8 @@ pub const Detector = struct {
         }
         self.g.writeSlice(self.dict_best, 0, u32, start);
     }
-    pub fn dictChunkCandidates(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, pats: Buf, dict_q: Buf, n: u32, dict0: u32, n_exp: u32, keep_n: u32) void {
-        self.dictSims(m, fr, t, dict_q, n, dict0);
+    pub fn dictChunkCandidates(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, pats: Buf, dict_q: Buf, jac: ?Buf, n: u32, dict0: u32, n_exp: u32, keep_n: u32) void {
+        self.dictSims(m, fr, t, dict_q, jac, null, n, dict0);
         var p = self.params(m, fr, n);
         p.dict0 = dict0;
         p.n_dict = n;

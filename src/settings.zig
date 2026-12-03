@@ -7,9 +7,9 @@ const std = @import("std");
 
 pub const Static = enum { none, average, file };
 pub const Background = enum { none, subtract, divide };
-pub const Method = enum { spherical, dictionary, pca };
+pub const Method = enum { spherical, dictionary, pca, hybrid };
 /// What the sweeps before the last search with: the last one's method, or one of their own.
-pub const SweepMethod = enum { same, spherical, dictionary, pca };
+pub const SweepMethod = enum { same, spherical, dictionary, pca, hybrid };
 pub const PhaseBy = enum { nmi, ncc };
 /// How the fit patterns' scores under the candidate pattern centres become one choice.
 pub const PcVote = enum { ballots, mean };
@@ -93,6 +93,26 @@ pub const Settings = struct {
     /// counted again and again.
     toy_counts: f64 = 20,
     toy_noise_seed: u32 = 0,
+    /// The beam's spot: a disc of this diameter, in cells. A cell near a grain boundary records
+    /// the patterns of every grain its spot covers, each by its share of the disc; its answer
+    /// is the grain at its centre. 0: a point, every cell one crystal.
+    toy_spot: f64 = 0,
+    /// Each cell's intensity scaled by a factor of its own, lognormal of mean 1 with this
+    /// spread of its logarithm (as the beam current, the surface and the crystal's channelling
+    /// make a real scan's patterns brighter and dimmer). 0: every cell alike.
+    toy_brightness_spread: f64 = 0,
+    /// The camera: the screen spreads each electron's light by a Gaussian of toy_psf pixels
+    /// (0: none); a pixel then reads toy_bias + toy_gain × its light + its row's offset (a
+    /// normal draw of toy_row_noise for every row of every pattern, as a camera read line by
+    /// line gives) + read noise (a normal draw of toy_read_noise), all in the levels the scan
+    /// stores. With toy_bits above 0 the reading is rounded to a whole level and clipped to
+    /// 0 .. 2^bits − 1, and stored as 8 or 16-bit integers; 0 keeps it a float.
+    toy_psf: f64 = 0,
+    toy_gain: f64 = 1,
+    toy_bias: f64 = 0,
+    toy_row_noise: f64 = 0,
+    toy_read_noise: f64 = 0,
+    toy_bits: u32 = 0,
 
     // ── the detector ──
     /// Width of the detector, millimetres: what a scan gets a pixel size from when its file
@@ -112,6 +132,41 @@ pub const Settings = struct {
     ///   scores  the final scores (NCC, NMI) and with them the choice of phase and acceptance
     ///   refine  the refinement too (and the pose fit, which is one)
     full_resolution: FullResolution = .none,
+
+    // ── the detector's noise ──
+    /// The noise of a stored pixel against its mean: variance = noise_a × mean + noise_b, in the
+    /// levels the scan stores. Shot noise makes the first term (noise_a is the levels an
+    /// electron's worth of signal makes, times the screen's and camera's own excess); read
+    /// noise, quantization and a camera's offset the second (an offset d below the signal
+    /// makes it −noise_a × d). Set by hand, or 0: the scan's own, measured from it
+    /// (Engine.fitNoise; on first need when the transform is on).
+    noise_a: f64 = 0,
+    noise_b: f64 = 0,
+    /// The generalized Anscombe transform (Murtagh, Starck and Bijaoui 1995): every pattern, as
+    /// it is read, becomes 2 / a × √(a z + 3a² / 8 + b) (a, b: noise_a and noise_b, divided by
+    /// the pixels a reduced pixel averages), whose noise is the same in every pixel whatever
+    /// its mean. The averaging, the backgrounds, the filters and the correlation then work on
+    /// it. It evens out the noise, but a pattern's bands are a modulation of its background, so
+    /// the even noise is not what the correlation needs: on real scans it changes nothing, at
+    /// any noise level tried (noise_weights is what weighs the pixels). Nothing before the
+    /// noise is known.
+    anscombe: bool = false,
+    /// Each pixel weighed by the noise, for the correlation that tells the orientation best (a
+    /// matched filter). A pattern's bands are a modulation of its background, so once the static
+    /// background is taken away a pixel's signal is in proportion to its expected level μ (the
+    /// patterns' average there), while its noise variance is a μ + b (the scan's line): the
+    /// weight is μ / (a μ + b); μ² / (a μ + b) when the dynamic background divides; μ / σ(μ)
+    /// through the Anscombe transform, whose noise is the same everywhere. Under shot noise
+    /// alone every pixel weighs the same and nothing changes; the brighter pixels count for
+    /// more as read noise takes over. A pattern is weighed about its weighted mean, and the
+    /// dictionaries' and the hybrid search's templates are normed under the same weights: the
+    /// weighted correlation. Not in the geometry fits; indexing and the scores use them. The
+    /// noise is measured on first need; with none known, no weights.
+    noise_weights: bool = true,
+    /// Quads of patterns the noise is measured on (fitNoise): three side by side along a map
+    /// row and the middle's neighbour in the next row, their middles on a lattice over the
+    /// map; fewer for large patterns.
+    noise_quads: u32 = 512,
 
     // ── averaging with neighbours (before every filter) ──
     /// Non-local pattern averaging (NLPAR; Brewick, Wright and Rowenhorst 2019): each pattern
@@ -139,8 +194,8 @@ pub const Settings = struct {
     /// (`average`), or the one the file stores (`file`).
     static_background: Static = .none,
     /// How many patterns the average is taken over, on a lattice over the map (all of them
-    /// when the map has fewer).
-    static_patterns: u32 = 1024,
+    /// when the map has fewer). 0: every pattern, up to 65 536 (Engine.static_auto).
+    static_patterns: u32 = 0,
     /// A Gaussian-blurred copy of each pattern as its own background; the blur's sigma is
     /// dynamic_sigma × the pattern's width.
     dynamic_background: Background = .subtract,
@@ -169,11 +224,17 @@ pub const Settings = struct {
     /// Angular width of one stored detector pixel, degrees. 0: from the geometry, the pixel at
     /// the pattern centre: 1 / (pcz · pattern height) radians.
     pixel_angle_deg: f64 = 0,
-    /// Gaussian smoothing of the master before anything is projected from it, as a sigma in
-    /// pixels of the pattern being compared. A detector pixel averages the sphere over its own
-    /// footprint; sampling a sharper master at pixel centres would alias; 0.3 is about the
-    /// spread of a square pixel (1 / sqrt(12)). 0: none.
-    master_smooth: f64 = 0.3,
+    /// A detector pixel averages the master over its footprint, k × k master pixels (k from
+    /// the pixel's solid angle: largest at the pattern centre, smaller towards the edges by
+    /// cos^1.5 of the angle off the detector's normal). Each pixel reads the master smoothed by
+    /// the Gaussian that makes a sample the average over that footprint, sigma² = (k² − 1) / 12
+    /// master pixels (a k × k box's variance less a master pixel's own; none where a pixel is
+    /// no larger than a master pixel): the nearest of smoothings a factor √2 apart, as many as
+    /// the pattern's pixels span. Off: the master as sampled at pixel centres.
+    master_antialias: bool = true,
+    /// More smoothing on top, as a sigma in pixels of the pattern being compared (the same on
+    /// the detector everywhere: a screen's or a lens's spread). 0: none.
+    master_smooth: f64 = 0,
 
     // ── spherical indexing ──
     /// Harmonic bandwidth L of the correlation when indexing: how fine a detail of the pattern
@@ -324,7 +385,7 @@ pub const Settings = struct {
 
     // ── orientation refinement on the detector ──
     refine: bool = true,
-    refine_iters: u32 = 8,
+    refine_iters: u32 = 6,
     /// Largest rotation one iteration may take, degrees.
     refine_step: f64 = 2,
 
@@ -342,17 +403,43 @@ pub const Settings = struct {
 
     // ── indexing ──
     /// How each pattern's orientation is first found, before refinement:
+    ///   hybrid      a dictionary of crystal directions at the pattern centre (a Hopf grid's
+    ///               base, hopf.zig) and every in-plane angle about it at once by FFT, as the
+    ///               spherical correlation finds its third angle (hybrid.zig); each pattern
+    ///               sampled about its own pattern centre
     ///   spherical   the correlation over all orientations, each pattern from its own source
     ///               point
-    ///   dictionary  inner products with the simulated patterns of a grid of orientations,
-    ///               pixel by pixel, simulated for the source point at the map's centre
-    ///   pca         the same dictionary kept as its leading components (learned by Oja's rule
-    ///               as the dictionary is simulated once) and matched in those
-    method: Method = .spherical,
-    /// Dictionary: orientations sampled on a cubochoric grid of this many points per half edge
-    /// Nominal mean spacing is approximately 131.97049° / dict_grid + 0.03732°
-    /// (the conventional cubochoric sampling estimate, not a worst-case bound).
-    dict_grid: u32 = 30,
+    ///   pca         the simulated patterns of a grid of orientations, simulated once for the
+    ///               source point at the map's centre and kept as their leading components
+    ///               (learned by Oja's rule from a sample of them), matched in those: a
+    ///               comparison costs a component, not a pixel
+    ///   dictionary  inner products with the same simulated patterns, pixel by pixel
+    method: Method = .hybrid,
+    /// Dictionary: its size. The orientations are a Hopf grid of the phase's rotations
+    /// (hopf.zig, Zachary Varley's zxtalori), every orientation modulo them once and never cut at
+    /// the zone's boundary, as many as a cubochoric grid of this many points per half edge holds,
+    /// (2 · dict_grid + 1)³ / |rotations|: at 50, 43,700 orientations of a cubic phase, 2.2°
+    /// apart across the direction and 2.9° along the fibre (the log gives each).
+    dict_grid: u32 = 50,
+    /// Anti-aliasing of the dictionary in orientation: each entry is the mean of 3 × 3 × 3
+    /// simulations spread over its grid step (its orientation and those a third of a step from
+    /// it along the grid's three axes and their combinations: two across its direction, one along
+    /// its fibre), a box filter before the grid samples, rather than the simulation at its
+    /// orientation alone. A pattern's orientation lies anywhere within the step; the mean is the
+    /// template that correlates best with it on the whole. On the nickel scan with read noise of 14 levels added (CLAHE on, grid 40) the
+    /// best entry found the orientation within 3° for 84 % of the patterns where entries at their
+    /// orientation alone found it for 76 %, and the means need a third of the components.
+    dict_antialias: bool = true,
+    /// Hybrid: the spacing of its crystal directions, degrees. The Hopf grid of the phase's rotations whose mesh is
+    /// nearest that spacing is taken (its frequency and count are logged).
+    hybrid_spacing_deg: f64 = 2.5,
+    /// Hybrid: in-plane angles scored about the pattern centre, a power of two (256: 1.4°
+    /// apart).
+    hybrid_angles: u32 = 256,
+    /// Hybrid: the angular frequencies of each ring about the pattern centre kept, 0 … this
+    /// (below half the in-plane angles). Finer detail far from the pattern centre needs more;
+    /// the cost grows in proportion.
+    hybrid_frequencies: u32 = 64,
     /// Patterns read and indexed per step.
     batch: u32 = 256,
 
@@ -384,9 +471,13 @@ pub const Settings = struct {
     /// What the sweeps before the last search with (`same`: as the last does, `method`). A
     /// cheap search first and the spherical correlation for what it leaves is the usual mix.
     sweep_method: SweepMethod = .same,
-    /// Components kept of a dictionary for `pca`, and passes of Oja's rule over the dictionary
-    /// to learn them.
-    pca_components: u32 = 256,
+    /// Components kept of a dictionary for `pca`. 0: as many as hold 98 % of the dictionary's
+    /// variance, of at most 1024 learned (fewer when the device's largest buffer cannot hold
+    /// that many for every entry). Each entry is a unit pattern, so the share its components
+    /// keep is the share of its pattern; a match lost in what is left is lost to noise first.
+    pca_components: u32 = 0,
+    /// Passes of Oja's rule over the sample of the dictionary the components are learned from
+    /// (8192 entries, or 8 per component when more).
     pca_epochs: u32 = 2,
     /// A match is accepted, and its pattern left out of later sweeps, when its normalized mutual
     /// information with its simulation is at least `accept_nmi`: an absolute threshold, the
@@ -397,9 +488,10 @@ pub const Settings = struct {
     /// is the NMI on that scale.
     accept_nmi: f64 = 0,
     accept_z: f64 = 15,
-    /// … and when its refinement had settled: when the last step that improved it rotated the
-    /// crystal by no more than this, degrees. A match whose iterations ran out on the way is
-    /// left for the next sweep, which starts it closer.
+    /// … and when its refinement had settled: when the last step that improved it, or a
+    /// shorter one tried after it that did not, rotated the crystal by no more than this,
+    /// degrees. A match whose iterations ran out on the way is left for the next sweep, which
+    /// starts it closer.
     accept_step_deg: f64 = 0.2,
 
     /// Apply a JSON object of overrides. Unknown keys are an error (so typos are caught).
@@ -452,6 +544,10 @@ pub const Settings = struct {
         if (self.toy_height < 8 or self.toy_height > 1024 or self.toy_width < 8 or self.toy_width > 1024) return error.BadSetting;
         if (!(self.toy_spread_deg >= 0) or !(self.toy_blank >= 0 and self.toy_blank <= 1) or !(self.toy_contrast > 0 and self.toy_contrast <= 1) or !(self.toy_background_sigma >= 0)) return error.BadSetting;
         if (!(self.toy_counts >= 0 and self.toy_counts <= 1e6)) return error.BadSetting;
+        if (!(self.toy_spot >= 0 and self.toy_spot <= 16) or !(self.toy_brightness_spread >= 0 and self.toy_brightness_spread <= 2)) return error.BadSetting;
+        if (!(self.toy_psf >= 0 and self.toy_psf <= 10) or !(self.toy_gain > 0 and self.toy_gain <= 1e4) or !(@abs(self.toy_bias) <= 1e6)) return error.BadSetting;
+        if (!(self.toy_row_noise >= 0 and self.toy_row_noise <= 1e6) or !(self.toy_read_noise >= 0 and self.toy_read_noise <= 1e6) or self.toy_bits > 16) return error.BadSetting;
+        if (!(self.noise_a >= 0 and self.noise_a <= 1e9) or !(@abs(self.noise_b) <= 1e12) or self.noise_quads < 8 or self.noise_quads > 65536) return error.BadSetting;
         if (self.pc_top_k < 1 or self.pc_top_k > 256 or !(self.pc_gate >= 0 and self.pc_gate <= 1) or !(self.pc_kde_sigma > 0 and self.pc_kde_sigma <= 1) or !(self.pc_inlier_radius > 0) or self.pc_nms > 9) return error.BadSetting;
         if (self.nmi_bins < 2 or self.nmi_bins > 32) return error.BadSetting;
         if (self.batch < 1 or self.batch > 4096) return error.BadSetting;
@@ -461,9 +557,11 @@ pub const Settings = struct {
         if (self.tile_mb < 8 or self.tile_mb > 8192 or self.refine_pixels < 8 or self.refine_pixels > 65536) return error.BadSetting;
         if (self.dict_grid < 2 or self.dict_grid > 200) return error.BadSetting;
         if (self.sweeps < 1 or self.sweeps > 6) return error.BadSetting;
-        if (self.pca_components < 4 or self.pca_components > 1024 or self.pca_epochs < 1 or self.pca_epochs > 16) return error.BadSetting;
+        if ((self.pca_components != 0 and (self.pca_components < 4 or self.pca_components > 2048)) or self.pca_epochs < 1 or self.pca_epochs > 16) return error.BadSetting;
+        if (!(self.hybrid_spacing_deg >= 0.5 and self.hybrid_spacing_deg <= 15)) return error.BadSetting;
+        if (self.hybrid_angles < 64 or self.hybrid_angles > 1024 or (self.hybrid_angles & (self.hybrid_angles - 1)) != 0) return error.BadSetting;
+        if (self.hybrid_frequencies < 8 or 2 * self.hybrid_frequencies >= self.hybrid_angles) return error.BadSetting;
         if (self.sweep_bandwidth < 8 or self.sweep_bandwidth > 256 or self.sweep_dict_grid < 2 or self.sweep_dict_grid > 200) return error.BadSetting;
-        if (self.static_patterns < 1) return error.BadSetting;
         if (self.nlpar_radius < 1 or self.nlpar_iterations < 1 or self.nlpar_radius * self.nlpar_iterations > 8 or !(self.nlpar_lambda > 0)) return error.BadSetting;
         if (@abs(self.scan_x_sign) != 1 or @abs(self.scan_y_sign) != 1) return error.BadSetting;
         if (!(self.mask_radius > 0) or !(self.dynamic_sigma > 0) or !(self.bp_fine >= 0) or !(self.bp_coarse > self.bp_fine)) return error.BadSetting;
@@ -482,6 +580,7 @@ pub const Settings = struct {
             .spherical => .spherical,
             .dictionary => .dictionary,
             .pca => .pca,
+            .hybrid => .hybrid,
         };
         const f = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(self.sweeps - 1));
         const between = struct {

@@ -445,20 +445,53 @@ function gpuImports(state) {
 function ioImports(state) {
   const files = state.files;
   // Load ranges of a file into wasm memory back to back; 0 on success. Slices load in
-  // parallel, a large range as several pieces (Chrome reads four pieces of a range together
-  // about three times as fast as the range whole), a few hundred at a time.
-  const PIECE = 4 << 20;
+  // parallel, a few hundred at a time, and a range of a megabyte or more as several equal
+  // pieces: a slice costs Chrome about as much as reading a megabyte, whatever its size, and
+  // slices read together share that. A batch of patterns (1.6 MB of 256 at 80 × 80) read whole
+  // came at 340 to 570 MB/s, as two pieces at 960 MB/s; eight pieces of 0.8 MB read at 1.1 GB/s,
+  // four of 4 MiB at 2.1 GB/s; pieces under 0.8 MB gained nothing.
+  const PIECE_MAX = 4 << 20, PIECE_MIN = 768 << 10;
+  const split = (pieces, o, n) => {
+    const k = Math.max(Math.ceil(n / PIECE_MAX), Math.min(8, Math.floor(n / PIECE_MIN)), 1);
+    const piece = Math.ceil(n / k);
+    for (let a = 0; a < n; a += piece) pieces.push([o + a, Math.min(piece, n - a)]);
+  };
+  const fetchAll = (file, pieces) => Promise.all(pieces.map(([o, n]) => file.slice(o, o + n).arrayBuffer()));
+  // Read-ahead: a range read right after the one before it (indexing reads its batches in
+  // order) starts the read of the next range of its size, which the next call then finds in
+  // hand or under way; the module otherwise waits for each batch's read before it records the
+  // next, and the reads were half the time (an 80 × 80 scan, 1024 patterns a batch). One range
+  // ahead, of at most 64 MiB; anything else drops it.
+  const AHEAD_MAX = 64 << 20;
+  let ahead = null, lastFile = null, lastEnd = -1;
   const load = async (id, off, len, dst) => {
     try {
       const t0 = performance.now();
       const file = files[id];
-      const pieces = [];
-      for (let i = 0; i < off.length; i++) {
-        for (let a = 0; a < len[i]; a += PIECE) pieces.push([off[i] + a, Math.min(PIECE, len[i] - a)]);
+      const single = off.length === 1;
+      const taken = single && ahead && ahead.file === file && ahead.off === off[0] && ahead.len === len[0] ? ahead : null;
+      ahead = null;
+      let pieces = [];
+      let first = null;
+      if (taken) {
+        pieces = taken.pieces;
+        first = taken.promise;
+      } else {
+        for (let i = 0; i < off.length; i++) split(pieces, off[i], len[i]);
+        first = fetchAll(file, pieces.slice(0, 512));
       }
+      if (single && file === lastFile && off[0] === lastEnd && len[0] <= AHEAD_MAX && off[0] + 2 * len[0] <= file.size) {
+        const next = [];
+        split(next, off[0] + len[0], len[0]);
+        ahead = { file, off: off[0] + len[0], len: len[0], pieces: next, promise: fetchAll(file, next) };
+        // (one never taken fails unseen)
+        ahead.promise.catch(() => {});
+      }
+      lastFile = single ? file : null;
+      lastEnd = single ? off[0] + len[0] : -1;
       let at = dst;
       for (let i0 = 0; i0 < pieces.length; i0 += 512) {
-        const bufs = await Promise.all(pieces.slice(i0, i0 + 512).map(([o, n]) => file.slice(o, o + n).arrayBuffer()));
+        const bufs = await (i0 === 0 ? first : fetchAll(file, pieces.slice(i0, i0 + 512)));
         // wasm memory may have grown while the slices loaded: take a fresh view
         const mem = new Uint8Array(state.memory.buffer);
         for (let k = 0; k < bufs.length; k++) {
@@ -531,14 +564,14 @@ export function decodeOverlapProfileEvents(bytes, cells, selectionVersion=1, sta
 
 // Exports that never wait (plain calls); every other function export may suspend (on the GPU
 // or on a file read) and is called through WebAssembly.promising.
-const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_optimizer_version", "ze_overlap_trajectory_version", "ze_overlap_profile_version", "ze_overlap_profile_selection_version", "ze_overlap_stage_gate_version", "ze_overlap_set_next_bandwidth", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
+const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_optimizer_version", "ze_overlap_trajectory_version", "ze_overlap_profile_version", "ze_overlap_profile_selection_version", "ze_overlap_stage_gate_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
   "ze_has_acquisition_calibration", "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
   "ze_get_geometry", "ze_set_geometry", "ze_clear_phases", "ze_phase_count", "ze_phase_info", "ze_pattern_shape", "ze_nlpar_view",
   "ze_seed_source_roi", "ze_stored_primary_validity", "ze_phase_generation", "ze_orientation_colors", "ze_pc_scores", "ze_fit_patterns", "ze_results", "ze_map", "ze_ipf_key", "ze_export", "ze_frame", "ze_set_frame", "ze_export_snapshot", "ze_export_oxford_snapshot", "ze_result_checkpoint", "ze_restore_result_checkpoint", "ze_result_chance", "ze_bunge", "ze_reduce", "ze_disorientation", "ze_shader",
   "ze_index_status", "ze_tune_begin", "ze_tune_report", "ze_pixel_angle", "ze_lattice", "ze_sweep", "ze_pc_level_count", "ze_pc_level", "ze_pc_level_scores", "ze_pc_level_ballots",
   "ze_gpu_counts", "ze_profile", "ze_profile_report", "ze_compile_wgsl", "ze_plane_points",
   "ze_sim_read_cif", "ze_sim_set_crystal", "ze_sim_edit_crystal", "ze_sim_crystal", "ze_sim_sheets", "ze_sim_add_phase", "ze_sim_npz",
-  "ze_cell_info", "ze_sim_energy"]);
+  "ze_cell_info", "ze_sim_energy", "ze_noise_curve", "ze_smoothing", "ze_noise_report", "ze_noise_phase_count", "ze_noise_phase"]);
 
 // Struct layouts (src/engine.zig, geometry.zig, pcfit.zig, planefit.zig): [name, type, byte offset].
 const SCAN = [["rows", "u32", 0], ["cols", "u32", 4], ["patH", "u32", 8], ["patW", "u32", 12], ["pixel", "u32", 16],
@@ -563,13 +596,20 @@ const PLANE_POINT_SIZE = 72;
 const PC_RESULT = [["pc", "f64x3", 0], ["start", "f64x3", 24], ["score", "f64", 48], ["startScore", "f64", 56],
   ["nPatterns", "u32", 64], ["nCandidates", "u32", 68], ["levels", "u32", 72], ["atBorder", "bool", 76]];
 const PC_RESULT_SIZE = 80;
+const NOISE_REPORT = [["a", "f64", 0], ["b", "f64", 8], ["rowSd", "f64", 16], ["colSd", "f64", 24], ["rowExcess", "f64", 32], ["colExcess", "f64", 40],
+  ["corrX", "f64", 48], ["corrY", "f64", 56], ["lo", "f64", 64], ["hi", "f64", 72], ["quads", "u32", 80], ["used", "u32", 84], ["bins", "u32", 88]];
+const NOISE_REPORT_SIZE = 96;
+const BACKGROUND_STATS = [["taken", "u32", 0], ["bins", "u32", 4], ["cells", "u64", 8], ["lo", "f64", 16], ["hi", "f64", 24], ["errorRatio", "f64", 32]];
+const BACKGROUND_STATS_SIZE = 40;
+const SMOOTHING = [["kNear", "f64", 0], ["kFar", "f64", 8], ["sigmaNear", "f64", 16], ["sigmaFar", "f64", 24], ["side", "u32", 32], ["levels", "u32", 36]];
+const SMOOTHING_SIZE = 56;
 const SIM_SUMMARY = [["nK", "u32", 0], ["nSites", "u32", 4], ["nG", "u32", 8], ["nBins", "u32", 12], ["nBinsRun", "u32", 16], ["maxBeams", "u32", 20],
   ["failed", "u32", 24], ["stopped", "bool", 28], ["halfw", "u32", 32], ["rank", "u32", 36], ["maxWeak", "u32", 40], ["overflow", "u32", 44], ["lastChange", "f64", 48]];
 const SIM_SUMMARY_SIZE = 56;
 const INDEX_STATUS = [["sweep", "u32", 0], ["sweeps", "u32", 4], ["bandwidth", "u32", 8], ["dictGrid", "u32", 12],
   ["done", "u64", 16], ["total", "u64", 24], ["region", "u64", 32], ["accepted", "u64", 40], ["methodId", "u32", 48]];
 const INDEX_STATUS_SIZE = 56;
-export const METHODS = ["spherical", "dictionary", "pca"];
+export const METHODS = ["spherical", "dictionary", "pca", "hybrid"];
 
 export const LAUE = [null, "-1", "2/m", "mmm", "4/m", "4/mmm", "-3", "-3m", "6/m", "6/mmm", "m-3", "m-3m"];
 export const POINT_GROUPS = [null, "1", "-1", "2", "m", "2/m", "222", "mm2", "mmm", "4", "-4", "4/m", "422", "4mm", "-42m", "4/mmm",
@@ -932,14 +972,18 @@ export class Zebsdsolve {
   /** One pattern (map cell, row-major) as Float32Array(h·w), at the reduced size or (full) the
    *  stored one. `stage`: "filtered" (or true), as it is indexed: averaged with its neighbours
    *  when the nlpar setting is on, then filtered; "stored" (or false), as it is stored;
-   *  "averaged", averaged with its neighbours and not filtered; "background", not the cell's
+   *  "averaged", averaged with its neighbours and not filtered (in stored levels: with the
+   *  anscombe setting, by the transform's exact unbiased inverse); "background", not the cell's
    *  pattern but the static background subtracted from every pattern (an error when the
-   *  static_background setting subtracts none). */
+   *  static_background setting subtracts none); "noise", not a pattern but each detector
+   *  pixel's noise against the line fitNoise measured (an error before one); "weights", not a
+   *  pattern but each pixel's weight from the noise (the noise_weights setting; 1 everywhere
+   *  when there are none). */
   pattern(cell, stage = true, full = false) {
     return this._serial(() => this._frame(async (f) => {
       const [h, w] = this.shape(full);
       const p = f.alloc(h * w * 4);
-      const k = stage === "background" ? 3 : stage === "averaged" ? 2 : stage === "stored" || !stage ? 0 : 1;
+      const k = stage === "weights" ? 5 : stage === "noise" ? 4 : stage === "background" ? 3 : stage === "averaged" ? 2 : stage === "stored" || !stage ? 0 : 1;
       this._check(await this.x.ze_pattern(this.e, BigInt(cell), k, full ? 1 : 0, p, h * w), "pattern");
       const out = new Float32Array(this.mem, p, h * w).slice();
       // what the averaging did to it, kept with it (another pattern() replaces the engine's)
@@ -976,6 +1020,17 @@ export class Zebsdsolve {
 
   /** Angular width of one stored detector pixel as the master filters take it, degrees. */
   get pixelAngle() { if (this._disposed) throw new Error("zebsdsolve: engine disposed"); return this.x.ze_pixel_angle(this.e); }
+  /** How the first phase's master is smoothed against aliasing: { kNear, kFar, sigmaNear,
+   *  sigmaFar, side, levels } (a detector pixel's footprint in master pixels across, nearest the
+   *  pattern centre and farthest from it, the sigma read there, the smoothings kept); null
+   *  without a scan and a phase. */
+  get smoothing() {
+    return this._frame((f) => {
+      const p = f.alloc(SMOOTHING_SIZE);
+      if (this.x.ze_smoothing(this.e, p) !== 0) return null;
+      return this._read(SMOOTHING, p);
+    });
+  }
 
   /** Mean, standard deviation and file traffic of this batch of stored patterns: { mean, std, io }. */
   patternStats(cells) {
@@ -1231,6 +1286,56 @@ export class Zebsdsolve {
   // ── fits ──
 
   /** Fit the pattern centre by the voting search; the geometry takes the result. */
+  /** Measure the detector's noise from the scan (quads of neighbouring patterns, the noise_quads
+   *  setting): the noise_a and noise_b settings take the line variance = a × mean + b. Returns
+   *  { a, b, rowSd, colSd, rowExcess, colExcess, corrX, corrY, lo, hi, quads, used, curve },
+   *  curve a Float32Array of (mean, variance, pixels) per bin. */
+  fitNoise() {
+    return this._serial(() => this._frame(async (f) => {
+      const p = f.alloc(NOISE_REPORT_SIZE);
+      this._check(await this.x.ze_fit_noise(this.e, p), "fit_noise");
+      return this.noise;
+    }));
+  }
+
+  /** The noise as last fitted, as fitNoise returns it, with `phases`: each phase measured on its
+   *  own cells once the scan is indexed with more than one ({ phase, ...the same }); null before a
+   *  fit. */
+  get noise() {
+    return this._frame((f) => {
+      const p = f.alloc(NOISE_REPORT_SIZE);
+      if (this.x.ze_noise_report(this.e, p) !== 0) return null;
+      const r = this._read(NOISE_REPORT, p);
+      const n = this.x.ze_noise_curve(this.e, 0, 0);
+      const cp = f.alloc(n * 4);
+      this.x.ze_noise_curve(this.e, cp, n);
+      r.curve = new Float32Array(this.mem, cp, n).slice();
+      r.phases = [];
+      const m = this.x.ze_noise_phase_count(this.e);
+      for (let i = 0; i < m; i++) {
+        const phase = this.x.ze_noise_phase(this.e, i, p, cp, n);
+        r.phases.push({ phase, ...this._read(NOISE_REPORT, p), curve: new Float32Array(this.mem, cp, n).slice() });
+      }
+      return r;
+    });
+  }
+
+  /** The static background as averaged: { taken, cells, lo, hi, errorRatio, curve } (curve: per bin
+   *  of its levels, the mean level, the patterns' variance about the average, the pixels); null
+   *  when the static background is not the patterns' average. Averages them first when needed. */
+  backgroundStats() {
+    return this._serial(() => this._frame(async (f) => {
+      const p = f.alloc(BACKGROUND_STATS_SIZE);
+      const cp = f.alloc(96 * 4);
+      const rc = await this.x.ze_background_stats(this.e, p, cp, 96);
+      if (rc === 1) return null;
+      this._check(rc, "background_stats");
+      const r = this._read(BACKGROUND_STATS, p);
+      r.curve = new Float32Array(this.mem, cp, 3 * r.bins).slice();
+      return r;
+    }));
+  }
+
   fitPc() {
     return this._serial(() => this._frame(async (f) => {
       const p = f.alloc(PC_RESULT_SIZE);
@@ -1475,7 +1580,8 @@ export class Zebsdsolve {
   /** Candidate overlap fit; flat arrays use [cell, discovery slot, quaternion].
    * Stored primary mode requires the exact current primary context. Missing cells
    * return stop_reason=6. Caller commits a batch only after successful resolution. */
-  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,gainDomain="contrast",keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth}={}) {
+  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,gainDomain="contrast",keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth,residualMethod=null}={}) {
+    if (residualMethod !== null && !METHODS.includes(residualMethod)) throw new RangeError("Unknown residual method");
     if(residualBandwidth!==undefined && (!Number.isInteger(residualBandwidth) || (residualBandwidth!==0 && (residualBandwidth<8 || residualBandwidth>256))))throw new RangeError("residualBandwidth must be 0 (primary) or an integer from 8 to 256");
     if(typeof polish!=="boolean")throw new RangeError("polish must be a boolean");
     if(typeof refitBlurGainAfterPolish!=="boolean" || (refitBlurGainAfterPolish && (!polish || !fitBlurGain))){
@@ -1513,7 +1619,6 @@ export class Zebsdsolve {
     if(!Number.isInteger(keepN)||keepN<1||keepN>8)throw new RangeError("keepN must be an integer from 1 through 8");
     if(keepN>1&&maxComponents>1){
       if(gainDomain!=="contrast")throw new RangeError("keepN > 1 requires contrast gain");
-      if(this.settings.method==="pca")throw new RangeError("keepN > 1 does not support PCA proposals");
       if(!this.x.ze_overlap_cells_v5)throw new Error("keepN > 1 requires WASM V5 overlap support; load a current module");
     }
     const contrast=gainDomain==="contrast";
@@ -1524,6 +1629,11 @@ export class Zebsdsolve {
     if(cells.some(c=>!Number.isSafeInteger(c)||c<0))throw new RangeError("cells must be nonnegative safe integers");
     return this._serial(()=>this._frame(async f=>{
       const settings=this.settings;
+      const method = maxComponents > 1 ? residualMethod ?? settings.method : settings.method;
+      if (keepN > 1 && maxComponents > 1 && (method === "hybrid" || method === "pca"))
+        throw new RangeError("Hybrid and Dictionary PCA residuals support one search candidate per phase");
+      if (residualBandwidth && method !== "spherical")
+        throw new RangeError("Residual bandwidth requires Spherical residual indexing");
 
       const n=cells.length,k=maxComponents,cp=f.alloc(n*k*32),sp=f.alloc(n*64),mp=f.alloc(n*32);
       const tp=fitBlurGain||contrast?f.alloc(n*7*4):0,np=contrast?f.alloc(n*k*4):0;
@@ -1533,9 +1643,12 @@ export class Zebsdsolve {
       if(![0,1].includes(trajectoryVersion))throw new Error(`unsupported overlap trajectory version ${trajectoryVersion}`);
       const setBandwidth=this.x.ze_overlap_set_next_bandwidth;
       if(residualBandwidth && !setBandwidth)throw new Error("Custom residual bandwidth requires a current WASM module");
-      let usedBandwidth=settings.method==="spherical" ? settings.bandwidth : null;
+      const setMethod = this.x.ze_overlap_set_next_method;
+      if (residualMethod !== null && !setMethod) throw new Error("Residual method selection requires a current WASM module");
+      let usedBandwidth=method==="spherical" ? settings.bandwidth : null;
       try {
-        if(setBandwidth)usedBandwidth=this._check(setBandwidth(this.e,residualBandwidth??0),"overlap bandwidth") || null;
+        if (setMethod) this._check(setMethod(this.e, maxComponents > 1 ? METHODS.indexOf(residualMethod) + 1 : 0), "overlap method");
+        if (setBandwidth && method === "spherical") usedBandwidth=this._check(setBandwidth(this.e,residualBandwidth??0),"overlap bandwidth") || null;
         if(profile){
           const capacity=this.x.ze_overlap_profile_trace_capacity(this.e,n,k,keepN);
           if(n&&(!Number.isSafeInteger(capacity)||capacity<=0))throw new Error("invalid V6 overlap trace capacity");
@@ -1557,11 +1670,12 @@ export class Zebsdsolve {
       } finally {
         // Also clear on an ABI validation failure before the engine consumes it.
         if(setBandwidth)setBandwidth(this.e,0);
+        if(setMethod)setMethod(this.e,0);
       }
       const out=decodeOverlapArrays(new Uint8Array(this.mem,cp,n*k*32).slice(),new Float32Array(this.mem,sp,n*16).slice(),new Uint8Array(this.mem,mp,n*32).slice(),cells,k);
       out.winner_rank=wp?new Int32Array(this.mem,wp,n*k).slice():Int32Array.from(out.phase,(phase,i)=>phase<0?-1:i%k===0?0:1);
-      Object.assign(out,{keep_n:keepN,candidate_method:this.settings.method,
-        candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":this.settings.method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
+      Object.assign(out,{keep_n:keepN,candidate_method:method,requested_residual_method:residualMethod,
+        candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
       Object.assign(out,overlapTrajectoryMetadata(out,new Uint8Array(this.mem,mp,n*32),keepN,k,trajectoryVersion));
       if(profile){
         const pv=new DataView(this.mem,mp,n*32);
@@ -1623,7 +1737,7 @@ export class Zebsdsolve {
         }
       }
       return Object.assign(out,metadata,{primary,seed_source_roi,geometry:this.geometry,settings,phases:this.phases,oxford_detector_attitude_version:this.detectorAttitudeVersion,
-        residual_bandwidth:usedBandwidth});
+        residual_bandwidth:usedBandwidth,target_noise_weighting:setMethod ? "none" : undefined});
     }));
   }
 
@@ -1790,6 +1904,40 @@ export class Zebsdsolve {
       this._check(await this.x.ze_export_h5oina(this.e, p, n), "export");
       return new Uint8Array(this.mem, p, n).slice();
     }));
+  }
+
+  /** The results with the patterns as a kikuchipy h5ebsd file (python: Solver.export to .h5):
+   *  every pattern as the scan stores it, the results as an orix crystal map (Bunge angles in
+   *  kikuchipy's frame, the engine's; "scores" the NCC), the detector with each pattern's
+   *  pattern centre, the file's static background; kikuchipy.load reads it. Resolves to a Blob,
+   *  made of the file's head and then its patterns a few tens of megabytes at a time (each
+   *  piece handed to the browser's blob store as it is read, so a scan larger than memory can
+   *  be written); `progress(done, total)` hears of each piece. */
+  exportH5ebsd(progress = null) {
+    return this._serial(async () => {
+      const head = await this._frame(async (f) => {
+        const n = this._check(await this.x.ze_export_h5ebsd(this.e, 0, 0), "export");
+        const p = f.alloc(n);
+        this._check(await this.x.ze_export_h5ebsd(this.e, p, n), "export");
+        return new Uint8Array(this.mem, p, n).slice();
+      });
+      const parts = [new Blob([head])];
+      const s = this.scan;
+      const cells = s.rows * s.cols;
+      const pb = this._check(await this.x.ze_export_h5ebsd_patterns(this.e, 0n, 1n, 0, 0), "export");
+      const step = Math.max(1, Math.floor((32 << 20) / Math.max(pb, 1)));
+      for (let first = 0; first < cells; first += step) {
+        const k = Math.min(step, cells - first);
+        const piece = await this._frame(async (f) => {
+          const p = f.alloc(k * pb);
+          this._check(await this.x.ze_export_h5ebsd_patterns(this.e, BigInt(first), BigInt(k), p, k * pb), "export");
+          return new Blob([new Uint8Array(this.mem, p, k * pb)]);
+        });
+        parts.push(piece);
+        if (progress) progress(first + k, cells);
+      }
+      return new Blob(parts, { type: "application/x-hdf5" });
+    });
   }
 
   /** The reference frame convention a maker's orientations are in, found against the results:

@@ -21,14 +21,14 @@ available as:
 
 ```python
 result = solver.overlap_cells(
-    cells, max_components=2, keep_n=5, blur_gain=True,
+    cells, max_components=2, keep_n=5, blur_gain=True, residual_method='spherical',
     polish=True, min_residual_ncc=None, polish_radius_deg=1.0,
 )
 ```
 
 ```javascript
 const result = await ze.overlapCells(cells, {
-  maxComponents: 2, keepN: 5, fitBlurGain: true,
+  maxComponents: 2, keepN: 5, fitBlurGain: true, residualMethod: 'spherical',
   polish: true, minResidualNcc: null, polishRadiusDeg: 1,
 });
 ```
@@ -640,6 +640,17 @@ dictionary spacing or a worst-case angular coverage bound.
 
 
 ## Interactive and batch runs
+
+**Residual method** follows the search method in Index by default. Select it
+explicitly to compare searches on the same stored primary results. Hybrid
+passes the signed GPU residual straight to the regular direction and in-plane
+FFT search, then refines the candidate against that residual. It uses the
+spacing and angular settings in Index. Spherical uses the linked bandwidth or
+the residual bandwidth override. Hybrid and Dictionary PCA support one search
+candidate per phase. Spherical and Dictionary also support candidate pools.
+Index can use scan noise weights for the primary search. Overlap fits and
+searches signed residuals in the unweighted prepared domain.
+
 
 With **Screen residual NCC** enabled, Overlap uses the higher of the primary
 NCC minimum and the residual screen as the effective primary minimum. This

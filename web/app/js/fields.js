@@ -4,11 +4,18 @@
 
 // the method the sweeps before the last use, and which methods any sweep uses
 const firstMethod = (s) => (s.sweep_method === "same" ? s.method : s.sweep_method);
+// the methods that match in a dictionary's components, and those on a dictionary grid
+const COMPONENT_METHODS = ["pca"];
+const DICT_METHODS = ["dictionary", "pca"];
 // hints a field and its duplicate (under the method, and among the sweeps) share
 const BANDWIDTH = "Harmonic bandwidth of the spherical correlation when indexing (the pattern-centre vote has its own, under Geometry). The orientation grid has the next power of two ≥ 2L − 1 points per 360° (64 up to L = 32, 128 up to 64, 256 up to 128), and the cost follows its cube.";
-const GRID = "Cubochoric grid points per half edge; the orientations in the phase's fundamental zone are kept. The mean spacing is about 45° / grid for cubic crystals.";
-const COMPONENTS = "Components kept of a dictionary. More find more patterns and cost more per comparison: on the nickel scan 128 of a grid of 40 find 94 %, 256 find 97 %.";
-const EPOCHS = "Passes of Oja's rule over the dictionary to learn its components. One is nearly enough.";
+const GRID = "Size of the dictionary: as many orientations as a cubochoric grid of this many points per half edge holds, (2 · grid + 1)³ / rotations. They are a Hopf grid of the phase's rotations (Varley's zxtalori): every orientation modulo them once, never cut at the zone's boundary; at 50, 43,700 of a cubic phase, 2.2° apart across the direction and 2.9° along the fibre.";
+const ANTIALIAS = "Anti-aliasing of the dictionary in orientation: each entry is the mean of 3 × 3 × 3 simulations over its grid step, a third of a step apart along the grid's three axes (a box filter before the grid samples). A pattern's orientation lies anywhere within the step, and the mean correlates best with it on the whole; it also needs fewer components. Off: each entry at its orientation alone.";
+const COMPONENTS = "Components of the dictionary matched in. 0: as many as hold 98 % of its variance, of at most 1024 learned (fewer when the GPU cannot hold that many for every entry). Too few lose matches to noise first: on the nickel scan with read noise added, 256 of a grid of 50 found 47 % within 3°, the 1024 that hold 97 % found 91 %.";
+const HYBRID_SPACING = "Spacing of the crystal directions at the pattern centre, degrees: the Hopf grid of the phase's rotations (Varley's zxtalori) whose area-preserving mesh is nearest it, one direction per orbit of the rotations. The in-plane angle about the pattern centre comes from an FFT, so only directions cost; their count goes as 1 / spacing².";
+const HYBRID_ANGLES = "In-plane angles about the pattern centre scored for each direction (a power of two): 256 are 1.4° apart.";
+const HYBRID_FREQS = "Angular frequencies of each ring about the pattern centre kept: finer detail far from the pattern centre needs more, and the search costs in proportion.";
+const EPOCHS = "Passes of Oja's rule over the sample of the dictionary its components are learned from: 8192 entries, or 8 per component when more.";
 
 export const FIELDS = {
   // (`when` and `of` are given the settings and the scan open, or null)
@@ -33,14 +40,29 @@ export const FIELDS = {
     { key: "toy_blank", label: "blank", type: "num", step: 0.01, min: 0, max: 1, hint: "The share of cells that hold no crystal: their patterns are the background alone, and nothing should index them." },
     { key: "toy_contrast", label: "contrast", type: "num", step: 0.05, min: 0.01, max: 1, hint: "The share of a pixel's intensity that is the simulated pattern; the rest is background. 1: the simulation alone. A real detector's patterns are mostly background." },
     { key: "toy_background_sigma", label: "bg σ", type: "num", step: 0.05, min: 0, when: (s) => s.toy_contrast < 1, hint: "The background's shape: flat at 0, else a Gaussian hump over the detector's centre of this sigma, as a fraction of the pattern's width." },
-    { key: "toy_counts", label: "e⁻ / px", type: "num", step: 5, min: 0, max: 1000000, hint: "Shot noise. The intensities are scaled to a mean of this many electrons a pixel, and every pixel is a Poisson draw at its own: its variance is its mean, so fewer electrons make a noisier scan. 0: no noise." },
-    { key: "toy_noise_seed", label: "noise seed", type: "int", min: 0, max: 4294967295, when: (s) => s.toy_counts > 0, hint: "Where the counting's random draws come from. 0: from the seed above. Another number counts the same microstructure again, with other noise." },
+    { key: "toy_counts", label: "e⁻ / px", type: "num", step: 5, min: 0, max: 1000000, hint: "Shot noise. The intensities are scaled to a mean of this many electrons a pixel, and every pixel is a Poisson draw at its own: its variance is its mean, so fewer electrons make a noisier scan. 0: no shot noise, the intensities themselves." },
+    { key: "toy_noise_seed", label: "noise seed", type: "int", min: 0, max: 4294967295, hint: "Where the noise's random draws come from (the counting and the camera's). 0: from the seed above. Another number records the same microstructure again, with other noise." },
+    { key: "toy_spot", label: "spot", type: "num", step: 0.25, min: 0, max: 16, hint: "The beam's spot: a disc of this diameter, in cells. A cell near a grain boundary records the patterns of every grain its spot covers, each by its share of the disc; its answer is the grain at its centre. 0: a point." },
+    { key: "toy_brightness_spread", label: "bright σ", type: "num", step: 0.05, min: 0, max: 2, hint: "Each cell's intensity scaled by a factor of its own: lognormal of mean 1, this the spread of its logarithm. 0: every cell alike." },
+    { key: "toy_psf", label: "psf σ", type: "num", step: 0.25, min: 0, max: 10, hint: "The screen spreads each electron's light by a Gaussian of this sigma, in pixels, before the camera reads it: neighbouring pixels' noise is shared. 0: none." },
+    { key: "toy_gain", label: "gain", type: "num", step: 0.1, min: 0.0001, max: 10000, hint: "Levels the camera records per electron." },
+    { key: "toy_bias", label: "bias", type: "num", step: 1, min: -1000000, max: 1000000, hint: "The level the camera records with no light." },
+    { key: "toy_read_noise", label: "read σ", type: "num", step: 0.5, min: 0, max: 1000000, hint: "Read noise: a normal draw of this sigma added to every pixel, in levels." },
+    { key: "toy_row_noise", label: "row σ", type: "num", step: 0.5, min: 0, max: 1000000, hint: "A camera read line by line gives each row its own offset: a normal draw of this sigma for every row of every pattern, in levels." },
+    { key: "toy_bits", label: "bits", type: "int", min: 0, max: 16, hint: "The camera's bit depth: readings rounded to whole levels, clipped to 0 … 2^bits − 1 and stored as 8 or 16-bit integers. 0: floats, neither rounded nor clipped." },
   ],
   resolution: [
     { key: "binning", label: "reduce by", type: "num", step: 0.5, min: 1, max: 64, hint: "Patterns are reduced by this factor as they are read, on the CPU: each pixel of the reduced pattern is the average of the detector area it covers. A whole factor is binning; any other factor is area resampling." },
     { key: "full_resolution", label: "full size for", type: "enum", when: (s) => s.binning !== 1,
       options: [["none", "nothing"], ["scores", "final scores"], ["refine", "refine + scores"]],
       hint: "Which stages use the stored detector pixels after a reduced-resolution search. Set Reduce by to 1 to use the stored pixels for search, refinement and scoring." },
+  ],
+  noise: [
+    { key: "noise_a", label: "a", type: "num", step: 0.001, min: 0, hint: "The noise of a stored pixel against its mean: variance = a × mean + b, in the levels the scan stores. a is the shot noise's: the levels one electron's worth of signal makes. 0: the scan's own, as measured (below)." },
+    { key: "noise_b", label: "b", type: "num", step: 0.1, when: (s) => s.noise_a > 0, hint: "The rest of the noise's variance: read noise and quantization, less a × the camera's offset (an offset below the signal makes it negative)." },
+    { key: "noise_weights", label: "weights", type: "bool", hint: "Each pixel weighed by its expected level over its noise variance, μ / (a μ + b), μ the patterns' average there: the matched filter for bands that are a modulation of the background. The same for every pixel under shot noise alone (nothing changes); the brighter pixels count for more as read noise takes over. The templates' norms are taken under the same weights. The background view shows them." },
+    { key: "anscombe", label: "Anscombe", type: "bool", hint: "The generalized Anscombe transform: every pattern, as it is read, becomes 2/a √(a z + 3a²/8 + b), whose noise is the same in every pixel. The averaging, the backgrounds, the filters and the correlation then work on it. It evens out the noise, but the bands are a modulation of the background: on real scans it changed nothing at any noise level tried. The weights (beside) are what the correlation needs." },
+    { key: "noise_quads", label: "quads", type: "int", min: 8, max: 65536, hint: "Quads of neighbouring patterns the noise is measured on: three side by side along a map row and the middle's neighbour in the next row, on a lattice over the map; the more alike half is used. Fewer for large patterns." },
   ],
   nlpar: [
     { key: "nlpar", label: "NLPAR", type: "bool", hint: "Before every filter: replace each pattern by a weighted mean of itself and its neighbours in the map. A neighbour weighs as much as it looks like the same pattern under other noise (Brewick, Wright and Rowenhorst 2019). As the settings below stand, this is the published method: one averaging over 7 × 7 cells at λ 0.7. The pattern view shows the result, and in its corner which neighbours went into it." },
@@ -50,7 +72,7 @@ export const FIELDS = {
   ],
   bgstatic: [
     { key: "static_background", label: "static", type: "enum", options: [["none", "none"], ["average", "average"], ["file", "file"]], hint: "Subtract a static background: the average of patterns spread over the whole map, or the image the file stores." },
-    { key: "static_patterns", label: "patterns", type: "int", min: 1, when: (s) => s.static_background === "average", hint: "How many patterns the average is taken over, on a lattice over the map (all of them when the map has fewer)." },
+    { key: "static_patterns", label: "patterns", type: "int", min: 0, when: (s) => s.static_background === "average", hint: "How many patterns the average is taken over, on a lattice over the map (all of them when the map has fewer). 0: every pattern, up to 65 536. The average's own noise is in every pattern it is subtracted from: its error below says how it compares with one pattern's." },
   ],
   bgdynamic: [
     { key: "dynamic_background", label: "dynamic", type: "enum", options: ["none", "subtract", "divide"], hint: "Then use a Gaussian-blurred copy of each pattern as its own background." },
@@ -72,8 +94,9 @@ export const FIELDS = {
     { key: "mask_radius", label: "radius", type: "num", step: 0.05, min: 0.1, when: (s) => s.mask, hint: "The mask's radius as a fraction of half the pattern's smaller side." },
   ],
   master: [
-    { key: "pixel_angle_deg", label: "pixel °", type: "num", step: 0.01, min: 0, hint: "Angular width of one stored detector pixel: what converts the pattern filters' pixel sizes to sizes on the sphere. 0: from the geometry, the pixel at the pattern centre." },
-    { key: "master_smooth", label: "smooth px", type: "num", step: 0.05, min: 0, hint: "Gaussian smoothing on the sphere, as a sigma in pixels of the pattern being compared. A detector pixel averages the sphere over its footprint; 0.3 is about a square pixel's spread." },
+    { key: "master_antialias", label: "anti-alias", type: "bool", hint: "A detector pixel averages the master over its footprint, k × k master pixels: largest at the pattern centre, smaller towards the edges. Each pixel reads the master smoothed by the Gaussian whose spread is that box's, less a master pixel's own (sigma² = (k² − 1) / 12): none where a pixel is no larger than a master pixel. Smoothings a factor √2 apart are kept, and each pixel reads the nearest. Off: the master sampled at pixel centres, which aliases where pixels are large." },
+    { key: "master_smooth", label: "extra px", type: "num", step: 0.05, min: 0, hint: "More smoothing on top, as a sigma in pixels of the pattern being compared, the same everywhere on the detector (a screen's or a lens's spread, or a master sharper than the patterns). 0: none." },
+    { key: "pixel_angle_deg", label: "pixel °", type: "num", step: 0.01, min: 0, hint: "Angular width of one stored detector pixel at the pattern centre: what converts pixel sizes to sizes on the sphere (the footprints, CLAHE's tiles, the band pass). 0: from the geometry." },
   ],
   // the pattern-centre search: the range it starts from, its slices and its tiers
   pcrange: [
@@ -123,10 +146,14 @@ export const FIELDS = {
   ],
   // the method and, under it, its own parameters alone (`of`: shown only where it applies)
   index: [
-    { key: "method", label: "method", type: "enum", options: [["spherical", "spherical"], ["dictionary", "dictionary"], ["pca", "dictionary PCA"]], hint: "How each orientation is first found (the last sweep's method, when there are several). Spherical: harmonic cross-correlation over all orientations, each pattern from the point of the sample the beam stood on. Dictionary: inner products, pixel by pixel, with simulated patterns of a grid of orientations, simulated for the map's centre. Dictionary components: the same dictionary simulated once and kept as its leading components (learned by Oja's rule), matched in those." },
+    { key: "method", label: "method", type: "enum", options: [["hybrid", "hybrid"], ["spherical", "spherical"], ["pca", "dictionary PCA"], ["dictionary", "dictionary"]], hint: "How each orientation is first found (the last sweep's method, when there are several). Hybrid: a dictionary of crystal directions at the pattern centre, and every in-plane angle about it at once by FFT as the spherical correlation finds its third angle; each pattern sampled about its own pattern centre. Spherical: harmonic cross-correlation over all orientations, each pattern from the point of the sample the beam stood on. Dictionary PCA: simulated patterns of a grid of orientations, simulated once for the map's centre and kept as their leading components (learned by Oja's rule from a sample of them), matched in those. Dictionary: inner products, pixel by pixel, with the same simulated patterns." },
     { key: "bandwidth", label: "bandwidth", type: "int", min: 8, max: 256, of: (s) => s.method === "spherical", hint: BANDWIDTH },
-    { key: "dict_grid", label: "grid", type: "int", min: 2, max: 200, of: (s) => s.method !== "spherical", hint: GRID },
-    { key: "pca_components", label: "components", type: "int", min: 4, max: 1024, of: (s) => s.method === "pca", hint: COMPONENTS },
+    { key: "dict_grid", label: "grid", type: "int", min: 2, max: 200, of: (s) => DICT_METHODS.includes(s.method), hint: GRID },
+    { key: "hybrid_spacing_deg", label: "spacing °", type: "num", step: 0.25, min: 0.5, max: 15, of: (s) => s.method === "hybrid", hint: HYBRID_SPACING },
+    { key: "dict_antialias", label: "anti-alias", type: "bool", of: (s) => s.method !== "spherical", hint: ANTIALIAS },
+    { key: "hybrid_angles", label: "in-plane", type: "int", min: 64, max: 1024, of: (s) => s.method === "hybrid", hint: HYBRID_ANGLES },
+    { key: "hybrid_frequencies", label: "frequencies", type: "int", min: 8, max: 511, of: (s) => s.method === "hybrid", hint: HYBRID_FREQS },
+    { key: "pca_components", label: "components", type: "int", min: 0, max: 2048, of: (s) => COMPONENT_METHODS.includes(s.method), hint: COMPONENTS },
     { key: "pca_epochs", label: "Oja passes", type: "int", min: 1, max: 16, of: (s) => s.method === "pca", hint: EPOCHS },
   ],
   refine: [
@@ -144,13 +171,15 @@ export const FIELDS = {
   sweeps: [
     { key: "sweeps", label: "sweeps", type: "int", min: 1, max: 6, hint: "Passes over the region. With more than one, the first is cheap and each later one takes only the patterns no earlier one indexed acceptably; the last runs at the method's own bandwidth (or dictionary grid)." },
     { key: "sweep_method", label: "early by", type: "enum", when: (s) => s.sweeps > 1,
-      options: [["same", "same"], ["spherical", "spherical"], ["dictionary", "dictionary"], ["pca", "dictionary PCA"]],
+      options: [["same", "same"], ["hybrid", "hybrid"], ["spherical", "spherical"], ["pca", "dictionary PCA"], ["dictionary", "dictionary"]],
       hint: "What the sweeps before the last search with. A cheap search first, and the spherical correlation at full bandwidth for what it leaves, is the usual mix." },
     { key: "sweep_bandwidth", label: "first L", type: "int", min: 8, max: 256, of: (s) => s.sweeps > 1 && firstMethod(s) === "spherical", hint: "The first sweep's bandwidth. The sweeps between it and the last are spaced by equal ratios." },
-    { key: "sweep_dict_grid", label: "first grid", type: "int", min: 2, max: 200, of: (s) => s.sweeps > 1 && firstMethod(s) !== "spherical", hint: "The first sweep's dictionary grid. The sweeps between it and the last are spaced by equal ratios." },
+    { key: "sweep_dict_grid", label: "first grid", type: "int", min: 2, max: 200, of: (s) => s.sweeps > 1 && DICT_METHODS.includes(firstMethod(s)), hint: "The first sweep's dictionary grid. The sweeps between it and the last are spaced by equal ratios." },
     { key: "bandwidth", label: "last L", type: "int", min: 8, max: 256, of: (s) => s.sweeps > 2 && firstMethod(s) === "spherical" && s.method !== "spherical", hint: "The bandwidth the sweeps between the first and the last are spaced toward (the last searches by the method above)." },
-    { key: "dict_grid", label: "last grid", type: "int", min: 2, max: 200, of: (s) => s.sweeps > 2 && firstMethod(s) !== "spherical" && s.method === "spherical", hint: "The dictionary grid the sweeps between the first and the last are spaced toward (the last searches by the method above)." },
-    { key: "pca_components", label: "components", type: "int", min: 4, max: 1024, of: (s) => s.sweeps > 1 && firstMethod(s) === "pca" && s.method !== "pca", hint: COMPONENTS },
+    { key: "dict_grid", label: "last grid", type: "int", min: 2, max: 200, of: (s) => s.sweeps > 2 && DICT_METHODS.includes(firstMethod(s)) && !DICT_METHODS.includes(s.method), hint: "The dictionary grid the sweeps between the first and the last are spaced toward (the last searches by the method above)." },
+    { key: "dict_antialias", label: "anti-alias", type: "bool", of: (s) => s.sweeps > 1 && firstMethod(s) !== "spherical" && s.method === "spherical", hint: ANTIALIAS },
+    { key: "hybrid_spacing_deg", label: "spacing °", type: "num", step: 0.25, min: 0.5, max: 15, of: (s) => s.sweeps > 1 && firstMethod(s) === "hybrid" && s.method !== "hybrid", hint: HYBRID_SPACING },
+    { key: "pca_components", label: "components", type: "int", min: 0, max: 2048, of: (s) => s.sweeps > 1 && COMPONENT_METHODS.includes(firstMethod(s)) && !COMPONENT_METHODS.includes(s.method), hint: COMPONENTS },
     { key: "pca_epochs", label: "Oja passes", type: "int", min: 1, max: 16, of: (s) => s.sweeps > 1 && firstMethod(s) === "pca" && s.method !== "pca", hint: EPOCHS },
   ],
   indexmore: [

@@ -31,6 +31,9 @@ pub const detector = sums_line ++ detector_body;
 
 /// A dictionary reduced to its leading components (Oja's rule), and matching in them.
 pub const pca = common ++ "\n" ++ @embedFile("pca.wgsl");
+/// The hybrid search: a dictionary of crystal directions at the pattern centre, patterns on a
+/// polar grid about it, the in-plane angle by FFT (a GEMM per angular frequency).
+pub const hybrid = common ++ "\n" ++ @embedFile("hybrid.wgsl");
 /// Patterns averaged with the neighbours in the map that resemble them (NLPAR).
 pub const nlpar = common ++ "\n" ++ @embedFile("nlpar.wgsl");
 /// Master patterns simulated: beam selection and the depth-integrated Bloch-wave solve. The
@@ -41,6 +44,8 @@ pub const simulate_body = @embedFile("simulate.wgsl");
 pub const simulate = "const MAX_N: u32 = 512u;\nconst BPT: u32 = 2u;\n" ++ simulate_body;
 /// The crystal's unit cell in a picture, for the app.
 pub const cellview = @embedFile("cellview.wgsl");
+/// A toy scan's detector: patterns counted as electrons and read out by a camera.
+pub const toy = common ++ "\n" ++ @embedFile("toy.wgsl");
 
 /// Fixed prepared-domain overlap projection fitting and signed residuals.
 pub const overlap = @embedFile("overlap.wgsl");
@@ -54,6 +59,7 @@ pub const modules = .{
     .{ "detector", detector },
     .{ "mastersph", mastersph },
     .{ "pca", pca },
+    .{ "hybrid", hybrid },
     .{ "nlpar", nlpar },
     .{ "simulate", simulate },
     .{ "cellview", cellview },
@@ -61,6 +67,7 @@ pub const modules = .{
     .{ "overlap_peaks", overlap_peaks },
     .{ "overlap_nuisance", overlap_nuisance },
     .{ "overlap_profile", overlap_profile },
+    .{ "toy", toy },
 };
 
 pub const overlap_nuisance = @embedFile("overlap_nuisance.wgsl");

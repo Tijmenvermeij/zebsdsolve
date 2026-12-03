@@ -473,6 +473,7 @@ const Work = struct {
         const settings: detector.RefineOptions = .{
             .max_step = @floatCast(std.math.degreesToRadians(e.set.refine_step)),
             .max_total = std.math.degreesToRadians(self.options.radius_deg),
+            .scale0 = 1,
         };
         var result = seed;
         var poses: [overlap.capacity]Quat = undefined;

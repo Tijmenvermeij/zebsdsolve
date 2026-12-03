@@ -88,8 +88,9 @@ try {
     window.fixtureSource=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     window.addConfigured=async(settings,geometry=null)=>{
       await ze.openScan([fixtureSource]);
-      ze.configure(settings);if(geometry)ze.setGeometry(geometry);
+      ze.configure({method:"spherical",...settings});if(geometry)ze.setGeometry(geometry);
       document.getElementById('batch-overlap').checked=expected.length===1;
+      if (expected.length===1) document.getElementById('overlap-method').value='hybrid';
       document.getElementById('btn-batch-current').click();
       await waitBatch(()=>document.querySelectorAll('#batch-jobs tr').length===expected.length+1);
       const row=[...document.querySelectorAll('#batch-jobs tr')].at(-1);
@@ -136,8 +137,9 @@ try {
         expectedEntries.push(name);
         const result=JSON.parse(await(await read(name)).text());
         require(result.schema==='zebsdsolve-overlap-candidates-v1' && result.state==='Complete','Batch overlap JSON missing');
+        require(result.metadata.candidate_method==='hybrid' && result.metadata.settings.method==='spherical','Batch overlap lost its independent Hybrid method');
         require(result.cells.length===2 && result.arrays.phase.stride===2,'Batch overlap lost the frozen ROI or component count');
-        require(result.metadata.settings.binning===2 && result.metadata.primary_ncc_minimum===Math.fround(.1),'Batch overlap settings not preserved');
+        require(result.metadata.settings.binning===2 && result.metadata.primary_ncc_minimum===Math.fround(.15),'Batch overlap settings not preserved');
       }
       require(entries.sort().join(',')===expectedEntries.sort().join(','),'Unexpected batch output files');
       const bytes=new Uint8Array(await (await read(prefix+'.h5')).arrayBuffer());

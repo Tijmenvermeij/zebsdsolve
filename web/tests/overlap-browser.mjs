@@ -132,6 +132,34 @@ try {
     const blur=document.getElementById('overlap-blur-gain');
     const link=document.getElementById('overlap-link-bandwidth'),bw=document.getElementById('overlap-bandwidth');
     require(blur.checked && screen.checked && cutoff.valueAsNumber===0.15 && !cutoff.disabled,'new overlap defaults');
+    const methodSelector=document.getElementById('overlap-method');
+    const seededBefore=ze.results();
+    const hybridCandidates=await ze.overlapCells([0,1,2,3],{
+      primary:'stored',maxComponents:2,residualMethod:'hybrid',minResidualNcc:0.05,
+    });
+    require(hybridCandidates.candidate_method==='hybrid' && hybridCandidates.residual_bandwidth===null &&
+      hybridCandidates.retained_order.every(k=>k>=1),'Hybrid residual path must use valid stored spherical seeds');
+    require(hybridCandidates.profile_events.some(e=>e.order===2 && Number.isFinite(e.residual_ncc)),
+      'Hybrid must return a detector-scored residual candidate');
+    const seededAfter=ze.results();
+    require(ze.settings.method==='spherical' &&
+      seededBefore.quaternions.every((q,i)=>Object.is(q,seededAfter.quaternions[i])),'Hybrid changed primary settings or stored poses');
+    let topN;
+    try { await ze.overlapCells([0],{primary:'stored',maxComponents:2,residualMethod:'hybrid',keepN:2}); }
+    catch(error) { topN=error; }
+    require(/one search candidate/.test(topN?.message),'Hybrid must reject unsupported candidate count');
+    let invalidCell;
+    try { await ze.overlapCells([ze.scan.rows*ze.scan.cols],{primary:'stored',residualMethod:'hybrid'}); }
+    catch(error) { invalidCell=error; }
+    require(/BadCell/.test(invalidCell?.message),'invalid Hybrid cell request must fail');
+    const inherited=await ze.overlapCells([0],{primary:'stored',maxComponents:2,minResidualNcc:0.05});
+    require(inherited.candidate_method==='spherical' && inherited.residual_bandwidth===ze.settings.bandwidth,
+      'failed Hybrid request must leave inherited spherical search intact');
+
+    methodSelector.value='hybrid';methodSelector.dispatchEvent(new Event('change'));
+    require(bw.disabled,'Hybrid residuals must hide the spherical bandwidth control');
+    methodSelector.value='';methodSelector.dispatchEvent(new Event('change'));
+
     const polish=document.getElementById('overlap-polish'),refit=document.getElementById('overlap-refit-after-polish');
     require(!refit.checked && refit.disabled,'endpoint refit must default off and require polishing');
     polish.checked=true;polish.dispatchEvent(new Event('change'));

@@ -107,7 +107,7 @@ assert.match($('overlap-readout').textContent,/2 shown in right map$/);
 assert.equal($('overlap-map-canvas').data[4],90,'numbered map includes a singleton fit');
 assert.match(ui.hover(1,1),/Fit component 1/);
 $('overlap-residual-cutoff').value='1';$('overlap-residual-cutoff').listeners.input();
-assert.equal($('overlap-map-canvas').data[4],90,'residual NCC cutoff only filters the residual-source map');
+assert.notEqual($('overlap-map-canvas').data[4],90,'fit map NCC cutoff filters numbered components');
 $('overlap-residual-cutoff').value='0';$('overlap-residual-cutoff').listeners.input();
 $('overlap-filter-metric').value='proposal_ncc';$('overlap-filter-metric').listeners.change();
 $('overlap-filter-value').value='.6';$('overlap-filter-value').listeners.input();

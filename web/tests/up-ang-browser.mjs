@@ -111,7 +111,7 @@ try {
     require(ze.scan.hasPc,'ANG PC was not imported');
     require(ze.geometry.pc.every((v,i)=>Math.abs(v-[.43,.28,.61][i])<1e-12),'EDAX ANG PC convention was wrong on rectangular detector');
     const pcFact=[...document.querySelectorAll('#scan-facts dt')].find(el=>el.textContent==='pattern centre');require(pcFact?.nextElementSibling.textContent==='from the file','Imported PC not reported in GUI');
-    await waitFor(()=>document.getElementById('overview-source').textContent.toLowerCase().includes('image quality'));
+    await waitFor(()=>document.querySelector('#map-kind [data-kind=quality]').textContent.toLowerCase().includes('image quality'));
   `);
   console.error('UP1 + ANG: second chooser, grid, scan steps and stored IQ passed');
   await evaluate(`ze.configure({roi_x:1,roi_y:1,roi_w:1,roi_h:1});`);
@@ -174,7 +174,7 @@ try {
     require(JSON.stringify(ze.geometry)===beforeRejectedOpen.geometry,'Rejected native open changed geometry');
     require(ze._scanGeneration===beforeRejectedOpen.generation,'Rejected open changed the scan generation');
     require(ze.scan.dtype==='uint16' && (await ze.storedOverview()).values[5]===60,'Rejected native open replaced source');
-    require(document.getElementById('overview-source').textContent.toLowerCase().includes('image quality'),'Rejected open lost old map');
+    require(document.querySelector('#map-kind [data-kind=quality]').textContent.toLowerCase().includes('image quality'),'Rejected open lost old map');
   `);
   const screenshot=await send('Page.captureScreenshot',{format:'png'},sessionId);
   writeFileSync('/tmp/zebsdsolve-up-ang-map.png',Buffer.from(screenshot.data,'base64'));

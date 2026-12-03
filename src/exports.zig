@@ -16,6 +16,8 @@ const pcfit = @import("pcfit.zig");
 const planefit = @import("planefit.zig");
 const output = @import("output.zig");
 const convention = @import("convention.zig");
+const noise = @import("noise.zig");
+const Method = @import("settings.zig").Method;
 
 const Engine = engine.Engine;
 
@@ -458,9 +460,12 @@ export fn ze_pattern_shape(e: *Engine, full: u32, out: *[2]u32) i32 {
 /// stage of the pipeline: `processed` 0 as it is stored, 1 as it is indexed (averaged with its
 /// neighbours when settings.nlpar, then filtered), 2 averaged with its neighbours and not
 /// filtered; 3 not the cell's pattern but the static background subtracted from every pattern
-/// (settings.static_background; an error when none is).
+/// (settings.static_background; an error when none is); 4 not a pattern but each detector
+/// pixel's noise against the last noise fit's line (an error before one); 5 not a pattern but
+/// each pixel's weight from the noise (settings.noise_weights; 1 everywhere when there are
+/// none). With settings.anscombe, 2 comes back in stored levels by the exact unbiased inverse.
 export fn ze_pattern(e: *Engine, cell: u64, processed: u32, full: u32, out: [*]f32, len: usize) i32 {
-    if (processed > 3) return failed(e, "pattern", error.UnknownKind);
+    if (processed > 5) return failed(e, "pattern", error.UnknownKind);
     e.pattern(cell, @enumFromInt(processed), e.viewLevel(full != 0), out[0..len]) catch |err| return failed(e, "pattern", err);
     return 0;
 }
@@ -494,6 +499,16 @@ export fn ze_pixel_angle(e: *Engine) f64 {
     return std.math.radiansToDegrees(e.pixelAngle(.full));
 }
 
+/// How the first phase's master is smoothed against aliasing (Engine.Smoothing); 1 without a
+/// scan or a phase.
+export fn ze_smoothing(e: *Engine, out: *Engine.Smoothing) i32 {
+    out.* = e.smoothing() catch |err| switch (err) {
+        error.NoScan, error.NoPhases => return 1,
+        else => return failed(e, "smoothing", err),
+    };
+    return 0;
+}
+
 /// Mean and standard deviation of the stored patterns of n cells (2 f32 per cell).
 export fn ze_pattern_stats(e: *Engine, cells: [*]const u64, n: usize, out: [*]f32, len: usize) i32 {
     e.patternStats(cells[0..n], out[0..len]) catch |err| return failed(e, "pattern_stats", err);
@@ -525,8 +540,61 @@ export fn ze_simulate(e: *Engine, phase: u32, cells: [*]const u64, quats: [*]con
 
 // ── fits ──
 
+/// Measure the detector's noise from the scan (Engine.fitNoise): settings noise_a and noise_b
+/// take the line.
+export fn ze_fit_noise(e: *Engine, out: *noise.Report) i32 {
+    out.* = e.fitNoise() catch |err| return failed(e, "fit_noise", err);
+    return 0;
+}
+
+/// The last noise fit's curve, (mean, variance, pixels) per bin, into `out` when `cap` holds it;
+/// returns how many floats (0: no fit yet).
+export fn ze_noise_curve(e: *Engine, out: ?[*]f32, cap: usize) u32 {
+    const c = e.noiseCurve() orelse return 0;
+    if (out) |o| if (cap >= c.len) @memcpy(o[0..c.len], c);
+    return @intCast(c.len);
+}
+
+/// The scan's noise as last fitted (no new fit): 0, or 1 when there is none yet.
+export fn ze_noise_report(e: *Engine, out: *noise.Report) i32 {
+    if (!e.noise_fitted) return 1;
+    out.* = e.noise_report;
+    return 0;
+}
+
+/// How many phases the last noise fit measured on their own cells (after indexing).
+export fn ze_noise_phase_count(e: *Engine) u32 {
+    return @intCast(e.noise_phases.items.len);
+}
+
+/// The i-th phase's noise: its report and, when `cap` holds it, its curve ((mean, variance,
+/// pixels) per bin); returns the phase's index, or -1.
+export fn ze_noise_phase(e: *Engine, i: u32, out: *noise.Report, curve: ?[*]f32, cap: usize) i32 {
+    if (i >= e.noise_phases.items.len) return -1;
+    const p = &e.noise_phases.items[i];
+    out.* = p.rep;
+    if (curve) |c| if (cap >= p.curve.len) @memcpy(c[0..p.curve.len], &p.curve);
+    return @intCast(p.phase);
+}
+
+/// The static background as averaged (Engine.BackgroundStats), with its curve ((mean level,
+/// the patterns' variance about the average, pixels) per bin) when `cap` holds it: 0, or 1
+/// when the static background is not the patterns' average.
+export fn ze_background_stats(e: *Engine, out: *Engine.BackgroundStats, curve: ?[*]f32, cap: usize) i32 {
+    var c: [noise.BINS * 3]f32 = undefined;
+    out.* = e.backgroundStats(&c) catch |err| switch (err) {
+        error.NoAverage, error.NoScan => return 1,
+        else => return failed(e, "background_stats", err),
+    };
+    if (curve) |o| if (cap >= c.len) @memcpy(o[0..c.len], &c);
+    return 0;
+}
+
 /// Fit the pattern centre by the search of settings pc_*; the geometry takes the result.
 export fn ze_fit_pc(e: *Engine, out: *pcfit.Result) i32 {
+    // (the fits' patterns go unweighted: Engine.noiseWeights)
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = pcfit.run(e) catch |err| return failed(e, "fit_pc", err);
     return 0;
 }
@@ -604,6 +672,8 @@ export fn ze_pc_level_ballots(e: *Engine, i: u32, out: ?[*]f32, cap: usize, info
 /// The vote for the pattern centre and then the plane of source points, from the geometry as
 /// it was given (planefit.auto); the geometry takes the result.
 export fn ze_fit_auto(e: *Engine, out: *planefit.PlaneResult) i32 {
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = planefit.auto(e) catch |err| return failed(e, "fit_auto", err);
     return 0;
 }
@@ -612,6 +682,8 @@ export fn ze_fit_auto(e: *Engine, out: *planefit.PlaneResult) i32 {
 /// the affine or projective transformation of the scan's indices through them. The geometry
 /// takes the plane.
 export fn ze_fit_plane(e: *Engine, out: *planefit.PlaneResult) i32 {
+    e.unweighted = true;
+    defer e.unweighted = false;
     out.* = planefit.plane(e) catch |err| return failed(e, "fit_plane", err);
     return 0;
 }
@@ -730,7 +802,7 @@ export fn ze_cell_under(e: *Engine, cell: u64, geo: *const engine.Geometry, band
 export fn ze_index_cells_by(e: *Engine, cells: [*]const u64, n: usize, method: u32, bandwidth: u32, dict_grid: u32, out: [*]f32, len: usize) i32 {
     const n_ph = e.phases.items.len;
     if (len != n_ph * n * 8) return failed(e, "index_cells", error.BadLength);
-    if (method > 2 or bandwidth < 8 or bandwidth > 256 or dict_grid < 2 or dict_grid > 200) return failed(e, "index_cells", error.BadSetting);
+    if (method >= @typeInfo(@FieldType(engine.Search, "method")).@"enum".fields.len or bandwidth < 8 or bandwidth > 256 or dict_grid < 2 or dict_grid > 200) return failed(e, "index_cells", error.BadSetting);
     const recs: []engine.Record = @as([*]engine.Record, @ptrCast(@alignCast(out)))[0 .. n_ph * n];
     e.indexCells(cells[0..n], .{ .method = @enumFromInt(method), .bandwidth = bandwidth, .dict_grid = dict_grid }, recs) catch |err| return failed(e, "index_cells", err);
     return 0;
@@ -739,22 +811,38 @@ export fn ze_index_cells_by(e: *Engine, cells: [*]const u64, n: usize, method: u
 /// Fixed prepared-domain overlap candidates (cell-major component axis, currently 1..2).
 /// States are 16 f32 per cell; components are 32 bytes. No stored results are replaced.
 export fn ze_overlap_cells(e: *Engine, cells: [*]const u64, n: usize, k: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize) i32 {
-    e.overlapCells(cells[0..n], k, out[0..len], states[0..state_len]) catch |err| return failed(e, "overlap_cells", err);
+    const residual = e.takeOverlapSearch();
+    e.overlapCells(cells[0..n], k, out[0..len], states[0..state_len], residual) catch |err| return failed(e, "overlap_cells", err);
     return 0;
 }
 
-/// V2 keeps Component/State ABI and adds 32-byte per-cell Progress.
+/// Stage a residual search method for the next overlap call. Zero inherits the
+/// indexing method. Values 1 through 4 are spherical, dictionary, PCA and Hybrid.
+export fn ze_overlap_set_next_method(e: *Engine, method: u32) i32 {
+    if (method > @typeInfo(Method).@"enum".fields.len) {
+        _ = e.takeOverlapSearch();
+        return failed(e, "overlap_method", error.BadSetting);
+    }
+    e.next_overlap_method = if (method == 0) null else @enumFromInt(method - 1);
+    return 0;
+}
+
 /// Stage a bandwidth for the next overlap invocation. Zero clears the override.
 export fn ze_overlap_set_next_bandwidth(e: *Engine, bandwidth: u32) i32 {
-    if (bandwidth != 0 and (bandwidth < 8 or bandwidth > 256)) return failed(e, "overlap_bandwidth", error.BadSetting);
+    if (bandwidth != 0 and (bandwidth < 8 or bandwidth > 256)) {
+        _ = e.takeOverlapSearch();
+        return failed(e, "overlap_bandwidth", error.BadSetting);
+    }
     e.next_overlap_bandwidth = bandwidth;
-    if (e.set.method != .spherical) return 0;
+    if ((e.next_overlap_method orelse e.set.method) != .spherical) return 0;
     return @intCast(if (bandwidth == 0) e.set.bandwidth else bandwidth);
 }
 
+/// V2 keeps Component/State ABI and adds 32-byte per-cell Progress.
 export fn ze_overlap_cells_v2(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize) i32 {
+    const residual = e.takeOverlapSearch();
     if (primary > 1) return failed(e, "overlap_cells", error.BadPrimaryMode);
-    e.overlapCellsV2(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len]) catch |err| return failed(e, "overlap_cells", err);
+    e.overlapCellsV2(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], residual) catch |err| return failed(e, "overlap_cells", err);
     return 0;
 }
 export fn ze_overlap_inspect(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, out: [*]f32, len: usize) i32 {
@@ -929,6 +1017,39 @@ export fn ze_export_h5oina(e: *Engine, buf: ?[*]u8, cap: usize) i64 {
     return @intCast(n);
 }
 
+/// The results with the patterns as a kikuchipy h5ebsd file (kikuchipy_h5ebsd.zig), but for
+/// the patterns, which go at its end (ze_export_h5ebsd_patterns). With a null buf it makes it
+/// and returns its size, holding it for the next call, which copies it into buf (when cap
+/// suffices) and lets it go.
+export fn ze_export_h5ebsd(e: *Engine, buf: ?[*]u8, cap: usize) i64 {
+    if (buf == null or e.export_held.len == 0) {
+        e.gpa.free(e.export_held);
+        e.export_held = &.{};
+        e.export_held = @import("kikuchipy_h5ebsd.zig").head(e) catch |err| return failed(e, "export_h5ebsd", err);
+    }
+    const n = e.export_held.len;
+    if (buf) |b| {
+        if (cap < n) return failed(e, "export_h5ebsd", error.BufferTooSmall);
+        @memcpy(b[0..n], e.export_held);
+        e.gpa.free(e.export_held);
+        e.export_held = &.{};
+    }
+    return @intCast(n);
+}
+
+/// The kikuchipy h5ebsd file's patterns [first, first + count) as the scan stores them, to
+/// follow its head and each other. Returns their size; they are read into buf when cap
+/// suffices.
+export fn ze_export_h5ebsd_patterns(e: *Engine, first: u64, count: u64, buf: ?[*]u8, cap: usize) i64 {
+    const k = @import("kikuchipy_h5ebsd.zig");
+    const n = count * (k.patternBytes(e) catch |err| return failed(e, "export_h5ebsd", err));
+    if (buf) |b| {
+        if (cap < n) return failed(e, "export_h5ebsd", error.BufferTooSmall);
+        k.patterns(e, first, count, b[0..@intCast(n)]) catch |err| return failed(e, "export_h5ebsd", err);
+    }
+    return @intCast(n);
+}
+
 fn frameJson(w: *std.Io.Writer, f: convention.Frame) !void {
     try w.writeAll("{\"axes\":");
     try std.json.Stringify.value(f.axes, .{}, w);
@@ -1095,8 +1216,9 @@ export fn ze_overlap_optimizer_version() u32 {
 
 /// V3 opt-in shared nuisance fitting. Theta is cell-major, seven f32 values.
 export fn ze_overlap_cells_v3(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize) i32 {
+    const residual = e.takeOverlapSearch();
     if (primary > 1) return failed(e, "overlap_cells", error.BadPrimaryMode);
-    e.overlapCellsV3(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len]) catch |err| return failed(e, "overlap_cells", err);
+    e.overlapCellsV3(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], residual) catch |err| return failed(e, "overlap_cells", err);
     return 0;
 }
 export fn ze_overlap_inspect_v3(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
@@ -1129,10 +1251,11 @@ export fn ze_overlap_phase_moments(e: *Engine, out: [*]f64, len: usize) i32 {
 
 /// Explicit V4 contrast transfer. V3 remains the source-DC model for frozen replay.
 export fn ze_overlap_cells_v4(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize) i32 {
+    const residual = e.takeOverlapSearch();
     if (primary > 1 or optimize > 1 or k == 0 or k > 4) return failed(e, "overlap_cells_v4", error.BadFlags);
     const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_cells_v4", error.BadLength);
     if (len != nk or state_len != n or progress_len != n or theta_len != n or norms_len != nk) return failed(e, "overlap_cells_v4", error.BadLength);
-    e.overlapCellsV4(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len]) catch |err| return failed(e, "overlap_cells_v4", err);
+    e.overlapCellsV4(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len], residual) catch |err| return failed(e, "overlap_cells_v4", err);
     return 0;
 }
 export fn ze_overlap_inspect_v4(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
@@ -1158,10 +1281,11 @@ export fn ze_overlap_fit_v4(e: *Engine, target: [*]const f32, templates: [*]cons
 
 /// V5: keep_n candidates per phase for each residual order, separate winner rank.
 export fn ze_overlap_cells_v5(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize) i32 {
+    const residual = e.takeOverlapSearch();
     if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n < 1 or keep_n > 8) return failed(e, "overlap_cells_v5", error.BadFlags);
     const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_cells_v5", error.BadLength);
     if (len != nk or state_len != n or progress_len != n or theta_len != n or norms_len != nk or rank_len != nk) return failed(e, "overlap_cells_v5", error.BadLength);
-    e.overlapCellsV5(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len], keep_n, winner_ranks[0..rank_len]) catch |err| return failed(e, "overlap_cells_v5", err);
+    e.overlapCellsV5(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len], keep_n, winner_ranks[0..rank_len], residual) catch |err| return failed(e, "overlap_cells_v5", err);
     return 0;
 }
 
@@ -1192,6 +1316,7 @@ export fn ze_overlap_profile_trace_capacity(e: *Engine, n: usize, k: u32, keep_n
 /// Explicit opt-in. Enable orientation polishing, residual screening, or both.
 /// Call V4/V5 for the legacy fixed-pose, unscreened overlap trajectory.
 export fn ze_overlap_cells_v6(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize, options: *const engine.overlap_profile.WireOptions, source_q: [*][4]f32, source_len: usize, events: [*]engine.overlap_profile.Event, event_capacity: usize, event_count: *usize) i32 {
+    const residual = e.takeOverlapSearch();
     event_count.* = 0;
     if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n == 0 or keep_n > 8) return failed(e, "overlap_cells_v6", error.BadFlags);
     if (options.size != @sizeOf(engine.overlap_profile.WireOptions) and options.size != @sizeOf(engine.overlap_profile.WireStageOptions)) return failed(e, "overlap_cells_v6", error.BadProfileOptions);
@@ -1203,6 +1328,6 @@ export fn ze_overlap_cells_v6(e: *Engine, cells: [*]const u64, n: usize, k: u32,
         .theta = theta[0..theta_len],
         .norms = norms[0..norms_len],
         .ranks = winner_ranks[0..rank_len],
-    }, optimize == 1, keep_n, decoded, source_q[0..source_len], events[0..event_capacity]) catch |err| return failed(e, "overlap_cells_v6", err);
+    }, optimize == 1, keep_n, decoded, source_q[0..source_len], events[0..event_capacity], residual) catch |err| return failed(e, "overlap_cells_v6", err);
     return 0;
 }

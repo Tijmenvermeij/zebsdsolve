@@ -45,6 +45,25 @@ class PcResult(ctypes.Structure):
     ]
 
 
+class NoiseReport(ctypes.Structure):
+    _fields_ = [
+        ("a", F64), ("b", F64), ("row_sd", F64), ("col_sd", F64), ("row_excess", F64), ("col_excess", F64),
+        ("corr_x", F64), ("corr_y", F64), ("lo", F64), ("hi", F64),
+        ("quads", U32), ("used", U32), ("bins", U32), ("_pad", U32),
+    ]
+
+
+class BackgroundStats(ctypes.Structure):
+    _fields_ = [("taken", U32), ("bins", U32), ("cells", U64), ("lo", F64), ("hi", F64), ("error_ratio", F64)]
+
+
+class Smoothing(ctypes.Structure):
+    _fields_ = [
+        ("k_near", F64), ("k_far", F64), ("sigma_near", F64), ("sigma_far", F64),
+        ("side", U32), ("levels", U32), ("lo", I32), ("hi", I32), ("stride", I32), ("_pad", U32),
+    ]
+
+
 class PlaneResult(ctypes.Structure):
     _fields_ = [
         ("plane", F64 * 12), ("pc", F64 * 3), ("start_pc", F64 * 3), ("rot", F64 * 3),
@@ -163,9 +182,16 @@ _SIGS = {
     "ze_nlpar_view": ([P, f32p, f32p, SZ], U32),
     "ze_lattice": ([P, U32, u64p, SZ], I64),
     "ze_pixel_angle": ([P], F64),
+    "ze_smoothing": ([P, ctypes.POINTER(Smoothing)], I32),
     "ze_pattern_stats": ([P, u64p, SZ, f32p, SZ], I32),
     "ze_simulate": ([P, U32, u64p, f32p, SZ, U32, f32p, SZ], I32),
     "ze_fit_pc": ([P, ctypes.POINTER(PcResult)], I32),
+    "ze_fit_noise": ([P, ctypes.POINTER(NoiseReport)], I32),
+    "ze_noise_curve": ([P, f32p, SZ], U32),
+    "ze_noise_report": ([P, ctypes.POINTER(NoiseReport)], I32),
+    "ze_noise_phase_count": ([P], U32),
+    "ze_noise_phase": ([P, U32, ctypes.POINTER(NoiseReport), f32p, SZ], I32),
+    "ze_background_stats": ([P, ctypes.POINTER(BackgroundStats), f32p, SZ], I32),
     "ze_pc_scores": ([P, u32p, f64p, SZ, f32p, SZ], I32),
     "ze_pc_level_count": ([P], U32),
     "ze_pc_level": ([P, U32, u32p, u32p, f64p, SZ, f32p, SZ, u32p, f32p, SZ], I32),
@@ -209,6 +235,8 @@ _SIGS = {
     "ze_export": ([P, U32, P, SZ], I64),
     "ze_bunge": ([f32p, f64p], None),
     "ze_export_h5oina": ([P, P, SZ], I64),
+    "ze_export_h5ebsd": ([P, P, SZ], I64),
+    "ze_export_h5ebsd_patterns": ([P, ctypes.c_uint64, ctypes.c_uint64, P, SZ], I64),
     "ze_identify_frame": ([P, f64p, i32p, ctypes.c_uint64, ctypes.c_char_p, SZ], I64),
     "ze_frame": ([P, ctypes.c_char_p, SZ], SZ),
     "ze_stored_orientations": ([P, f64p, i32p, ctypes.c_uint64], I32),
@@ -228,6 +256,7 @@ _OPTIONAL_SIGS = {
     "ze_overlap_optimizer_version": ([], U32),
     "ze_overlap_profile_version": ([], U32),
     "ze_overlap_stage_gate_version": ([], U32),
+    "ze_overlap_set_next_method": ([P,U32], I32),
     "ze_overlap_profile_selection_version": ([], U32),
     "ze_oxford_detector_attitude_version": ([P], U32),
     "ze_overlap_profile_trace_capacity": ([P,SZ,U32,U32],SZ),
