@@ -45,7 +45,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   const residualCutoff = () => $("overlap-residual-cutoff").valueAsNumber;
   const bandwidthInput = $("overlap-bandwidth");
   const linkedBandwidth = () => $("overlap-link-bandwidth").checked;
-  const residualBandwidth = () => st.settings?.method === "spherical" && !linkedBandwidth() ? bandwidthInput.valueAsNumber : 0;
+  const residualMethod = (settings = st.settings) => $("overlap-method").value || settings?.method;
+  const residualBandwidth = () => residualMethod() === "spherical" && !linkedBandwidth() ? bandwidthInput.valueAsNumber : 0;
   const stageThresholds = () => [2,3,4].map(k => {
     const input = $(`overlap-stage-${k}`);
     return k > +$("overlap-limit").value || (input.value === "" && !input.validity?.badInput) ? null : input.valueAsNumber;
@@ -76,6 +77,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     refit_blur_gain_after_polish: refitAfterPolish(),
     min_residual_ncc: $("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null,
     min_stage_improvement: stageThresholds(),
+    residual_method: residualMethod(),
     residual_bandwidth: residualBandwidth(),
   });}catch{return "unavailable";}};
   const fresh = () => !!run && run.context === context();
@@ -158,9 +160,13 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     $("btn-overlap-test").disabled = !ready || !!st.busy || launching || !(st.cell >= 0 && st.cell < st.scan.rows * st.scan.cols);
     $("btn-overlap-settings").disabled = !!st.busy || launching;
     $("btn-overlap-export").disabled = !run?.completedCount;
-    for (const id of ["overlap-primary", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;
+    for (const id of ["overlap-primary", "overlap-method", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;
     $("overlap-refit-after-polish").disabled = !!st.busy || launching || !canRefitAfterPolish();
-    const spherical = st.settings?.method === "spherical";
+    const method = residualMethod();
+    const names = {hybrid:"Hybrid", spherical:"Spherical", dictionary:"Dictionary", pca:"Dictionary PCA"};
+    $("overlap-method").options[0].textContent = `Same as primary (${names[st.settings?.method] ?? "—"})`;
+    $("overlap-method").title = `Residual method: ${names[method] ?? "—"}`;
+    const spherical = method === "spherical";
     $("overlap-spherical-bandwidth").hidden = !spherical;
     $("overlap-link-bandwidth").disabled = !spherical || !!st.busy || launching;
     bandwidthInput.disabled = $("overlap-link-bandwidth").disabled || linkedBandwidth();
@@ -231,7 +237,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
         min_residual_ncc:options.minResidualNcc, requested_min_stage_improvement:structuredClone(options.minStageImprovement),
         component_axis:"stable discovery order", stop_reasons:STOP, engine_version:engine.version, seed_source_roi:null,
         scan_name:provenance.scanName, quaternion_convention:"wxyz, sample to crystal", geometry:structuredClone(engine.geometry),
-        residual_bandwidth:settings.method==="spherical" ? options.residualBandwidth || settings.bandwidth : null,
+        residual_method:options.residualMethod || settings.method, requested_residual_method:options.residualMethod ?? null,
+        residual_bandwidth:(options.residualMethod || settings.method)==="spherical" ? options.residualBandwidth || settings.bandwidth : null,
         settings, phases:structuredClone(engine.phases), scan:structuredClone(scan), primary:"stored",
         sources:provenance.sources, masters:provenance.masters, opening_hints:structuredClone(provenance.openHints ?? null),
       },
@@ -247,7 +254,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(result.blur_gain_parameter_names)target.metadata.blur_gain_parameter_names=Array.from(result.blur_gain_parameter_names);
     if(result.model)target.metadata.model=result.model;
     if(result.fit_model !== undefined)target.metadata.model=result.fit_model;
-    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
+    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","target_noise_weighting","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
     // Prepare every copied field and color before changing the visible result map.
     const seedROI=result.seed_source_roi ? Array.from(result.seed_source_roi) : null;
     if(seedROI && target.metadata.seed_source_roi && JSON.stringify(seedROI)!==JSON.stringify(target.metadata.seed_source_roi))throw Error("Primary source context changed between tiles");
@@ -296,9 +303,10 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   function readOptions(settings) {
     const keepN=$("overlap-keep-n").valueAsNumber;
     const minResidualNcc=$("overlap-screen").checked?$("overlap-screen-value").valueAsNumber:null;
-    const bandwidth=settings.method === "spherical" && !linkedBandwidth() ? bandwidthInput.valueAsNumber : 0;
+    const method = residualMethod(settings);
+    const bandwidth=method === "spherical" && !linkedBandwidth() ? bandwidthInput.valueAsNumber : 0;
     if (!Number.isInteger(bandwidth) || (bandwidth!==0 && (bandwidth<8 || bandwidth>256)) ||
-        (settings.method==="spherical" && !linkedBandwidth() && bandwidth===0)) {
+        (method==="spherical" && !linkedBandwidth() && bandwidth===0)) {
       throw new Error("Residual bandwidth must be an integer from 8 to 256");
     }
     const stages=stageThresholds();
@@ -311,17 +319,19 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(minResidualNcc!==null&&(!Number.isFinite(minResidualNcc)||minResidualNcc< -1||minResidualNcc>1)){throw new Error("Minimum residual NCC must be between −1 and 1");}
 
     if(!Number.isInteger(keepN) || keepN<1 || keepN>8){throw new Error("Search candidates must be an integer from 1 to 8");}
+    if(keepN>1 && ["hybrid", "pca"].includes(method)) throw new Error("Multiple search candidates require Spherical or Dictionary residual indexing");
     const primaryMinimum = requestedPrimaryCutoff();
     if (!Number.isFinite(primaryMinimum) || primaryMinimum < -1 || primaryMinimum > 1) throw new Error("Primary NCC minimum must be between −1 and 1");
     return {
       maxComponents: +$("overlap-limit").value, primary:"stored", keepN, fitBlurGain:$("overlap-blur-gain").checked,
       polish:$("overlap-polish").checked, refitBlurGainAfterPolish:refitAfterPolish(),
-      minResidualNcc, minStageImprovement, residualBandwidth:bandwidth,
+      minResidualNcc, minStageImprovement, residualBandwidth:bandwidth, residualMethod:$("overlap-method").value || null,
       primaryMinimum, residualMapMinimum:residualCutoff(),
     };
   }
 
   function restoreOptions(options) {
+    $("overlap-method").value = options.residualMethod || "";
     $("overlap-limit").value = options.maxComponents;
     $("overlap-keep-n").value = options.keepN;
     $("overlap-blur-gain").checked = options.fitBlurGain;
@@ -761,6 +771,11 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   for(const id of ["overlap-primary-cutoff","overlap-residual-cutoff"])$(id).addEventListener("input",()=>{sync();redraw();if(active)showCell(st.cell);});
   $("overlap-filter-metric").addEventListener("change",()=>updateFilter(true));
   $("overlap-filter-value").addEventListener("input",()=>updateFilter(false));
+  try { $("overlap-method").value = localStorage.getItem("zebsdsolve.overlap.method") || ""; } catch { /* storage unavailable */ }
+  $("overlap-method").addEventListener("change",()=>{
+    try { localStorage.setItem("zebsdsolve.overlap.method", $("overlap-method").value); } catch { /* storage unavailable */ }
+    sync();redraw();if(active)showCell(st.cell);
+  });
   $("overlap-link-bandwidth").addEventListener("change",()=>{
     if (!linkedBandwidth() && customBandwidth !== null) bandwidthInput.value=customBandwidth;
     sync();redraw();if(active)showCell(st.cell);
