@@ -300,6 +300,18 @@ try {
     const [target,simulation,residual,gain,facts]=[...$('overlap-pats').children].map(el=>el.getBoundingClientRect());
     require(target.top===simulation.top && residual.top===gain.top && target.left===residual.left && simulation.left===gain.left && simulation.left>target.left && gain.top>target.top,'inspector images must form a 2 × 2 grid');
     require(facts.top>=gain.bottom && facts.left===target.left && facts.right===gain.right,'fit facts must span both columns below the images');
+    for(const tile of $('overlap-pats').querySelectorAll('figure')){
+      const well=tile.querySelector('.well').getBoundingClientRect();
+      const caption=tile.querySelector('figcaption').getBoundingClientRect();
+      require(Math.abs(well.height+caption.height-tile.getBoundingClientRect().height)<1,
+        'pattern well and caption must fill their tile');
+      const canvas=tile.querySelector('canvas');
+      if(!canvas.hidden){
+        const image=canvas.getBoundingClientRect();
+        require(Math.abs(image.height-well.height)<1 && Math.abs(image.width-well.width)<1 &&
+          getComputedStyle(canvas).objectFit==='contain','pattern must fill its well and preserve its aspect ratio');
+      }
+    }
     require($('pat-pane').getBoundingClientRect().width>380,'the 2 × 2 inspector needs a wider default pane');
     const a=$('overlap-map'),b=$('overlap-map-2'),component=$('overlap-map-component-2');
     require(a.options.length===8 && b.options.length===8,'map metrics must stay focused');
