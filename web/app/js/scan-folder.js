@@ -1,8 +1,7 @@
 import { filesFromHandles, sourceFolders } from './source-folders.js';
+import { isScanFile, isUP } from './up-scan-files.js';
 
-const scanName = /\.(?:up1|up2|h5|hdf5|h5ebsd|h5oina|ebsp|dat)$/i;
 const h5Name = /\.(?:h5|hdf5)$/i;
-const isUP = name => /\.up[12]$/i.test(name);
 const compareNames = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) || a.name.localeCompare(b.name);
 
 // Enumerating handles does not open or read file contents.
@@ -11,7 +10,7 @@ export async function listScanFolder(directory) {
   for await (const entry of directory.values()) if (entry.kind === 'file') entries.push(entry);
   entries.sort(compareNames);
   return {
-    scans: entries.filter(entry => scanName.test(entry.name) && !(h5Name.test(entry.name) && /master/i.test(entry.name))),
+    scans: entries.filter(entry => isScanFile(entry.name) && !(h5Name.test(entry.name) && /master/i.test(entry.name))),
     angs: entries.filter(entry => /\.ang$/i.test(entry.name)),
     setting: entries.find(entry => /^setting\.txt$/i.test(entry.name)) || null,
   };
@@ -19,13 +18,13 @@ export async function listScanFolder(directory) {
 
 // A null default with available ANG files means the user must choose explicitly.
 export function defaultANG(scan, angs) {
-  if (!isUP(scan.name)) return null;
+  if (!isUP(scan)) return null;
   const base = scan.name.replace(/\.up[12]$/i, '').toLowerCase();
   const exact = angs.filter(entry => entry.name.replace(/\.ang$/i, '').toLowerCase() === base);
   return exact.length === 1 ? exact[0] : exact.length === 0 && angs.length === 1 ? angs[0] : null;
 }
 export function selectedHandles(scan, ang, setting) {
-  return [scan, ...(isUP(scan.name) && ang ? [ang] : []), ...(/\.dat$/i.test(scan.name) && setting ? [setting] : [])];
+  return [scan, ...(isUP(scan) && ang ? [ang] : []), ...(/\.dat$/i.test(scan.name) && setting ? [setting] : [])];
 }
 
 export async function selectScanInFolder(directory, { chooseFolder } = {}) {
@@ -49,7 +48,7 @@ export async function selectScanInFolder(directory, { chooseFolder } = {}) {
     const updateOpen = () => { open.disabled = busy || choosing || !listing?.scans.length || (!angLabel.hidden && angSelect.value === ''); change.disabled = busy || choosing; };
     const updateANG = () => {
       const scan = listing.scans[Number(scans.value)];
-      angLabel.hidden = !scan || !isUP(scan.name); angSelect.replaceChildren();
+      angLabel.hidden = !scan || !isUP(scan); angSelect.replaceChildren();
       if (!angLabel.hidden) {
         const chosen = defaultANG(scan, listing.angs);
         if (listing.angs.length && !chosen) angSelect.add(new Option('Choose ANG…', ''));
