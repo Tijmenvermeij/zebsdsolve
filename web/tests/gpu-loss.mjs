@@ -74,7 +74,7 @@ try {
     gpu.readBuffer(src, 0, 4, 128);
     gpu.readBuffer(src, 4, 4, 132);
     gpu.submit();
-    const status = await gpu.wait();
+    const status = await gpu.wait(-1);
     nativeReturned = true;
     assert.equal(status, 1);
     nativeError = "index_step: ReadFailed";
