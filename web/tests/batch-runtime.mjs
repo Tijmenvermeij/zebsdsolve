@@ -344,6 +344,13 @@ for (const when of ["begin", "step"]) {
   assert.equal(queue.error, null);
 }
 
+// Skip during the last indexing step keeps the finished map.
+{
+  const { queue } = fixture({ engineOptions: { step(q, engine) { if (engine.indexStatus.done === 4) q.skip(); } } });
+  const first = queue.add(spec()), next = queue.add(spec());
+  await queue.run(); assertLeaf(first); assertLeaf(next);
+}
+
 for (const initialState of ["failed", "cancelled"]) {
   let firstBegin = true, firstExport = true; const exports = [], rootA = new Directory(), rootB = new Directory();
   const { queue, counts } = fixture({ engineOptions: { begin: (queue, engine) => {

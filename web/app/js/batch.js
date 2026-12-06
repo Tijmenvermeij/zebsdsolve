@@ -358,7 +358,10 @@ export class BatchQueue {
       this._checkDevice(); this._checkStop();
       const before = engine.indexStatus;
       const status = await engine.indexStep();
-      this._checkDevice(); this._checkStop();
+      // A cancelled engine also reports nothing left. A map this step completed is kept even
+      // when Skip or Stop arrived during the step.
+      const finished = status.left === 0 && status.done === status.total;
+      this._checkDevice(); if (!finished) this._checkStop();
       const now = performance.now();
       const nextSweep = status.sweep !== before.sweep;
       visits += Math.max(0, nextSweep ? before.total - before.done : status.done - before.done);
@@ -371,7 +374,7 @@ export class BatchQueue {
         this._change("progress");
       }
       await this.onProgress(engine, job, status);
-      this._checkStop();
+      if (!finished) this._checkStop();
       if (status.left === 0) break;
     }
     if (job.overlap) {
