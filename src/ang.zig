@@ -85,6 +85,11 @@ fn micro(value: []const u8) bool {
     for ([_][]const u8{ "um", "µm", "μm", "micron", "microns", "micrometer", "micrometers", "micrometre", "micrometres" }) |unit| if (eq(v, unit)) return true;
     return false;
 }
+fn radians(value: []const u8) bool {
+    const v = std.mem.trim(u8, value, " \t[]()");
+    for ([_][]const u8{ "rad", "rads", "radian", "radians" }) |unit| if (eq(v, unit)) return true;
+    return false;
+}
 fn positive(v: []const u8) !f64 {
     const x = std.fmt.parseFloat(f64, v) catch return error.InvalidANGStep;
     if (!std.math.isFinite(x) or x <= 0) return error.InvalidANGStep;
@@ -334,6 +339,8 @@ pub fn load(gpa: Allocator, file: *File, expected_count: u64, up_steps: ?[2]f64,
                         if (!micro(v)) return error.UnsupportedANGUnits;
                         found += 1;
                     }
+                    // the angles are read as radians, so declared degrees are refused
+                    if (std.mem.indexOfScalar(usize, &euler_cols, k) != null and !radians(v)) return error.UnsupportedANGUnits;
                 }
                 if (found != 2) return error.UnsupportedANGUnits;
             }

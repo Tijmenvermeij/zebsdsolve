@@ -132,6 +132,7 @@ class UpAng(unittest.TestCase):
         up,_=self.up()
         for options,error in [({'grid':'HexGrid'},'UnsupportedANGGrid'),({'dx':-1},'InvalidANGStep'),
                               ({'dx':0},'InvalidANGStep'),({'units':'rad rad rad nm nm au au au au au'},'UnsupportedANGUnits'),
+                              ({'units':'deg deg deg um um au au au au au'},'UnsupportedANGUnits'),
                               ({'headers':'phi1 Phi phi2 x y CI CI Phase SEM Fit'},'UnsupportedANGColumns')]:
             with self.subTest(options=options),Solver() as s:
                 ang,_=self.ang(**options)
