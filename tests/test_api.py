@@ -254,8 +254,8 @@ def main():
     check("a dictionary of entries at their orientations alone recovers them", np.median(disq) < 0.2 and (disq < 1).mean() > 0.9, f"median {np.median(disq):.3f}°, within 1°: {100 * (disq < 1).mean():.0f} %")
     s.configure(dict_antialias=True)
 
-    # the hybrid search: a dictionary of the directions of the base of the Hopf grid of O (281
-    # directions 2.5° apart), every in-plane angle by FFT, each pattern about its own pattern centre
+    # the hybrid search: a dictionary of the directions of the base of the Hopf grid of O (its
+    # directions 1.5° apart), every in-plane angle by FFT, each pattern about its own pattern centre
     s.configure(method="hybrid")
     rdr = s.index()
     disr = np.degrees(s.disorientation(rdr["quaternions"].reshape(-1, 4), q_true))

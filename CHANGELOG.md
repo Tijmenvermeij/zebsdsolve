@@ -6,6 +6,9 @@ notes.
 
 ## Unreleased
 
+- Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
+  128 frequencies, and refinement of 8 iterations with steps of at most 1°.
+
 ### Overlap indexing
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.

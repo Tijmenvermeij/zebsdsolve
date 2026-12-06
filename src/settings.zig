@@ -385,9 +385,9 @@ pub const Settings = struct {
 
     // ── orientation refinement on the detector ──
     refine: bool = true,
-    refine_iters: u32 = 6,
+    refine_iters: u32 = 8,
     /// Largest rotation one iteration may take, degrees.
-    refine_step: f64 = 2,
+    refine_step: f64 = 1,
 
     // ── phases ──
     /// How the phase is chosen between each phase's best orientation.
@@ -432,14 +432,14 @@ pub const Settings = struct {
     dict_antialias: bool = true,
     /// Hybrid: the spacing of its crystal directions, degrees. The Hopf grid of the phase's rotations whose mesh is
     /// nearest that spacing is taken (its frequency and count are logged).
-    hybrid_spacing_deg: f64 = 2.5,
-    /// Hybrid: in-plane angles scored about the pattern centre, a power of two (256: 1.4°
+    hybrid_spacing_deg: f64 = 1.5,
+    /// Hybrid: in-plane angles scored about the pattern centre, a power of two (512: 0.7°
     /// apart).
-    hybrid_angles: u32 = 256,
+    hybrid_angles: u32 = 512,
     /// Hybrid: the angular frequencies of each ring about the pattern centre kept, 0 … this
     /// (below half the in-plane angles). Finer detail far from the pattern centre needs more;
     /// the cost grows in proportion.
-    hybrid_frequencies: u32 = 64,
+    hybrid_frequencies: u32 = 128,
     /// Patterns read and indexed per step.
     batch: u32 = 256,
 
