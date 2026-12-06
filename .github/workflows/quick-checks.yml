@@ -21,11 +21,9 @@ jobs:
           version: 0.16.0
       - name: Fetch wgpu-native (checksummed; its header for the host build)
         run: python3 scripts/fetch_deps.py --no-zig
-      - name: Browser module and site
-        run: |
-          zig build wasm
-          node scripts/build_web.mjs
-      - name: Host unit tests and every app-module test (scripts/check_fork.py)
+      - name: Host unit tests, the wasm and every app-module test (scripts/check_fork.py)
         run: python3 scripts/check_fork.py
         env:
           ZIG: zig
+      - name: Site
+        run: node scripts/build_web.mjs
