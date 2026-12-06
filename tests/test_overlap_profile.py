@@ -254,6 +254,27 @@ class ProfileProduction(unittest.TestCase):
             image = self.s.overlap_inspect(0,result)
             self.assertAlmostEqual(float(np.sum(image['residual'].astype(float)**2)),float(result['sse'][0]),delta=5e-5)
 
+    def test_noise_alone_adds_no_component(self):
+        from pathlib import Path
+        self.s.clear_phases()
+        self.s.add_phase(Path(__file__).resolve().parents[1]/'testdata/nickel/Ni_master_20kV.npz')
+        self.s.configure(batch=32)
+        self.s.set_geometry(step_x_um=0,step_y_um=0)
+        rng=np.random.default_rng(315)
+        q=rng.normal(size=(2,16,4));q=(q/np.linalg.norm(q,axis=2,keepdims=True)).astype(np.float32)
+        def counts(x):  # nonnegative, mean one
+            x=x-x.min(axis=(1,2),keepdims=True);return x/x.mean(axis=(1,2),keepdims=True)
+        a,b=(counts(self.s.simulate(p,cells=[0]*16).astype(np.float64)) for p in q)
+        # Pure patterns noise-free and with Poisson noise (25 and 100 counts per pixel); then 20 % of a second crystal.
+        pure=[a]+[rng.poisson(a*c)/c for c in (25,100)]
+        mixed=rng.poisson((.8*a+.2*b)*100)/100
+        self.s.set_patterns(np.concatenate(pure+[mixed]).astype(np.float32))
+        result=self.s.overlap_cells(np.arange(64),max_components=3,min_residual_ncc=-1)
+        np.testing.assert_array_equal(result['retained_order'][:48],1)
+        np.testing.assert_array_equal(result['retained_order'][48:],2)
+        found=np.degrees([[self.s.disorientation(result['quaternions'][48+i,j][None],q[1,i][None])[0] for j in range(2)] for i in range(16)])
+        self.assertLess(float(found.min(axis=1).max()),2)
+
     def test_identity_gain_stays_identity(self):
         result=self.s.overlap_cells([1],polish=True,blur_gain=False)
         np.testing.assert_array_equal(result['blur_gain_theta'],[[0,0,1,1,1,0,0]])

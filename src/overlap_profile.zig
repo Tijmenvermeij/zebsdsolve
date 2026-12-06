@@ -104,6 +104,20 @@ comptime {
 
 const max_replacements = 2;
 
+/// The share of the smaller model's residual each added component must
+/// explain to be published (audit O-1: SSE alone always falls). Fitting pure
+/// noise, the best of the search's ~1e5 orientations explains about
+/// 2 ln(1e5) / pixels = 23 / pixels; simulated nickel with Poisson noise gave
+/// at most 32 / pixels at 32 x 32 and 60 x 60. Twice that is required.
+pub fn addedShare(pixels: usize) f32 {
+    return @min(1, 64 / @as(f32, @floatFromInt(@max(pixels, 1))));
+}
+
+/// The share of the pattern's energy each added component must explain as
+/// well, so that a near-perfect fit does not grow on its last 0.1 %: a
+/// component of 2 % of the amplitude carries 0.05 % of the energy.
+pub const min_added_energy: f32 = 5e-4;
+
 /// Smallest disorientation between two published components of one phase. A
 /// closer pair is one crystal twice, the second soaking up the first's pose,
 /// pattern-centre or blur error.
@@ -259,26 +273,27 @@ pub const Archive = struct {
         }
     }
 
-    pub fn best(self: Archive, pooled: ?Archive) ?Achieved {
+    /// The published model: the fewest components that no larger model beats
+    /// by min_share of the residual (addedShare) and min_added_energy of the
+    /// pattern per added component. Ties go to the exact N=1 branch.
+    pub fn best(self: Archive, pooled: ?Archive, min_share: f32) ?Achieved {
         var combined = self;
         if (pooled) |archive| combined.include(archive);
-        var best_sse = nan;
-        for (combined.by_order) |entry| if (entry) |candidate| {
-            const sse = candidate.support.state.sse;
-            if (!finiteScore(best_sse) or sse < best_sse) best_sse = sse;
-        };
-        if (!finiteScore(best_sse)) return null;
-        // Compare every tie to the actual global minimum. Lower order comes
-        // first, followed by the exact N=1 branch at that order.
-        for (self.by_order, 0..) |entry, order| {
-            if (entry) |candidate| {
-                if (!improves(best_sse, candidate.support.state.sse, candidate.support.state.initial_sse)) return candidate;
+        var chosen: ?Achieved = null;
+        for (combined.by_order, 0..) |entry, order| if (entry) |candidate| {
+            if (chosen) |lower| {
+                const added: f32 = @floatFromInt(order - lower.support.k);
+                const s = candidate.support.state;
+                const limit = @min(lower.support.state.sse * std.math.pow(f32, 1 - min_share, added), lower.support.state.sse - added * min_added_energy * s.initial_sse);
+                if (limit <= 0 or !improves(s.sse, limit, s.initial_sse)) continue;
             }
-            if (pooled) |archive| if (archive.by_order[order]) |candidate| {
-                if (!improves(best_sse, candidate.support.state.sse, candidate.support.state.initial_sse)) return candidate;
-            };
+            chosen = candidate;
+        };
+        const winner = chosen orelse return null;
+        if (self.by_order[winner.support.k]) |own| {
+            if (!improves(winner.support.state.sse, own.support.state.sse, own.support.state.initial_sse)) return own;
         }
-        unreachable;
+        return winner;
     }
 
     fn include(self: *Archive, other: Archive) void {
@@ -708,7 +723,7 @@ const Row = struct {
         for (events) |*event| event.branch = 1;
     }
 
-    fn select(self: *Row, compare_pooled: bool, options: Options) struct { outcome: Outcome, events: []Event } {
+    fn select(self: *Row, compare_pooled: bool, options: Options, min_share: f32) struct { outcome: Outcome, events: []Event } {
         const exact = &self.histories[0];
         const pooled = &self.histories[1];
         const exact_used = exact.used;
@@ -723,7 +738,7 @@ const Row = struct {
         const archive = if (compare_pooled) pooled.outcome.archive else null;
         var selected = exact.outcome;
         var source: i32 = -1;
-        if (exact.outcome.archive.best(archive)) |achieved| {
+        if (exact.outcome.archive.best(archive, min_share)) |achieved| {
             const event = &events[achieved.event];
             source = @intCast(event.branch);
             if (source == 1) selected = pooled.outcome;
@@ -1073,6 +1088,19 @@ const Controller = struct {
     }
 };
 
+/// Pixels the fit compares: inside the circular mask (centre row, column and
+/// squared radius; none when the radius is 0).
+fn maskedPixels(hw: [2]u32, mask: [3]f32) usize {
+    if (mask[2] <= 0) return hw[0] * hw[1];
+    var count: usize = 0;
+    for (0..hw[0]) |y| for (0..hw[1]) |x| {
+        const dy = @as(f32, @floatFromInt(y)) - mask[0];
+        const dx = @as(f32, @floatFromInt(x)) - mask[1];
+        if (dy * dy + dx * dx <= mask[2]) count += 1;
+    };
+    return count;
+}
+
 pub fn batchWidth(e: *const core.Engine) u32 {
     const shape = e.patternShape(e.levelOf(.search)) catch return 0;
     const px = std.math.mul(u32, shape[0], shape[1]) catch return 0;
@@ -1157,6 +1185,7 @@ pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Re
     g.submit();
 
     errdefer g.wait() catch {};
+    const min_share = addedShare(maskedPixels(hw, frame.mask));
     var fit = overlap.Fit.init(g, 1, px, hw[1], frame.mask, frozen);
     defer fit.deinit();
     var model = nuisance.Model.init(g, &e.prep, &fit);
@@ -1171,7 +1200,7 @@ pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Re
     for (rows, missing, 0..) |*row, absent, i| {
         if (e.cancel.get()) return error.Cancelled;
         if (absent != 0) continue;
-        const result = row.select(compare_pooled, req.options);
+        const result = row.select(compare_pooled, req.options, min_share);
         std.mem.copyForwards(Event, req.events[req.used..][0..result.events.len], result.events);
         req.used += result.events.len;
         var selected = result.outcome;
