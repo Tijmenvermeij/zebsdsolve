@@ -4326,7 +4326,11 @@ pub const Engine = struct {
     pub fn ensureNoise(self: *Engine) !void {
         if (self.noise_fitted or self.noise_tried) return;
         self.noise_tried = true;
-        _ = try self.fitScanNoise();
+        _ = self.fitScanNoise() catch |err| {
+            // (stopped, it was not measured: the next need tries again)
+            if (err == error.Cancelled) self.noise_tried = false;
+            return err;
+        };
     }
 
     /// The most quads a measurement reads: at most 2^27 pixels.
