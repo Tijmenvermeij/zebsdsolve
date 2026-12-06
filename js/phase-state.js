@@ -2,11 +2,11 @@
  * caller; a stale generation or device loss must never clear a replacement engine. */
 export async function clearPhasesWhenIdle(engine, current) {
   for (;;) {
-    const pending = engine._queue;
+    const pending = engine.idle;
     await pending;
     if (!current()) return false;
     // Work may have joined the queue while the awaited consumer was suspended.
-    if (pending !== engine._queue) continue;
+    if (pending !== engine.idle) continue;
     engine.clearPhases();
     return true;
   }

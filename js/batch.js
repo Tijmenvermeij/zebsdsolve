@@ -116,10 +116,11 @@ export class BatchQueue {
     this._change(); return job;
   }
   _job(id) { const job = this.jobs.find((item) => item.id === id); if (!job) throw new Error("Unknown batch job."); return job; }
-  remove(id) {
+  async remove(id) {
     if (this.running) throw new Error("Stop the batch before removing jobs.");
     const job = this._job(id);
-    if (job === this._retainedJob) throw new Error("Clear the batch to discard pending exports.");
+    // A failed export holds the engine with its results; removing the job frees it for the rest of the queue.
+    if (job === this._retainedJob) { this._retainedJob = null; await this._release(); }
     if (this.modeFor(job) === "downloads") { this._downloads.release(job); job.archive = null; }
     job.resultCheckpoint = null; job.resultChance = null;
     this.jobs.splice(this.jobs.indexOf(job), 1); this._change();
@@ -353,7 +354,11 @@ export class BatchQueue {
       this._checkStop(); this._checkDevice();
       const before = engine.indexStatus;
       const status = await engine.indexStep();
-      this._checkStop(); this._checkDevice();
+      // A cancelled engine also reports nothing left. A map this step completed is kept even
+      // when Skip or Stop arrived during the step.
+      const finished = status.left === 0 && status.done === status.total;
+      if (!finished) this._checkStop();
+      this._checkDevice();
       const now = performance.now();
       const nextSweep = status.sweep !== before.sweep;
       visits += Math.max(0, nextSweep ? before.total - before.done : status.done - before.done);
@@ -366,7 +371,7 @@ export class BatchQueue {
         this._change("progress");
       }
       await this.onProgress(engine, job, status);
-      this._checkStop();
+      if (!finished) this._checkStop();
       if (status.left === 0) break;
     }
   }

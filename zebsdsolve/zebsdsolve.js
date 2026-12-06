@@ -22,6 +22,7 @@ const LIMIT_KEYS = ["maxStorageBufferBindingSize", "maxBufferSize", "maxComputeW
 const utf8 = new TextDecoder();
 const newStats = () => ({ dispatches: 0, submits: 0, reads: 0, waits: 0, waitMs: 0, compileWaitMs: 0, pipelines: 0, pipelineMs: 0 });
 const utf8enc = new TextEncoder();
+const SNAPSHOT_TYPES = { f64: Float64Array, f32: Float32Array, i32: Int32Array };
 // ── pipeline warm-up across page loads ──
 // Browsers compile a WGSL pipeline the first time a page asks for it, which costs 20–1000 ms
 // each. The adapter remembers (in localStorage) which pipelines this origin created, and at
@@ -676,6 +677,9 @@ export class Zebsdsolve {
     this._queue = run.catch(() => {});
     return run;
   }
+
+  /** Settles once every call queued so far has finished (a later call makes a new promise). */
+  get idle() { return this._queue; }
 
   /** Drain in-flight work before freeing the engine. */
   dispose() {
@@ -1538,7 +1542,11 @@ export class Zebsdsolve {
   }
 
   /** Native export data. Optional active wxyz engine→Oxford CS1 frame transformation. */
-  exportSnapshot(engineToCs1 = null) {
+  exportSnapshot(engineToCs1 = null) { return this._snapshot("ze_export_snapshot", "export snapshot", engineToCs1); }
+
+  /** A snapshot: its JSON, with each per-cell array (stored as binary after the JSON, so that
+   *  no text outgrows the longest string) as a typed array. */
+  _snapshot(name, what, engineToCs1) {
     return this._frame((f) => {
       let frame = 0;
       if (engineToCs1 !== null) {
@@ -1546,10 +1554,18 @@ export class Zebsdsolve {
         frame = f.alloc(32);
         new Float64Array(this.mem, frame, 4).set(engineToCs1);
       }
-      const n = this._check(this.x.ze_export_snapshot(this.e, frame, 0, 0), "export snapshot");
+      const n = this._check(this.x[name](this.e, frame, 0, 0), what);
       const p = f.alloc(n);
-      this._check(this.x.ze_export_snapshot(this.e, frame, p, n), "export snapshot");
-      return JSON.parse(utf8.decode(new Uint8Array(this.mem, p, n)));
+      this._check(this.x[name](this.e, frame, p, n), what);
+      // u64 length of the JSON, the JSON, zeros to a multiple of 8 bytes, the binary part
+      const length = Number(new DataView(this.mem, p, 8).getBigUint64(0, true));
+      const binary = p + Math.ceil((8 + length) / 8) * 8;
+      return JSON.parse(utf8.decode(new Uint8Array(this.mem, p + 8, length)), (key, v) => {
+        const Type = v?.binary && SNAPSHOT_TYPES[v.binary];
+        if (!Type) return v;
+        const start = binary + v.offset;
+        return new Type(this.mem.slice(start, start + v.count * Type.BYTES_PER_ELEMENT));
+      });
     });
   }
 
@@ -1642,20 +1658,7 @@ export class Zebsdsolve {
   }
 
   /** Oxford CS1 results, converted natively using frozen source and crystal frames. */
-  exportOxfordSnapshot(engineToCs1 = null) {
-    return this._frame((f) => {
-      let frame = 0;
-      if (engineToCs1 !== null) {
-        if (!Array.isArray(engineToCs1) || engineToCs1.length !== 4 || !engineToCs1.every(Number.isFinite)) throw new Error("Expected engine→CS1 quaternion [w,x,y,z].");
-        frame = f.alloc(32);
-        new Float64Array(this.mem, frame, 4).set(engineToCs1);
-      }
-      const n = this._check(this.x.ze_export_oxford_snapshot(this.e, frame, 0, 0), "Oxford export snapshot");
-      const p = f.alloc(n);
-      this._check(this.x.ze_export_oxford_snapshot(this.e, frame, p, n), "Oxford export snapshot");
-      return JSON.parse(utf8.decode(new Uint8Array(this.mem, p, n)));
-    });
-  }
+  exportOxfordSnapshot(engineToCs1 = null) { return this._snapshot("ze_export_oxford_snapshot", "Oxford export snapshot", engineToCs1); }
 
   /** Bunge angles (radians) of a pose, without crystal symmetry reduction. */
   bunge(q) {

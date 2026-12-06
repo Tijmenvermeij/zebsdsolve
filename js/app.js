@@ -3343,7 +3343,7 @@ function renderBatch() {
     if (["failed", "cancelled", "skipped", "export-pending"].includes(job.status)) button(job.status === "export-pending" ? "Retry export" : "Retry", async () => {
       try { batch.retry(job.id); if (job.status === "export-pending") await runBatch(); } catch (e) { status(e.message, true); }
     });
-    if (job.status !== "export-pending") button("Remove", () => { try { batch.remove(job.id); if (st.batchEditing === job.id) { st.batchEditing = null; renderBatch(); } } catch (e) { status(e.message, true); } });
+    button("Remove", async () => { try { await batch.remove(job.id); if (st.batchEditing === job.id) { st.batchEditing = null; renderBatch(); } } catch (e) { status(e.message, true); } });
     return row;
   });
   for (const row of [...table.children]) if (!rows.includes(row)) row.remove();
@@ -3354,7 +3354,7 @@ async function addBatchJob() {
   if (!gpuAvailable() || st.busy || st.batchRunning || st.scanPicking || !st.sourceFiles.length || !st.phaseFiles.some((p) => p.on)) return;
   const files = st.sourceFiles;
   try {
-    await st.ze._queue;
+    await st.ze.idle;
     if (files !== st.sourceFiles || st.busy || st.batchRunning || st.scanPicking) return;
     const spec = { sourceFiles: files, masterFiles: st.phaseFiles.filter((p) => p.on).map((p) => p.file), settings: st.ze.settings, geometry: st.ze.geometry,
       openHints: st.sourceOpenHints, openGeometry: st.geoOpened, scanInfo: st.scan, phases: st.ze.phases, frame: st.ze.frame, version: st.ze.version };
@@ -3371,7 +3371,7 @@ async function loadBatchJob(job) {
   if (st.busy || st.batchRunning || st.scanPicking || !gpuAvailable()) return;
   await busy("loading batch job…", async () => {
     forgetPhases();
-    await st.ze._queue;
+    await st.ze.idle;
     if (!gpuAvailable()) return;
     await st.ze.openScan(job.sourceFiles, { hints: job.openHints });
     const acquired = structuredClone(job.openGeometry || st.ze.geometry);
@@ -3394,7 +3394,7 @@ async function loadBatchJob(job) {
       const bytes = new Uint8Array(await job.resultCheckpoint.arrayBuffer());
       // Phase synchronization clears interactive result views, so restore afterwards.
       // Native validation checks settings, geometry, source calibration and masters.
-      await st.ze._queue;
+      await st.ze.idle;
       st.ze.restoreResultCheckpoint(bytes);
       st.results = st.ze.results();
       st.resultsGeo = JSON.stringify(st.ze.geometry);
@@ -3523,7 +3523,7 @@ async function runBatch() {
       try {
         ++st.showRun;
         ++st.masterRun;
-        await st.ze._queue;
+        await st.ze.idle;
         if (!st.stop) await batch.run();
       } catch (e) { launchError = e; throw e; }
     });

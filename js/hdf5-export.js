@@ -166,7 +166,7 @@ export async function exportH5(s) {
       put(d, "PixelID", Uint32Array.from({ length: n }, (_, i) => i));
       put(d, "X Position", Float64Array.from({ length: n }, (_, i) => i % s.scan.cols * geo.step_x_um));
       put(d, "Y Position", Float64Array.from({ length: n }, (_, i) => Math.floor(i / s.scan.cols) * geo.step_y_um));
-      put(d, "Quaternion", Float64Array.from(values.flatMap((v, i) => good[i] ? v.q : [0, 0, 0, 0])), [n, 4]);
+      put(d, "Quaternion", Float64Array.from(values.flatMap((v, i) => good[i] ? [...v.q] : [0, 0, 0, 0])), [n, 4]);
     }
   });
 }
