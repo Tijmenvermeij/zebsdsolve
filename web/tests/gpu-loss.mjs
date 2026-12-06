@@ -32,7 +32,9 @@ const device = {
   },
 };
 const encode = new TextEncoder();
-const snapshot = encode.encode('{"completed":17}');
+// the snapshot layout: the JSON's length (u64), the JSON, zeros to a multiple of 8 bytes
+const snapshotJson = encode.encode('{"completed":17}'), snapshot = new Uint8Array(Math.ceil((8 + snapshotJson.length) / 8) * 8);
+new DataView(snapshot.buffer).setBigUint64(0, BigInt(snapshotJson.length), true); snapshot.set(snapshotJson, 8);
 const exports = {
   memory, ze_create: () => 1,
   ze_alloc(n) { const p = next; next += Math.ceil(n / 8) * 8; return p; },

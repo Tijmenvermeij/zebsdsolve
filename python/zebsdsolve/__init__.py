@@ -62,6 +62,25 @@ def _ptr(a, t):
     return a.ctypes.data_as(t)
 
 
+_SNAPSHOT_TYPES = {"f64": "<f8", "f32": "<f4", "i32": "<i4"}
+
+
+def _snapshot(raw):
+    """An export snapshot: its JSON, with each per-cell array (stored as binary after the JSON)
+    as a list, non-finite values as None as in JSON. Layout: the JSON's length (u64), the JSON,
+    zeros to a multiple of 8 bytes, the binary part."""
+    n = int.from_bytes(raw[:8], "little")
+    binary = -(-(8 + n) // 8) * 8
+
+    def array(d):
+        if "binary" not in d:
+            return d
+        a = np.frombuffer(raw, _SNAPSHOT_TYPES[d["binary"]], d["count"], binary + d["offset"])
+        return [None if v != v or v in (np.inf, -np.inf) else v for v in a.tolist()] if a.dtype.kind == "f" else a.tolist()
+
+    return json.loads(raw[8:8 + n], object_hook=array)
+
+
 class Solver:
     """One engine on one GPU device. Close it (or use it as a context manager) to free the device."""
 
@@ -973,7 +992,7 @@ class Solver:
         n = self._check(self._lib.ze_export_snapshot(self._e, ptr, None, 0), "export_snapshot")
         buf = ctypes.create_string_buffer(n)
         self._check(self._lib.ze_export_snapshot(self._e, ptr, buf, n), "export_snapshot")
-        return json.loads(buf.raw)
+        return _snapshot(buf.raw)
 
     def export_oxford_snapshot(self, engine_to_cs1=None):
         """Oxford CS1 results with native per-phase crystal-basis conversion.
@@ -987,7 +1006,7 @@ class Solver:
         n = self._check(self._lib.ze_export_oxford_snapshot(self._e, ptr, None, 0), "export_oxford_snapshot")
         buf = ctypes.create_string_buffer(n)
         self._check(self._lib.ze_export_oxford_snapshot(self._e, ptr, buf, n), "export_oxford_snapshot")
-        return json.loads(buf.raw)
+        return _snapshot(buf.raw)
 
     def export(self, path, *, reference=None, engine_to_cs1=None, frame_provenance=None, phase_id_map=None):
         """Write ANG, CTF, EMSphInx-compatible H5, or a baseline-preserving Oxford H5OINA.
