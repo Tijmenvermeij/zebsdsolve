@@ -505,7 +505,8 @@ const Work = struct {
         }
         if (changed and !try self.fitRefinedSupport(&result)) result = seed;
         if (work.isolated.id != 0) try self.refitIsolated(&result, work);
-        return result;
+        // Keep the refinement only where it fits the measured pattern at least as well.
+        return if (improves(seed.state.sse, result.state.sse, seed.state.initial_sse)) seed else result;
     }
 
     fn fitRefinedSupport(self: *Work, support: *Support) !bool {
