@@ -17,7 +17,7 @@ try {
     window.require=(ok,message)=>{if(!ok)throw Error(message);};
     require(!document.getElementById('btn-open-folder'),'Folder-first action remains');
     document.getElementById('pat-live').checked=false;document.getElementById('btn-example').click();
-    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze._queue;
+    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     const source=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     const fs=await navigator.storage.getDirectory(),folder=await fs.getDirectoryHandle('batch-setup-'+Date.now(),{create:true});
     Object.defineProperties(folder,{queryPermission:{value:async()=> 'granted'},requestPermission:{value:async()=> 'granted'}});
@@ -26,7 +26,7 @@ try {
     window.pickerCalls=0;window.showDirectoryPicker=async options=>{require(options.mode==='readwrite','Wrong folder permission');pickerCalls++;return folder;};
     for(let n=1;n<=2;n++){
       const generation=ze._scanGeneration;document.getElementById('btn-open').click();
-      await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0');await ze._queue;
+      await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0');await ze.idle;
       ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});
       document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===n);
     }

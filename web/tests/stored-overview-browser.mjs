@@ -94,7 +94,7 @@ try {
   console.error("preview: P6 opening, awaiting stored quality");
   const first = await evaluate(`
     await waitPreview(()=>document.getElementById('map-legend').textContent==='Band contrast' && !document.querySelector('#map-kind [data-kind=contrast]').disabled && previewCalls.patterns.length>0);
-    await ze._queue;
+    await ze.idle;
     const before = ze.stats();await new Promise(r=>setTimeout(r,250));const idle=ze.stats();
     return {calls:previewCalls,initialBytes:before.fileBytes,idleBytes:idle.fileBytes,live:document.getElementById('pat-live').checked,stage:document.getElementById('pat-stage').value};
   `);
@@ -118,7 +118,7 @@ try {
   await evaluate(`
     const control=document.querySelector('.field[data-key="fit_bandwidth"] input');
     control.value='32';control.dispatchEvent(new Event('change'));
-    await ze._queue;
+    await ze.idle;
     window.phaseIndexBefore=previewCalls.indexStarts.length;
   `);
   const { root: phaseDocument } = await send('DOM.getDocument',{},sessionId);
@@ -127,7 +127,7 @@ try {
   await evaluate(`document.getElementById('file-phase').dispatchEvent(new Event('change'));`);
   const onSpot = await evaluate(`
     await waitPreview(()=>previewCalls.indexStarts.length>phaseIndexBefore);
-    await ze._queue;
+    await ze.idle;
     await waitPreview(()=>document.getElementById('pat-facts').textContent.includes('on the spot'));
     return {live:document.getElementById('pat-live').checked,phaseCount:ze.phases.length,index:previewCalls.indexStarts[phaseIndexBefore]};
   `);

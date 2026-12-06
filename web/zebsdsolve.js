@@ -782,6 +782,9 @@ export class Zebsdsolve {
     return run;
   }
 
+  /** Settles once every call queued so far has finished (a later call makes a new promise). */
+  get idle() { return this._queue; }
+
   /** Drain in-flight work before freeing the engine. */
   dispose() {
     if (this._disposed) return this._queue;

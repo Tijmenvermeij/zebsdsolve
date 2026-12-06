@@ -35,7 +35,7 @@ try {
     require(offset===expectedZip.length,'Opened ZIP stream was truncated');
     require(!document.getElementById('batch-downloads').checked,'Downloads default is on');
     document.getElementById('pat-live').checked=false;document.getElementById('btn-example').click();
-    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze._queue;
+    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     window.exampleSource=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     for(const [index,bandwidth] of [16,24].entries()){
       ze.configure({bandwidth,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===index+1);

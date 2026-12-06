@@ -16,14 +16,14 @@ try {
     window.waitFor=async(p)=>{for(let i=0;i<1200&&!p();i++) await new Promise(r=>setTimeout(r,50));if(!p())throw Error('Condition timed out: '+document.getElementById('status').textContent);};
     document.getElementById('btn-example').click();
     await waitFor(()=>ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');
-    await ze._queue;
+    await ze.idle;
     ze.configure({static_background:'none',dynamic_background:'none',bandwidth:8,fit_bandwidth:8,master_smooth:0,refine_iters:1,batch:2,roi_x:0,roi_y:0,roi_w:4,roi_h:2});
     const {FIELDS}=await import('/web/app/js/fields.js');
     const i=FIELDS.indexmore.findIndex(f=>f.key==='batch');
     if(i<0)throw Error('Missing batch field');
     const field=document.querySelectorAll('.fields[data-group="indexmore"] .field')[i].querySelector('input');
     field.value='2';field.dispatchEvent(new Event('change'));
-    await ze._queue;
+    await ze.idle;
     window.probe={steps:0,nativePatternCalls:0,nativeShapeCalls:0,mappings:0};
     const nativePattern=ze.x.ze_pattern,nativeShape=ze.x.ze_pattern_shape;
     ze.x.ze_pattern=(...args)=>{probe.nativePatternCalls++;return nativePattern(...args);};
