@@ -27,7 +27,8 @@ struct Progress { retained_order:u32, proposed_count:u32, active_count:u32, stop
 // Masked blurred means128..131; reserved zero anchors132..135.
 // Actual masked raw medians136..139; mask count144. Recomputed per raw stage.
 // V4 discovery order baseline: singleton theta160..187, SSE188..191;
-// historical rejection bits192; separate winning candidate ID193 (−1 missing).
+// historical rejection bits192; separate winning candidate ID193 (−1 missing);
+// commit's decision for commit_pixels194.
 fn ci(b:u32,j:u32)->u32 { return b*196u+j; }
 const STAGED_COLUMNS=4u;
 fn bounded_theta(x:f32,j:u32)->f32 {
@@ -234,6 +235,7 @@ fn commit(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) la
    else if(p.seed==0u && (s.amplitude[k-1u]<=0.0 || s.sse>=progress[b].previous_sse)){progress[b].boundary_seen|=1u;}
    else {keep=select(0u,1u,s.sse<main[b].trial_sse || (p.contrast==1u && s.sse==main[b].trial_sse && candidate_precedes(b,k)));}
   }
+  cells[ci(b,194u)]=f32(keep);
  }
  workgroupBarrier();if(keep==0u){return;}
  if(lane==0u){
@@ -267,7 +269,13 @@ fn commit(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) la
   out.single_sse=singles;out.best_single_sse=bs;main[b]=out;
   for(var j=0u;j<7u;j++){cells[ci(b,16u+j)]=cells[ci(b,8u+j)];}
  }
- for(var j=0u;j<k;j++){for(var i=lane;i<p.px;i+=64u){let ix=(j*p.n+b)*p.px+i;committed[ix]=raw[ix];transformed[ix]=bank[ix];}}
+}
+// The kept candidate's pixels, after commit (a kernel of its own: with them, commit would bind
+// eight storage buffers).
+@compute @workgroup_size(64)
+fn commit_pixels(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let b=image_id(w);if(b>=p.n || cells[ci(b,194u)]==0.0){return;}
+ for(var j=0u;j<count(b);j++){for(var i=lane;i<p.px;i+=64u){let ix=(j*p.n+b)*p.px+i;committed[ix]=raw[ix];transformed[ix]=bank[ix];}}
 }
 @compute @workgroup_size(1)
 fn read_theta(@builtin(workgroup_id) w:vec3<u32>){let b=image_id(w);if(b<p.n){for(var j=0u;j<7u;j++){theta_out[b*7u+j]=cells[ci(b,select(16u,8u,p.mode==1u)+j)];}}}

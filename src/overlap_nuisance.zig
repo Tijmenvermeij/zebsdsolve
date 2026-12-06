@@ -219,7 +219,8 @@ pub const Model = struct {
         self.optimize(true);
         self.run("save_single", .{}, &.{ self.cells.at(5), self.best.at(7) }, false);
         self.optimize(false);
-        self.run("commit", .{ .phase = phase, .seed = @intFromBool(seed), .coord = candidate_id }, &.{ self.raw.at(1), self.fit.bank.at(2), self.cells.at(5), self.best.at(7), self.fit.state.at(8), self.fit.progress.at(9), self.best_bank.at(10), self.committed.at(11) }, false);
+        self.run("commit", .{ .phase = phase, .seed = @intFromBool(seed), .coord = candidate_id }, &.{ self.raw.at(1), self.cells.at(5), self.best.at(7), self.fit.state.at(8), self.fit.progress.at(9), self.committed.at(11) }, false);
+        self.run("commit_pixels", .{}, &.{ self.raw.at(1), self.fit.bank.at(2), self.cells.at(5), self.fit.progress.at(9), self.best_bank.at(10), self.committed.at(11) }, false);
     }
     /// Recompute the unnormalized final contrast norms without touching fit.bank.
     /// Discovery uses only the committed raw bank; rejected staged columns cannot leak.
