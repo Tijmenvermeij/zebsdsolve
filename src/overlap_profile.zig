@@ -10,6 +10,8 @@ const shaders = @import("shaders");
 const overlap = @import("overlap.zig");
 const nuisance = @import("overlap_nuisance.zig");
 const batched = @import("overlap_profile_batch.zig");
+const rot = @import("rot.zig");
+const sym = @import("sym.zig");
 const Theta = nuisance.Theta;
 const Quat = [4]f32;
 const nan = std.math.nan(f32);
@@ -102,6 +104,11 @@ comptime {
 
 const max_replacements = 2;
 
+/// Smallest disorientation between two published components of one phase. A
+/// closer pair is one crystal twice, the second soaking up the first's pose,
+/// pattern-centre or blur error.
+pub const min_separation_deg = 5;
+
 /// Each lower-order replacement can cause a return to a previously visited
 /// order. There are at most 2*(K-1) replacements, each possibly followed by a
 /// fresh traversal to K. Include both histories, an entry for *every* attempted
@@ -146,14 +153,17 @@ fn assessed(s: overlap.State) bool {
 const Member = struct {
     source: overlap.Component = .{},
     rank: i32 = -1,
+    /// the phase's rotations, to compare with the other members
+    symmetry: []const rot.Quat = &.{},
     refined: ?Quat = null,
     single_theta: Theta = nuisance.identity,
     single_sse: f32 = nan,
 
-    fn indexed(record: core.Record, phase: usize, rank: i32) Member {
+    fn indexed(record: core.Record, phase: usize, rank: i32, symmetry: []const rot.Quat) Member {
         return .{
             .source = .{ .q = record.q, .phase = @intCast(phase), .proposal_ncc = record.ncc, .proposal_nmi = record.nmi },
             .rank = rank,
+            .symmetry = symmetry,
         };
     }
 
@@ -167,6 +177,14 @@ const Member = struct {
 
     fn pose(self: Member) Quat {
         return self.refined orelse self.source.q;
+    }
+
+    fn near(self: Member, other: Member) bool {
+        if (self.source.phase != other.source.phase) return false;
+        const a = self.pose();
+        const b = other.pose();
+        const angle = sym.disorientation(.{ a[0], a[1], a[2], a[3] }, .{ b[0], b[1], b[2], b[3] }, self.symmetry);
+        return angle < std.math.degreesToRadians(@as(f64, min_separation_deg));
     }
 
     fn sameProjection(self: Member, other: Member) bool {
@@ -209,6 +227,13 @@ const Support = struct {
     fn positive(self: Support) bool {
         return self.k > 0 and assessed(self.state) and @popCount(self.activeMask()) == self.k;
     }
+
+    fn distinct(self: Support) bool {
+        for (self.members[0..self.k], 0..) |a, i| for (self.members[i + 1 .. self.k]) |b| {
+            if (a.near(b)) return false;
+        };
+        return true;
+    }
 };
 
 const Achieved = struct {
@@ -226,7 +251,7 @@ pub const Archive = struct {
     }
 
     fn remember(self: *Archive, support: Support, event: usize, from_lower: bool) void {
-        if (!support.positive() or !improves(support.state.sse, support.state.initial_sse, support.state.initial_sse)) return;
+        if (!support.positive() or !support.distinct() or !improves(support.state.sse, support.state.initial_sse, support.state.initial_sse)) return;
         self.note(support.k, support.state.sse);
         const prior = self.by_order[support.k];
         if (prior == null or support.state.sse < prior.?.support.state.sse) {
@@ -933,7 +958,7 @@ const Controller = struct {
                     self.primary[pi * self.rows.len + round.row]
                 else
                     records[(pi * ranks + rank) * rounds.len + lane];
-                const member = Member.indexed(record, pi, if (order == 1) 0 else @intCast(rank + 1));
+                const member = Member.indexed(record, pi, if (order == 1) 0 else @intCast(rank + 1), self.batch.engine.phases.items[pi].master.rotations());
                 const valid = member.valid();
                 const event = try history.log(.{
                     .cell_index = @intCast(round.row),
