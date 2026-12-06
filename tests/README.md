@@ -15,6 +15,14 @@ Python checks require NumPy and h5py; the solver also requires a GPU and the
 wgpu-native runtime. Set `ZEBSDSOLVE_LIB` and `ZEBSDSOLVE_WGPU` to explicit shared
 library paths when they are outside the checkout's standard discovery locations.
 
+All of the fork's checks at once (the host unit tests and the app-module tests; `--gpu` adds
+the Python suites on a fresh native build, `--browser` the browser tests that need no private
+acquisition; quick-checks.yml runs the default set):
+
+```sh
+python scripts/check_fork.py [--gpu] [--browser]
+```
+
 For ZIPs saved by the browser download check:
 
 ```sh

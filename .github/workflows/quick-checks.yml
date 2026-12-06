@@ -19,14 +19,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - name: Host unit tests
-        run: zig build test
+      - name: Fetch wgpu-native (checksummed; its header for the host build)
+        run: python3 scripts/fetch_deps.py --no-zig
       - name: Browser module and site
         run: |
           zig build wasm
           node scripts/build_web.mjs
-      - name: Export and scheduling regressions
-        run: |
-          node web/tests/export-hdf5.mjs
-          node web/tests/scan-lifecycle.mjs
-          node web/tests/gpu-loss.mjs
+      - name: Host unit tests and every app-module test (scripts/check_fork.py)
+        run: python3 scripts/check_fork.py
+        env:
+          ZIG: zig
