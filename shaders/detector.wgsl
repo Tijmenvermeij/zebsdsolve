@@ -1040,7 +1040,7 @@ fn nmi(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l
     }
 }
 
-// Overlap-only exact top-N. Same serial dot accumulation as dict_score; each
+// Overlap-only exact top-N by a serial dot product; each
 // lane and each merge orders by score descending, global dictionary index ascending.
 var<workgroup> pool_score:array<f32,2048>;
 var<workgroup> pool_index:array<u32,2048>;

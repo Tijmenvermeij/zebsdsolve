@@ -269,10 +269,9 @@ _OPTIONAL_SIGS = {
 }
 
 
-def load():
-    lib_name, wgpu_name = _names()
+def wgpu_path():
+    """The wgpu-native library: ZEBSDSOLVE_WGPU, the wheel's _lib/, or this machine's .deps/ release."""
     repo = HERE.parent.parent  # source checkout: <repo>/python/zebsdsolve
-    lib_path = _find("ZEBSDSOLVE_LIB", lib_name, [repo / "zig-out" / "bin", repo / "zig-out" / "lib"])
     wgpu_dirs = sorted((repo / ".deps" / "wgpu-native").glob("*/lib")) if (repo / ".deps").exists() else []
     if sys.platform == "win32":
         wgpu_dirs = [d for d in wgpu_dirs if "win" in d.parent.name]
@@ -283,7 +282,13 @@ def load():
     import platform
     arm = platform.machine().lower() in ("arm64", "aarch64")
     wgpu_dirs = [d for d in wgpu_dirs if ("arm64" in d.parent.name or "aarch64" in d.parent.name) == arm] or wgpu_dirs
-    wgpu_path = _find("ZEBSDSOLVE_WGPU", wgpu_name, wgpu_dirs)
+    return _find("ZEBSDSOLVE_WGPU", _names()[1], wgpu_dirs)
+
+
+def load():
+    repo = HERE.parent.parent
+    lib_path = _find("ZEBSDSOLVE_LIB", _names()[0], [repo / "zig-out" / "bin", repo / "zig-out" / "lib"])
+    wgpu = wgpu_path()
     lib = ctypes.CDLL(str(lib_path))
     for name, (args, res) in _SIGS.items():
         fn = getattr(lib, name)
@@ -292,4 +297,4 @@ def load():
         fn = getattr(lib, name, None)
         if fn is not None:
             fn.argtypes, fn.restype = args, res
-    return lib, str(wgpu_path)
+    return lib, str(wgpu)

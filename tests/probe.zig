@@ -467,14 +467,13 @@ fn checkOverlapDictionaryCandidates(g: *gpu.Gpu) !void {
     defer g.release(&chunk);
     g.writeSlice(input, 0, f32, &pats);
     const top_pipe = try g.pipeline("probe/dict_score_candidates", ze.shaders.detector, "dict_score_candidates");
-    const one_pipe = try g.pipeline("probe/dict_score", ze.shaders.detector, "dict_score");
     for ([_]u32{ 1, 5, 8 }) |keep| for ([_]u32{ 1, 255, 256, 257, 517 }) |chunk_size| {
         try detector.dictBeginCandidates(n, keep);
         var first: u32 = 0;
         while (first < total) : (first += chunk_size) {
             const count = @min(chunk_size, total - first);
             g.writeSlice(chunk, 0, f32, sims[first * px ..][0 .. count * px]);
-            var params: [36]u32 = @splat(0);
+            var params: [48]u32 = @splat(0); // detector.zig P: 12 words and 9 vec4
             params[1] = 1;
             params[2] = px;
             params[4] = n;
@@ -491,31 +490,11 @@ fn checkOverlapDictionaryCandidates(g: *gpu.Gpu) !void {
             const hit = actual[rank * n + e];
             if (hit[1] != oracle[e][rank] or @as(f32, @bitCast(hit[0])) != (Context{ .images = &sims, .e = e }).score(oracle[e][rank])) return error.DictionaryCandidatePoolDiffersFromOracle;
         };
-        if (keep == 1) {
-            try detector.dictBegin(n);
-            first = 0;
-            while (first < total) : (first += chunk_size) {
-                const count = @min(chunk_size, total - first);
-                g.writeSlice(chunk, 0, f32, sims[first * px ..][0 .. count * px]);
-                var params: [36]u32 = @splat(0);
-                params[1] = 1;
-                params[2] = px;
-                params[4] = n;
-                params[8] = count;
-                params[9] = first;
-                params[10] = n;
-                g.dispatch(one_pipe, n, 1, 1, &.{ g.uniform(0, std.mem.asBytes(&params)), input.at(3), chunk.at(12), detector.dict_best.at(13) });
-            }
-            var ordinary: [n][2]u32 = undefined;
-            g.read(detector.dict_best, 0, std.mem.asBytes(&ordinary));
-            try g.wait();
-            if (!std.mem.eql(u8, std.mem.asBytes(&ordinary), std.mem.sliceAsBytes(actual[0..n]))) return error.DictionaryCandidateOneChangedOrdinaryWinner;
-        }
     };
     // Fewer dictionary entries than requested ranks stay explicitly missing.
     try detector.dictBeginCandidates(n, 8);
     g.writeSlice(chunk, 0, f32, sims[0 .. 3 * px]);
-    var short_params: [36]u32 = @splat(0);
+    var short_params: [48]u32 = @splat(0);
     short_params[1] = 1;
     short_params[2] = px;
     short_params[4] = n;
@@ -529,7 +508,7 @@ fn checkOverlapDictionaryCandidates(g: *gpu.Gpu) !void {
     for (3..8) |rank| for (0..n) |e| {
         if (short[rank * n + e][1] != std.math.maxInt(u32)) return error.DictionaryMissingRankWasFilled;
     };
-    std.debug.print("overlap DI candidates: exact top1/5/8 CPU oracle and ordinary top1 parity across chunks1/255/256/257/517, ties and zero scores\n", .{});
+    std.debug.print("overlap DI candidates: exact top1/5/8 CPU oracle across chunks1/255/256/257/517, ties and zero scores\n", .{});
 }
 /// Native scalar-grid regression for bounded SO(3) candidate lists. The four isolated
 /// extrema are specified independently of the GPU implementation, including

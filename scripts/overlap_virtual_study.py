@@ -437,7 +437,7 @@ def plot(rows, cases, measurements, policies, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output",type=Path,default=Path("/Users/tvermeij/EMsoftData/overlap_virtual_study_20261116"))
+    parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--master-a",type=Path,default=ROOT/"testdata/nickel/Ni_master_20kV.npz")
     parser.add_argument("--master-b",type=Path,default=ROOT/"testdata/gan/GaN_master_20kV.npz")
     parser.add_argument("--library",type=Path)

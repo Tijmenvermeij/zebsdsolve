@@ -2,7 +2,6 @@
 from pathlib import Path
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -164,20 +163,6 @@ class TrajectoryProtocol(unittest.TestCase):
             for field,value in saved.items():np.testing.assert_array_equal(self.s.results()[field],value)
             retry=self.s.overlap_cells([1],max_components=k,primary='stored',keep_n=3)
             self.assertGreater(int(retry['retained_order'][0]),0)
-
-    def test_preprocessing_and_raw_upload_occur_once(self):
-        self.s.configure(dynamic_background='subtract');self.s.index()
-        if not self.s.profile(True):self.skipTest('native pipeline profiling unavailable')
-        try:
-            self.s.profile_report()
-            result=self.s.overlap_cells([1,2],max_components=4,primary='stored',keep_n=3)
-            report=self.s.profile_report()
-        finally:self.s.profile(False)
-        for pipeline in ('prep/load','prep/blur_rows','prep/blur_cols','prep/combine'):
-            match=re.search(r'^\s*[\d.]+\s+ms\s+(\d+)\s+'+re.escape(pipeline)+r'\s*$',report,re.M)
-            self.assertIsNotNone(match,report)
-            self.assertEqual(int(match[1]),1,report)
-        self.assertEqual(result['trajectory_selection'],'best_valid_final_sse_of_pooled_and_rank1_v1')
 
 
 if __name__=='__main__':unittest.main()

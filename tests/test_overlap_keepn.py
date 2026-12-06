@@ -1,13 +1,12 @@
 """Overlap-private V5 candidate pools; scalar tests do not convert orientations."""
 from pathlib import Path
-import os
 import subprocess
 import unittest
 import threading
 import time
 import numpy as np
 import test_overlap as fixtures
-from zebsdsolve import Error
+from zebsdsolve import Error, _native
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -219,10 +218,10 @@ class DictionaryKernelOracle(unittest.TestCase):
         probe = ROOT / 'zig-out/bin/probe'
         if not probe.exists():
             self.skipTest('build native probe first')
-        wgpu = Path(os.environ.get('ZEBSDSOLVE_WGPU', ROOT / '.deps/wgpu-native/macosx_11_0_arm64/lib/libwgpu_native.dylib'))
+        wgpu = _native.wgpu_path()
         run = subprocess.run([str(probe), str(wgpu.parent)], capture_output=True, text=True, timeout=180)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('exact top1/5/8 CPU oracle and ordinary top1 parity', run.stderr)
+        self.assertIn('exact top1/5/8 CPU oracle across', run.stderr)
 
 
 if __name__ == '__main__':

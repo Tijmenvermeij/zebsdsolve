@@ -14,7 +14,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python'))
-from zebsdsolve import Solver
+from zebsdsolve import Solver, _native
 
 
 class CandidateIsolation(unittest.TestCase):
@@ -22,7 +22,7 @@ class CandidateIsolation(unittest.TestCase):
         probe = Path(os.environ.get('ZEBSDSOLVE_PROBE', ROOT / 'zig-out/bin/probe'))
         if not probe.exists():
             self.skipTest('build the native probe before this GPU integration test')
-        wgpu = Path(os.environ.get('ZEBSDSOLVE_WGPU', ROOT / '.deps/wgpu-native/macosx_11_0_arm64/lib/libwgpu_native.dylib'))
+        wgpu = _native.wgpu_path()
         run = subprocess.run([str(probe), str(wgpu.parent)], capture_output=True, text=True, timeout=180)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('12 unique winners;', run.stderr)
@@ -30,11 +30,12 @@ class CandidateIsolation(unittest.TestCase):
         self.assertIn('exact-SSE ties: raw identity beats phase label and insertion order', run.stderr)
 
     def test_ti_phase_insertion_reversal_preserves_physical_winner(self):
-        source = Path('/Users/tvermeij/EMsoftData/overlap_ti_gain_audit_20261116/live_overlap.json')
-        assets = Path('/Users/tvermeij/Dropbox/Work/EMPA/Research/Collaborations/Kamila/cryo Ti')
+        # Local data: ZEBSDSOLVE_TI_POSES (a saved overlap run) and ZEBSDSOLVE_TI_MASTERS (a folder with the two masters).
+        if not os.environ.get('ZEBSDSOLVE_TI_POSES') or not os.environ.get('ZEBSDSOLVE_TI_MASTERS'):
+            self.skipTest('set ZEBSDSOLVE_TI_POSES and ZEBSDSOLVE_TI_MASTERS for the Ti phase-order check')
+        source = Path(os.environ['ZEBSDSOLVE_TI_POSES'])
+        assets = Path(os.environ['ZEBSDSOLVE_TI_MASTERS'])
         masters = [assets / 'Ti_30kv_HCP.h5', assets / 'Ti_30kv_FCC.h5']
-        if not source.exists() or not all(p.exists() for p in masters):
-            self.skipTest('local frozen native Ti poses and HCP/FCC master assets required')
         frozen = json.loads(source.read_text())
         count = len(frozen['cells'])
         phase = np.asarray(frozen['arrays']['phase']['values']).reshape(count, 2)

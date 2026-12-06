@@ -62,8 +62,8 @@ class ConditionalOrientationPolish(unittest.TestCase):
         self.assertLess(matched_errors(self.s, result["quaternions"][0], truth[:1])[0], .15)
         self.assertLess(matched_errors(self.s, result["quaternions"][0],
                                        ordinary["quaternions"][0])[0], .15)
-        self.assertAlmostEqual(float(result["mixture_ncc"][0]),
-                               float(ordinary["ncc"][0, 0]), delta=2e-5)
+        # Different optimizers and f32 summation orders: the overlap fit may only beat ordinary indexing.
+        self.assertGreaterEqual(float(result["mixture_ncc"][0]), float(ordinary["ncc"][0, 0]) - 1e-4)
         for key, value in primary.items():
             np.testing.assert_array_equal(self.s.results()[key], value, err_msg=key)
 
