@@ -16,7 +16,7 @@ try {
     window.waitFor=async predicate=>{for(let i=0;i<2400;i++){if(predicate())return;await pause(50);}throw Error('Timeout: '+document.getElementById('status').textContent);};
     window.require=(ok,message)=>{if(!ok)throw Error(message);};
     document.getElementById('pat-live').checked=false;document.getElementById('btn-example').click();
-    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze._queue;
+    await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     const source=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     const fs=await navigator.storage.getDirectory();window.container=await fs.getDirectoryHandle('batch-source-folders-'+Date.now(),{create:true});
     window.parents=[];window.inputs=[];window.expected=[];
@@ -30,7 +30,7 @@ try {
     window.loadSource=async index=>{
       const file=await inputs[index].getFile();const transfer=new DataTransfer();transfer.items.add(file);const input=document.getElementById('file-scan');input.files=transfer.files;
       const generation=ze._scanGeneration;rememberFileHandle(input.files[0],inputs[index]);input.dispatchEvent(new Event('change'));
-      await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0'&&document.getElementById('scan-meta').textContent.startsWith('same-scan.h5'));await ze._queue;
+      await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0'&&document.getElementById('scan-meta').textContent.startsWith('same-scan.h5'));await ze.idle;
     };
     window.addSource=async(index,count)=>{
       await loadSource(index);ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});

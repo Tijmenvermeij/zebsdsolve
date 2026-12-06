@@ -20,7 +20,7 @@ try {
     window.require=(ok,message)=>{if(!ok)throw Error(message);};
     document.getElementById('btn-example').click();
     await waitBatch(()=>document.getElementById('app').dataset.busy==='0' && ze.phases.length===1 && ze.scan.rows===55);
-    await ze._queue;
+    await ze.idle;
     window.editOutputName=async(row,value)=>{
       [...row.querySelectorAll('button')].find(button=>button.textContent==='Output…').click();
       await waitBatch(()=>document.querySelector('#batch-output-dialog')?.open);
@@ -143,7 +143,7 @@ try {
   await inputFiles('#file-phase',[join(root,'testdata/nickel/Ni_master_20kV.npz')]);
   const failedLoad=await evaluate(`
     require(ze.phases.length===2,'Second master fixture missing');
-    window.dropFixture=async file=>{const dt=new DataTransfer();dt.items.add(file);window.dispatchEvent(new DragEvent('drop',{dataTransfer:dt}));await pause(100);await waitBatch(()=>document.getElementById('app').dataset.busy==='0');await ze._queue;};
+    window.dropFixture=async file=>{const dt=new DataTransfer();dt.items.add(file);window.dispatchEvent(new DragEvent('drop',{dataTransfer:dt}));await pause(100);await waitBatch(()=>document.getElementById('app').dataset.busy==='0');await ze.idle;};
     const other=new File([await fixtureSource.arrayBuffer()],'other-acquisition.h5');
     await dropFixture(other);document.getElementById('btn-batch-current').click();await waitBatch(()=>document.querySelectorAll('#batch-jobs tr').length===1);
     await dropFixture(fixtureSource);

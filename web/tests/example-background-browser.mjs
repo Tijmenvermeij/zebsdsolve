@@ -8,7 +8,7 @@ const { evaluate, navigate, close } = await openBrowser({ name: "Example backgro
 try {
   await navigate("/web/app/");
 
-  await evaluate(`for(let i=0;i<600 && !window.ze;i++) await new Promise(r=>setTimeout(r,50));if(!window.ze)throw new Error('No engine');await ze._queue;`);
+  await evaluate(`for(let i=0;i<600 && !window.ze;i++) await new Promise(r=>setTimeout(r,50));if(!window.ze)throw new Error('No engine');await ze.idle;`);
   const result = await evaluate(`
     const pause = ms => new Promise(r => setTimeout(r, ms));
     const wait = async predicate => { for (let i=0; i<2400; i++) { if (predicate()) return; await pause(50); } throw Error('timed out: '+document.querySelector('#status').textContent); };

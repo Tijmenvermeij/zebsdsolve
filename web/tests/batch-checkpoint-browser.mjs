@@ -19,7 +19,7 @@ try {
     window.require=(ok,message)=>{if(!ok)throw Error(message);};
     document.getElementById('btn-example').click();
     await waitBatch(()=>document.getElementById('app').dataset.busy==='0' && ze.phases.length===1 && ze.scan.rows===55);
-    await ze._queue;
+    await ze.idle;
     window.editOutputName=async(row,value)=>{
       [...row.querySelectorAll('button')].find(button=>button.textContent==='Output…').click();
       await waitBatch(()=>document.querySelector('#batch-output-dialog')?.open);
