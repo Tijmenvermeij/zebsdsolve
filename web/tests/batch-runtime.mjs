@@ -436,8 +436,20 @@ for (const foreignContent of [false, true]) {
 }
 {
   const { queue, calls } = fixture({ artifacts: async function* () { throw new Error("snapshot capture"); } }); const job = queue.add(spec());
-  await queue.run(); assert.equal(job.status, "export-pending"); assert.throws(() => queue.remove(job.id), /Clear the batch/);
+  await queue.run(); assert.equal(job.status, "export-pending");
   await queue.clear(); assert.equal(queue.jobs.length, 0); assert.deepEqual(calls.slice(-2), ["dispose", "destroy"]);
+}
+// Removing a failed export frees its engine, and the rest of the queue runs.
+{
+  let first = true;
+  const { queue, calls, counts } = fixture({ artifacts: async function* (engine, job) {
+    if (first) { first = false; throw new Error("export failed"); }
+    for (const suffix of [".h5", ".ang", "_IPF-Z.png", "_NCC.png"]) yield { name: job.outputStem + suffix, data: "results" };
+  } });
+  const failed = queue.add(spec()), next = queue.add(spec());
+  await queue.run(); assert.equal(failed.status, "export-pending"); assert.equal(next.status, "queued");
+  await queue.remove(failed.id); assert.deepEqual(calls.slice(-2), ["dispose", "destroy"]); assert.deepEqual(queue.jobs, [next]);
+  await queue.run(); assertLeaf(next); assert.equal(counts.index, 2);
 }
 {
   const { queue, counts } = fixture({ engineOptions: { step: (queue, engine) => { engine.deviceLost = { message: "removed" }; } } });

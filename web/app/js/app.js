@@ -3415,7 +3415,7 @@ function renderBatch() {
     if (["failed", "cancelled", "skipped", "export-pending"].includes(job.status)) button(job.status === "export-pending" ? "Retry export" : "Retry", async () => {
       try { batch.retry(job.id); if (job.status === "export-pending") await runBatch(); } catch (e) { status(e.message, true); }
     });
-    if (job.status !== "export-pending") button("Remove", () => { try { batch.remove(job.id); if (st.batchEditing === job.id) { st.batchEditing = null; renderBatch(); } } catch (e) { status(e.message, true); } });
+    button("Remove", async () => { try { await batch.remove(job.id); if (st.batchEditing === job.id) { st.batchEditing = null; renderBatch(); } } catch (e) { status(e.message, true); } });
     return row;
   });
   for (const row of [...table.children]) if (!rows.includes(row)) row.remove();
