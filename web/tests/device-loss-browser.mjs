@@ -2,71 +2,12 @@
 // Inject real WebGPU loss while indexing; completed CPU results remain exportable.
 // Node 22+: node web/tests/device-loss-browser.mjs [active|between]
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createServer } from "node:http";
-import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
+import { openBrowser } from "./browser.mjs";
 const mode = process.argv[2] || "active";
 assert.ok(["active", "between"].includes(mode));
-const chromePath = process.env.CHROME || ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
-assert.ok(chromePath, "Chrome is required; set CHROME");
-const server = createServer((req, res) => {
-  let path = decodeURIComponent(req.url.split("?")[0]);
-  for (const [from,to] of [["/web/app/zebsdsolve/zebsdsolve.js","/web/zebsdsolve.js"],["/web/app/zebsdsolve/","/zig-out/web/"],["/web/app/presets/nickel/","/testdata/nickel/"]]) {
-    if (path.startsWith(from)) { path = to + path.slice(from.length); break; }
-  }
-  if (path.endsWith("/")) path += "index.html";
-  const file = resolve(root, `.${path}`);
-  if (!file.startsWith(`${root}/`) || !existsSync(file)) { res.writeHead(404).end(); return; }
-  res.writeHead(200, { "Content-Type": ({ ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html", ".css": "text/css" })[extname(file)] || "application/octet-stream" });
-  createReadStream(file).pipe(res);
-});
-const profile = mkdtempSync(join(tmpdir(), "device-loss-chrome-"));
-let chrome, ws;
-const wallTimeout = setTimeout(() => {
-  console.error('Device-loss browser test exceeded 180 seconds');
-  clearTimeout(wallTimeout);ws?.close();chrome?.kill();server.closeAllConnections();server.close();process.exit(1);
-},180000);
+const { evaluate, navigate, close } = await openBrowser({ name: "Device-loss", seconds: 180 });
 try {
-  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  const base = `http://127.0.0.1:${server.address().port}`;
-  chrome = spawn(chromePath, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist", "--enable-features=Vulkan", "--window-size=1500,900", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  const wsURL = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr.slice(-1000)}`)), 30000);
-    chrome.once("error", reject);
-    chrome.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chrome exited ${code}: ${stderr.slice(-1000)}`)); });
-    chrome.stderr.on("data", (data) => { stderr += data; const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr); if (match) { clearTimeout(timer); resolve(match[1]); } });
-  });
-  ws = new WebSocket(wsURL);
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-  let serial = 0, pageLoaded;
-  const pending = new Map();
-  ws.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    if (message.method === "Page.loadEventFired") pageLoaded?.();
-    const request = pending.get(message.id);
-    if (!request) return;
-    pending.delete(message.id);
-    message.error ? request.reject(new Error(message.error.message)) : request.resolve(message.result);
-  };
-  function send(method, params = {}, sessionId) {
-    return new Promise((resolve, reject) => { const id = ++serial; pending.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })); });
-  }
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  async function evaluate(expression) {
-    const result = await send("Runtime.evaluate", { expression: `(async () => { ${expression} })()`, awaitPromise: true, returnByValue: true, timeout: 300000 }, sessionId);
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
-    return result.result.value;
-  }
-  await send("Page.enable", {}, sessionId);
-  const loaded = new Promise(resolve => { pageLoaded = resolve; });
-  await send("Page.navigate", { url: `${base}/web/app/` }, sessionId);
-  await Promise.race([loaded,new Promise((_,reject)=>setTimeout(()=>reject(new Error("Page load timed out")),30000).unref())]);
+  await navigate("/web/app/");
   console.error("device loss: app loaded");
   await evaluate(`
     for(let i=0;i<600 && !window.ze;i++) await new Promise(r=>setTimeout(r,100));
@@ -147,6 +88,5 @@ try {
   console.log(JSON.stringify(result));
   console.log(`Real WebGPU ${mode} loss: committed results unchanged, CPU H5/ANG export works, no subsequent GPU preview, original failure retained.`);
 } finally {
-  clearTimeout(wallTimeout);ws?.close();chrome?.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));
-  try {rmSync(profile,{recursive:true,force:true});} catch {}
+  await close();
 }

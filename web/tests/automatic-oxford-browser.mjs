@@ -2,13 +2,10 @@
 // Actual WebGPU/WASM indexing and automatic Oxford WORKERFS export, no npm.
 // Node 22+: node web/tests/automatic-oxford-browser.mjs source.h5oina master.h5 [output.h5oina]
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createServer } from "node:http";
-import { createReadStream, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-const root = resolve(fileURLToPath(new URL("../..", import.meta.url))), acquisition = process.argv[2] && resolve(process.argv[2]), master = process.argv[3] && resolve(process.argv[3]), outputPath = process.argv[4] && resolve(process.argv[4]);
+import { existsSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, resolve } from "node:path";
+import { openBrowser, root } from "./browser.mjs";
+const acquisition = process.argv[2] && resolve(process.argv[2]), master = process.argv[3] && resolve(process.argv[3]), outputPath = process.argv[4] && resolve(process.argv[4]);
 if (outputPath) {
   assert.equal(extname(outputPath).toLowerCase(), ".h5oina");
   assert.ok(existsSync(dirname(outputPath)), "Output directory must exist");
@@ -16,56 +13,10 @@ if (outputPath) {
   assert.notEqual(outputPath, acquisition); assert.notEqual(outputPath, master);
 }
 assert.ok(acquisition && master && existsSync(acquisition) && existsSync(master), "Pass existing Oxford source and EMsoft master paths");
-const chromePath = process.env.CHROME || ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
-assert.ok(chromePath, "Chrome is required; set CHROME");
-const server = createServer((req, res) => {
-  const path = decodeURIComponent(req.url.split("?")[0]);
-  if (path === "/") { res.writeHead(200, { "Content-Type": "text/html" }).end('<!doctype html><html style="background:white;color:black"><body style="background:white;color:black"><input id="source" type="file" hidden><input id="master" type="file" hidden></body></html>'); return; }
-  const file = resolve(root, `.${path}`);
-  if (!file.startsWith(`${root}/`) || !existsSync(file)) { res.writeHead(404).end(); return; }
-  res.writeHead(200, { "Content-Type": ({ ".js": "text/javascript", ".wasm": "application/wasm" })[extname(file)] || "application/octet-stream" });
-  createReadStream(file).pipe(res);
-});
-const profile = mkdtempSync(join(tmpdir(), "oxford-export-chrome-"));
-let chrome, ws;
+const { sessionId, send, evaluate, navigate, close } = await openBrowser({ name: "Automatic Oxford export", seconds: 0, html: '<!doctype html><html style="background:white;color:black"><body style="background:white;color:black"><input id="source" type="file" hidden><input id="master" type="file" hidden></body></html>' });
 try {
-  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  const base = `http://127.0.0.1:${server.address().port}`;
-  chrome = spawn(chromePath, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--enable-unsafe-webgpu", "--ignore-gpu-blocklist", "--enable-features=Vulkan", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  const wsURL = await new Promise((resolve, reject) => {
-    let stderr = "";
-    const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr.slice(-1000)}`)), 30000);
-    chrome.once("error", reject);
-    chrome.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chrome exited ${code}: ${stderr.slice(-1000)}`)); });
-    chrome.stderr.on("data", (data) => { stderr += data; const match = /DevTools listening on (ws:\/\/\S+)/.exec(stderr); if (match) { clearTimeout(timer); resolve(match[1]); } });
-  });
-  ws = new WebSocket(wsURL);
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
-  let serial = 0, pageLoaded;
-  const pending = new Map();
-  ws.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    if (message.method === "Page.loadEventFired") pageLoaded?.();
-    const request = pending.get(message.id);
-    if (!request) return;
-    pending.delete(message.id);
-    message.error ? request.reject(new Error(message.error.message)) : request.resolve(message.result);
-  };
-  function send(method, params = {}, sessionId) {
-    return new Promise((resolve, reject) => { const id = ++serial; pending.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })); });
-  }
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  async function evaluate(expression) {
-    const result = await send("Runtime.evaluate", { expression: `(async () => { ${expression} })()`, awaitPromise: true, returnByValue: true, timeout: 300000 }, sessionId);
-    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
-    return result.result.value;
-  }
   if (outputPath) await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: dirname(outputPath) });
-  await send("Page.enable", {}, sessionId);
-  const loaded = new Promise(resolve => { pageLoaded = resolve; });
-  await send("Page.navigate", { url: `${base}/` }, sessionId);
-  await loaded;
+  await navigate("/");
   await evaluate('while (!document.getElementById("source")) await new Promise(r => setTimeout(r, 20));');
   const { root: documentRoot } = await send("DOM.getDocument", {}, sessionId);
   for (const [selector, file] of [["#source", acquisition], ["#master", master]]) {
@@ -148,6 +99,5 @@ try {
   console.log(JSON.stringify(result));
   console.log('Actual WASM automatic Oxford export passed: WebGPU indexing, native sample/crystal conversion, WORKERFS export, calibration/provenance, phase/Euler serialization and pattern omission.');
 } finally {
-  ws?.close(); chrome?.kill(); await new Promise(resolve => server.close(resolve));
-  try { rmSync(profile, { recursive: true, force: true }); } catch { /* Chrome may still be shutting down. */ }
+  await close();
 }
