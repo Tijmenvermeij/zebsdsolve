@@ -35,7 +35,7 @@ export function profileEventsForExport(events, cells) {
 export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status, log, renderIpfKey, inspectPrimary }) {
   let active = false, run = null, launching = false, inspectSerial = 0, lastRanges = [[0,1],[0,1]], primaryColors=null;
   let ipfKind = "ipf_z", customBandwidth = null;
-  let rightMapCount = null, pendingRun = null, pointFit = null, renderedPreview = null;
+  let rightMapCount = null, pendingRun = null, pointFit = null, renderedPreview = null, contextFailures = 0;
   const ordinaryMapTitle = $("map-well").title;
   const filterState = () => ({key:$("overlap-filter-metric").value,operator:"min",cutoff:$("overlap-filter-value").valueAsNumber});
   const requestedPrimaryCutoff = () => $("overlap-primary-cutoff").valueAsNumber;
@@ -79,7 +79,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     min_stage_improvement: stageThresholds(),
     residual_method: residualMethod(),
     residual_bandwidth: residualBandwidth(),
-  });}catch{return "unavailable";}};
+  });}catch{return `unavailable ${++contextFailures}`;}}; // never equal to another, so a failure reads as a change
   const fresh = () => !!run && run.context === context();
   const pointContext = () => JSON.stringify([context(), primaryCutoff(), $("overlap-keep-n").value, $("overlap-limit").value]);
   const testedPoint = cell => pointFit && pointFit.cell === cell && pointFit.context === pointContext() ? pointFit : null;

@@ -509,7 +509,7 @@ throughput depends on the GPU and proposal-search settings.
 ## Focused maps and display filtering
 
 The Overlap tab enables **Fit blur / gain** and **Screen residual NCC** by
-default, using a minimum residual NCC of 0.10. Spherical residual indexing uses
+default, using a minimum residual NCC of 0.15. Spherical residual indexing uses
 the primary indexing bandwidth by default. Clear **Use same as primary
 indexing** to set a separate bandwidth for residual search. The export records
 the executed value as `residual_bandwidth`. The controls are specific to spherical
