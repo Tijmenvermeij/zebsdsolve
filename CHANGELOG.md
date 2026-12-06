@@ -6,6 +6,8 @@ notes.
 
 ## Unreleased
 
+- Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
+  128 frequencies, and refinement of 8 iterations with steps of at most 1°.
 - Batch indexing can be watched live from the Index tab, with IPF-Z, NCC and NMI
   maps, progress, and a skip control for the active scan.
 - Planned pattern-centre fit points are red in the Geometry tab.
