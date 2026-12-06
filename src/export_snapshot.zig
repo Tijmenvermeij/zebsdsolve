@@ -23,16 +23,28 @@ fn numbers(w: *std.Io.Writer, data: anytype) !void {
     try w.writeByte(']');
 }
 
-fn resultNumbers(w: *std.Io.Writer, data: anytype, region: engine.IndexRegion, n: usize, outside: @TypeOf(data[0])) !void {
-    try w.writeByte('[');
-    for (data, 0..) |number, i| {
-        if (i != 0) try w.writeByte(',');
-        const v = if (region.contains(i % n)) number else outside;
-        if (@typeInfo(@TypeOf(v)) == .float and !std.math.isFinite(v)) {
-            try w.writeAll("null");
-        } else try value(w, v);
+/// The per-cell arrays travel as binary: the JSON names each one as {"binary": type, "offset",
+/// "count"}, an offset into the binary part that follows the JSON (see `snapshotImpl`). A
+/// scan of a million cells would otherwise make a JSON text longer than a browser's longest
+/// string.
+const Sections = struct {
+    bytes: std.Io.Writer.Allocating,
+
+    fn add(self: *Sections, w: *std.Io.Writer, comptime T: type, data: []const T) !void {
+        const b = &self.bytes.writer;
+        while (b.end % 8 != 0) try b.writeByte(0);
+        try w.print("{{\"binary\":\"{s}\",\"offset\":{d},\"count\":{d}}}", .{ @typeName(T), b.end, data.len });
+        try b.writeAll(std.mem.sliceAsBytes(data));
     }
-    try w.writeByte(']');
+};
+
+/// `data` with the cells outside the indexed region set to `outside`.
+fn inRegion(gpa: std.mem.Allocator, data: anytype, region: engine.IndexRegion, n: usize, outside: @TypeOf(data[0])) ![]@TypeOf(data[0]) {
+    const out = try gpa.dupe(@TypeOf(data[0]), data);
+    for (out, 0..) |*v, i| if (!region.contains(i % n)) {
+        v.* = outside;
+    };
+    return out;
 }
 
 fn quat(q: anytype, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
@@ -89,7 +101,9 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
         }
     }
     var out: std.Io.Writer.Allocating = .init(e.gpa);
-    errdefer out.deinit();
+    defer out.deinit();
+    var sections: Sections = .{ .bytes = .init(e.gpa) };
+    defer sections.bytes.deinit();
     const w = &out.writer;
     try w.writeAll("{\"schema_version\":1,\"version\":");
     try value(w, engine.version);
@@ -150,17 +164,17 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
         }
         try w.writeAll("],\"master_crystal_convention\":\"X||a,Z||c*\",\"output_crystal_convention\":\"X||a*,Z||c\"}");
     }
-    try w.writeAll(",\"pattern_centres\":[");
+    const n = e.res.phase.len;
     const signs = context.scan_signs;
-    for (0..e.res.phase.len) |i| {
+    const pcs = try e.gpa.alloc(f64, 3 * n);
+    defer e.gpa.free(pcs);
+    for (0..n) |i| {
         const t = geometry.positionForRotation(context.calibration.rotation(&geometry), @floatFromInt(i / info.cols), @floatFromInt(i % info.cols), 0.5 * @as(f64, @floatFromInt(info.rows - 1)), 0.5 * @as(f64, @floatFromInt(info.cols - 1)), signs[0], signs[1], 1, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
-        const pc = engine.Geometry.pcOf(context.calibration.rotation(&geometry), t, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
-        for (pc, 0..) |x, k| {
-            if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, x);
-        }
+        pcs[3 * i ..][0..3].* = engine.Geometry.pcOf(context.calibration.rotation(&geometry), t, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
     }
-    try w.writeAll("],\"settings\":");
+    try w.writeAll(",\"pattern_centres\":");
+    try sections.add(w, f64, pcs);
+    try w.writeAll(",\"settings\":");
     const settings = try context.settings.toJson(e.gpa);
     defer e.gpa.free(settings);
     try w.writeAll(settings);
@@ -170,58 +184,68 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
         const laue = p.master.exportLaue();
         try value(w, .{ .name = p.master.name, .space_group = p.master.space_group, .laue = @intFromEnum(laue), .laue_symbol = laue.name(), .lattice = p.master.lattice.?, .master_source = p.master.source, .master_source_format_version = p.master.source_format_version, .master_crystal_convention = p.master.crystal_frame.label() });
     }
-    try w.writeAll("],\"results\":{\"quaternions\":[");
-    const n = e.res.phase.len;
-    for (0..n) |i| {
-        const indexed = region.contains(i) and e.res.phase[i] >= 0;
-        const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
-        for (q, 0..) |x, k| {
-            if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, if (indexed) x else 0);
+    try w.writeAll("],\"results\":{");
+    // orientations (and candidates) in the export frame; cells with none hold zeros
+    {
+        const qs = try e.gpa.alloc(f64, 4 * n);
+        defer e.gpa.free(qs);
+        const eulers = try e.gpa.alloc(f64, 3 * n);
+        defer e.gpa.free(eulers);
+        for (0..n) |i| {
+            const indexed = region.contains(i) and e.res.phase[i] >= 0;
+            const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
+            qs[4 * i ..][0..4].* = if (indexed) q else @splat(0);
+            eulers[3 * i ..][0..3].* = if (indexed) rot.toBunge(q) else @splat(0);
         }
+        try w.writeAll("\"quaternions\":");
+        try sections.add(w, f64, qs);
+        try w.writeAll(",\"euler\":");
+        try sections.add(w, f64, eulers);
     }
-    try w.writeAll("],\"euler\":[");
-    for (0..n) |i| {
-        const b = if (region.contains(i) and e.res.phase[i] >= 0) rot.toBunge(quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])])) else .{ 0.0, 0.0, 0.0 };
-        for (b, 0..) |x, k| {
-            if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, x);
-        }
-    }
-    try w.writeAll("],\"phase\":");
-    try resultNumbers(w, e.res.phase, region, n, -1);
-    inline for (.{ "ncc", "nmi", "z", "sweep" }) |field| {
+    inline for (.{ "phase", "ncc", "nmi", "z", "sweep" }) |field| {
+        const data = try inRegion(e.gpa, @field(e.res, field), region, n, if (comptime std.mem.eql(u8, field, "phase") or std.mem.eql(u8, field, "sweep")) -1 else 0);
+        defer e.gpa.free(data);
         try w.print(",\"{s}\":", .{field});
-        try resultNumbers(w, @field(e.res, field), region, n, if (comptime std.mem.eql(u8, field, "sweep")) -1 else 0);
+        try sections.add(w, @TypeOf(data[0]), data);
     }
-    try w.print("}},\"candidates\":{{\"phase_count\":{d},\"quaternions\":[", .{e.res.candidate_phases});
-    for (e.res.candidate_sweep, 0..) |sw, i| {
-        const q = if (sw >= 0 and region.contains(i % n)) quat(e.res.candidates[i].q, transform, crystal[i / n]) else .{ 0.0, 0.0, 0.0, 0.0 };
-        for (q, 0..) |x, k| {
-            if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, x);
-        }
-    }
-    try w.writeAll("],\"euler\":[");
-    for (e.res.candidate_sweep, 0..) |sw, i| {
-        const b = if (sw >= 0 and region.contains(i % n)) rot.toBunge(quat(e.res.candidates[i].q, transform, crystal[i / n])) else .{ 0.0, 0.0, 0.0 };
-        for (b, 0..) |x, k| {
-            if (i != 0 or k != 0) try w.writeByte(',');
-            try value(w, x);
-        }
-    }
-    try w.writeByte(']');
-    inline for (.{ "ncc", "nmi", "z" }) |field| {
-        try w.print(",\"{s}\":[", .{field});
+    try w.print("}},\"candidates\":{{\"phase_count\":{d}", .{e.res.candidate_phases});
+    {
+        const m = e.res.candidate_sweep.len;
+        const qs = try e.gpa.alloc(f64, 4 * m);
+        defer e.gpa.free(qs);
+        const eulers = try e.gpa.alloc(f64, 3 * m);
+        defer e.gpa.free(eulers);
+        const scores = try e.gpa.alloc(f32, 3 * m);
+        defer e.gpa.free(scores);
         for (e.res.candidate_sweep, 0..) |sw, i| {
-            if (i != 0) try w.writeByte(',');
-            const x: f32 = if (sw >= 0 and region.contains(i % n)) @field(e.res.candidates[i], field) else 0;
-            try value(w, if (std.math.isFinite(x)) x else 0);
+            const kept = sw >= 0 and region.contains(i % n);
+            const c = e.res.candidates[i];
+            const q = if (kept) quat(c.q, transform, crystal[i / n]) else rot.quat_identity;
+            qs[4 * i ..][0..4].* = if (kept) q else @splat(0);
+            eulers[3 * i ..][0..3].* = if (kept) rot.toBunge(q) else @splat(0);
+            for ([3]f32{ c.ncc, c.nmi, c.z }, 0..) |x, k| scores[k * m + i] = if (kept and std.math.isFinite(x)) x else 0;
         }
-        try w.writeByte(']');
+        try w.writeAll(",\"quaternions\":");
+        try sections.add(w, f64, qs);
+        try w.writeAll(",\"euler\":");
+        try sections.add(w, f64, eulers);
+        inline for (.{ "ncc", "nmi", "z" }, 0..) |field, k| {
+            try w.print(",\"{s}\":", .{field});
+            try sections.add(w, f32, scores[k * m ..][0..m]);
+        }
+        const sweep = try inRegion(e.gpa, e.res.candidate_sweep, region, n, -1);
+        defer e.gpa.free(sweep);
+        try w.writeAll(",\"sweep\":");
+        try sections.add(w, i32, sweep);
     }
-    try w.writeAll(",\"sweep\":");
-    try resultNumbers(w, e.res.candidate_sweep, region, n, -1);
     try w.writeAll("}}");
-    return out.toOwnedSlice();
+    // u64 length of the JSON, the JSON, zeros to a multiple of 8 bytes, the binary part
+    const json = out.written();
+    const head = std.mem.alignForward(usize, 8 + json.len, 8);
+    const bytes = try e.gpa.alloc(u8, head + sections.bytes.written().len);
+    std.mem.writeInt(u64, bytes[0..8], json.len, .little);
+    @memcpy(bytes[8..][0..json.len], json);
+    @memset(bytes[8 + json.len .. head], 0);
+    @memcpy(bytes[head..], sections.bytes.written());
+    return bytes;
 }
