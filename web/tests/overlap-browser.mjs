@@ -677,7 +677,10 @@ try {
     require(linkedFit.residual_bandwidth===primaryBandwidth && manualFit.residual_bandwidth===8,
       'native unscreened bandwidth was not recorded');
     require(manualFit.proposal_ncc[0]===linkedFit.proposal_ncc[0],'manual bandwidth changed the primary proposal');
-    require(!Object.is(manualFit.proposal_ncc[1],linkedFit.proposal_ncc[1]),
+    // The noise gate may keep no second component, so compare the residual
+    // proposals themselves rather than a retained slot.
+    const proposals=fit=>fit.profile_events.filter(e=>e.order===2).map(e=>[e.residual_ncc,...e.source_q]);
+    require(proposals(linkedFit).length>0 && JSON.stringify(proposals(manualFit))!==JSON.stringify(proposals(linkedFit)),
       'changing bandwidth did not change the unscreened residual proposal on the fixture');
     require(JSON.stringify(ze.settings)===initialSettings,'custom residual bandwidth leaked into project settings');
     return {primarySnapshotInvalidation:true,optIn:true,screenRollback:true,stageGate:true,events:true,proposalPoses:true,replay:true,cameraProvenance:true};
