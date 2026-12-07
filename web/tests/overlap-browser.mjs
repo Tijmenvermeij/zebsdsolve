@@ -564,11 +564,15 @@ try {
     await waitFor(()=>document.getElementById('app').dataset.busy==='0' && document.getElementById('overlap-readout').textContent.startsWith('Complete'),'protected four-component fit');
     const result=await exportOverlap();
     require(result.max_components===4 && result.metadata.keep_n===5,'protected fit settings');
-    require(result.metadata.trajectory_selection==='best_valid_final_sse_of_pooled_and_rank1_v1','reference strategy not exported');
+    require(result.metadata.trajectory_selection==='profiled_achieved_supports_v2','reference strategy not exported');
     require(result.arrays.trajectory_source.stride===1 && [-1,0,1].includes(result.arrays.trajectory_source.values[0]),'trajectory source not exported');
     require(result.arrays.winner_rank.stride===4,'four-component ranks missing');
-    for(let j=0;j<4;j++){const rank=result.arrays.winner_rank.values[j],phase=result.arrays.phase.values[j];require(phase<0?rank===-1:j===0?rank===0:rank>=1&&rank<=5,'incoherent protected rank');}
-    if(result.arrays.trajectory_source.values[0]===0)for(let j=1;j<4;j++)if(result.arrays.phase.values[j]>=0)require(result.arrays.winner_rank.values[j]===1,'reference fit has pooled rank');
+    // Replacement rounds may move the primary (rank 0) or drop it, so any slot
+    // holds a pool rank and the primary appears at most once.
+    const ranks=Array.from(result.arrays.winner_rank.values),phases=Array.from(result.arrays.phase.values);
+    for(let j=0;j<4;j++)require(phases[j]<0?ranks[j]===-1:ranks[j]>=0&&ranks[j]<=5,'incoherent protected rank');
+    require(ranks.filter(rank=>rank===0).length<=1,'primary appears twice');
+    if(result.arrays.trajectory_source.values[0]===0)for(let j=0;j<4;j++)if(phases[j]>=0)require(ranks[j]<=1,'reference fit has pooled rank');
     return {fourComponents:true,referenceProvenance:true,frozenRanks:true};
   `);
   const profiling=await evaluate(`
