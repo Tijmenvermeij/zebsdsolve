@@ -79,6 +79,28 @@ of pure cells, because the extra component absorbs model error. An archived
 support never holds two members of one phase within 5° disorientation
 (`min_separation_deg`): such a fit is one crystal split in two.
 
+`noise_gate` / `noiseGate` (GUI **Noise gate strength**, default 1, finite in
+[0, 10]) scales both terms: the share becomes `min(1, noise_gate * 64 /
+masked_pixels)` and the energy term `noise_gate * 5e-4`. At 0 any larger model
+that fits better is published; at 2 each component must explain twice as much.
+On simulated nickel at 48×48 (spherical, K=4), a single crystal with 5 % noise
+grows to 4 components at 0 and keeps 1 at 1; a 0.8/0.6 pair with 3 % noise
+grows to 4 at 0 and keeps 2 at 1. Results record the value as `noise_gate`.
+
+Open method questions (Dec 2026, left unchanged on purpose):
+- **Primary replacement margin.** A replacement round may swap the primary for
+  another crystal that fits better on its own, with no noise margin (an added
+  component must beat the gate). On the 48-cell nickel example this replaced
+  the primary in 20–29 cells, sometimes for an SSE drop of 0.0004, and twice it
+  corrected a mis-refined primary by 4–5°. A same-crystal blur/gain refresh
+  also counts against the two-replacement budget. A candidate fix: require a
+  different crystal to beat the incumbent by the noise share, refresh a same
+  crystal in place, and flag replaced primaries.
+- **Shared blur/gain envelope.** The envelope is fitted per cell and per
+  candidate, which lets random templates reach amplitude 0.05–0.12 (at most
+  0.03 without it), and 36 of 48 cells end with a parameter on its bound. A
+  candidate fix: one envelope per scan or tile, and flag bound hits.
+
 `min_residual_ncc` / `minResidualNcc` screens each native refined proposal against
 its pre-addition signed residual **before** expensive joint fitting. It requires a
 finite score greater than or equal to the configured float32 threshold. If every

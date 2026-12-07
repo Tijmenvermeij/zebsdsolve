@@ -22,6 +22,7 @@ pub const WireOptions = extern struct {
     flags: u32,
     radius_deg: f32,
     min_residual_ncc: f32,
+    noise_gate: f32,
 };
 
 pub const WireStageOptions = extern struct {
@@ -36,12 +37,16 @@ pub const Options = struct {
     radius_deg: f32 = 1,
     min_residual_ncc: f32 = 0,
     min_stage_improvement: ?[3]f32 = null,
+    /// Scales the noise gate (addedShare and min_added_energy): 0 publishes any
+    /// larger model that fits better, 2 asks each added component for twice as much.
+    noise_gate: f32 = 1,
 
     pub fn decode(wire: *const WireOptions, k: u32) ?Options {
         var options: Options = .{
             .flags = wire.flags,
             .radius_deg = wire.radius_deg,
             .min_residual_ncc = wire.min_residual_ncc,
+            .noise_gate = wire.noise_gate,
         };
         switch (wire.size) {
             @sizeOf(WireOptions) => {},
@@ -64,7 +69,8 @@ pub const Options = struct {
         return self.flags & ~@as(u32, 11) == 0 and
             (self.flags & refit_after_polish == 0 or self.flags & 1 != 0) and
             std.math.isFinite(self.radius_deg) and self.radius_deg > 0 and self.radius_deg <= 5 and
-            std.math.isFinite(self.min_residual_ncc) and @abs(self.min_residual_ncc) <= 1;
+            std.math.isFinite(self.min_residual_ncc) and @abs(self.min_residual_ncc) <= 1 and
+            std.math.isFinite(self.noise_gate) and self.noise_gate >= 0 and self.noise_gate <= 10;
     }
 };
 
@@ -98,7 +104,7 @@ pub const flag = struct {
     pub const stage_passed: u32 = 2048;
 };
 comptime {
-    if (@sizeOf(WireOptions) != 16 or @sizeOf(WireStageOptions) != 28 or @sizeOf(Event) != 64 or @offsetOf(Event, "source_q") != 32 or @offsetOf(Event, "residual_ncc") != 48)
+    if (@sizeOf(WireOptions) != 20 or @sizeOf(WireStageOptions) != 32 or @sizeOf(Event) != 64 or @offsetOf(Event, "source_q") != 32 or @offsetOf(Event, "residual_ncc") != 48)
         @compileError("overlap ABI layout mismatch");
 }
 
@@ -274,9 +280,10 @@ pub const Archive = struct {
     }
 
     /// The published model: the fewest components that no larger model beats
-    /// by min_share of the residual (addedShare) and min_added_energy of the
-    /// pattern per added component. Ties go to the exact N=1 branch.
-    pub fn best(self: Archive, pooled: ?Archive, min_share: f32) ?Achieved {
+    /// by min_share of the residual and min_energy of the pattern per added
+    /// component (addedShare and min_added_energy, scaled by the noise gate).
+    /// Ties go to the exact N=1 branch.
+    pub fn best(self: Archive, pooled: ?Archive, min_share: f32, min_energy: f32) ?Achieved {
         var combined = self;
         if (pooled) |archive| combined.include(archive);
         var chosen: ?Achieved = null;
@@ -284,7 +291,7 @@ pub const Archive = struct {
             if (chosen) |lower| {
                 const added: f32 = @floatFromInt(order - lower.support.k);
                 const s = candidate.support.state;
-                const limit = @min(lower.support.state.sse * std.math.pow(f32, 1 - min_share, added), lower.support.state.sse - added * min_added_energy * s.initial_sse);
+                const limit = @min(lower.support.state.sse * std.math.pow(f32, 1 - min_share, added), lower.support.state.sse - added * min_energy * s.initial_sse);
                 if (limit <= 0 or !improves(s.sse, limit, s.initial_sse)) continue;
             }
             chosen = candidate;
@@ -726,7 +733,7 @@ const Row = struct {
         for (events) |*event| event.branch = 1;
     }
 
-    fn select(self: *Row, compare_pooled: bool, min_share: f32) struct { outcome: Outcome, events: []Event } {
+    fn select(self: *Row, compare_pooled: bool, min_share: f32, min_energy: f32) struct { outcome: Outcome, events: []Event } {
         const exact = &self.histories[0];
         const pooled = &self.histories[1];
         const exact_used = exact.used;
@@ -741,7 +748,7 @@ const Row = struct {
         const archive = if (compare_pooled) pooled.outcome.archive else null;
         var selected = exact.outcome;
         var source: i32 = -1;
-        if (exact.outcome.archive.best(archive, min_share)) |achieved| {
+        if (exact.outcome.archive.best(archive, min_share, min_energy)) |achieved| {
             const event = &events[achieved.event];
             source = @intCast(event.branch);
             if (source == 1) selected = pooled.outcome;
@@ -1186,7 +1193,8 @@ fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record
     g.submit();
 
     errdefer g.wait() catch {};
-    const min_share = addedShare(maskedPixels(hw, frame.mask));
+    const min_share = @min(1, req.options.noise_gate * addedShare(maskedPixels(hw, frame.mask)));
+    const min_energy = req.options.noise_gate * min_added_energy;
     var fit = overlap.Fit.init(g, 1, px, hw[1], frame.mask, frozen);
     defer fit.deinit();
     var model = nuisance.Model.init(g, &e.prep, &fit);
@@ -1200,7 +1208,7 @@ fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record
     for (rows, missing, 0..) |*row, absent, i| {
         if (e.cancel.get()) return error.Cancelled;
         if (absent != 0) continue;
-        const result = row.select(compare_pooled, min_share);
+        const result = row.select(compare_pooled, min_share, min_energy);
         std.mem.copyForwards(Event, req.events[req.used..][0..result.events.len], result.events);
         req.used += result.events.len;
         var selected = result.outcome;

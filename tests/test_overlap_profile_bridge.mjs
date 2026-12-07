@@ -25,7 +25,7 @@ const frame={alloc:n=>{const p=offset;offset+=(n+7)&~7;return p;},u64:values=>{c
 const x={ze_create:()=>1,ze_overlap_profile_trace_capacity:()=>4,ze_seed_source_roi:()=>0,ze_overlap_set_next_method:()=>0,ze_overlap_set_next_bandwidth:()=>0,
  ze_overlap_cells(e,c,n,k,primary,optimize,keep,cp,cl,sp,sl,mp,ml,tp,tl,np,nl,wp,wl,op,qp,ql,ep,capacity,countp){
   called++;assert.equal(n,1);assert.equal(k,2);assert.equal(ql,2);assert.equal(capacity,4);
-  const ov=new DataView(memory.buffer,op,16);assert.equal(ov.getUint32(0,true),16);assert.equal(ov.getUint32(4,true),3);assert.equal(ov.getFloat32(12,true),1);
+  const ov=new DataView(memory.buffer,op,20);assert.equal(ov.getUint32(0,true),20);assert.equal(ov.getUint32(4,true),3);assert.equal(ov.getFloat32(12,true),1);assert.equal(ov.getFloat32(16,true),1);
   const rec=new DataView(memory.buffer,cp,64);rec.setFloat32(0,1,true);rec.setFloat32(16,.6,true);rec.setInt32(20,0,true);rec.setInt32(52,-1,true);
   new Float32Array(memory.buffer,sp,16).set([.64,1,0,0,.6,0,0,0,.64,0,1,1,.64,.64,.64,.64]);
   const pv=new DataView(memory.buffer,mp,32);pv.setUint32(0,1,true);pv.setUint32(8,1,true);pv.setUint32(12,11,true);
@@ -49,11 +49,12 @@ assert.throws(()=>solver.overlapCells([123],{minStageImprovement:[.01,null,null]
 assert.throws(()=>solver.overlapCells([123],{maxComponents:3,minResidualNcc:.1,minStageImprovement:[.01,null,null]}),/each requested addition/);
 x.ze_overlap_cells=(...args)=>{
   const op=args[19], ev=args[22];
-  const options=new DataView(memory.buffer,op,28);
-  assert.equal(options.getUint32(0,true),28);
-  assert.equal(options.getFloat32(16,true),Math.fround(.01));
-  assert.equal(options.getFloat32(20,true),0);
-  options.setUint32(0,16,true);
+  const options=new DataView(memory.buffer,op,32);
+  assert.equal(options.getUint32(0,true),32);
+  assert.equal(options.getFloat32(16,true),1);
+  assert.equal(options.getFloat32(20,true),Math.fround(.01));
+  assert.equal(options.getFloat32(24,true),0);
+  options.setUint32(0,20,true);
   const rc=fit(...args);
   new DataView(memory.buffer,ev,64).setUint32(24,128|1024,true);
   return rc;

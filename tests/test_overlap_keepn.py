@@ -167,7 +167,7 @@ class KeepNProduction(unittest.TestCase):
         norms = np.empty((1, 2), np.float32)
         ranks = np.empty((1, 2), np.int32)
         source = np.empty((1, 2, 4), np.float32)
-        options = nt.OverlapProfileOptions(16, 0, 1, 0)
+        options = nt.OverlapProfileOptions(20, 0, 1, 0, 1)
         capacity = self.s._lib.ze_overlap_profile_trace_capacity(self.s._e, n, 2, 5)
         events = (nt.OverlapProfileEvent * capacity)()
         count = nt.SZ()

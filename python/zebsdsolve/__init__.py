@@ -831,7 +831,7 @@ class Solver:
                 "domain": "zero_mean_unit_norm_prepared_pattern",
                 "physical_fractions": False, "blur_gain_parity": False}
 
-    def overlap_cells(self, cells, max_components=2, primary="search", blur_gain=False, keep_n=1, polish=False, min_residual_ncc=None, polish_radius_deg=1.0, min_stage_improvement=None, refit_blur_gain_after_polish=False, residual_method=None):
+    def overlap_cells(self, cells, max_components=2, primary="search", blur_gain=False, keep_n=1, polish=False, min_residual_ncc=None, polish_radius_deg=1.0, min_stage_improvement=None, refit_blur_gain_after_polish=False, residual_method=None, noise_gate=1.0):
         """Discover one through four candidate components with the configured search and
         GPU joint nonnegative projection fitting. residual_method can override the
         search for residuals. Hybrid and Dictionary PCA return one candidate per phase.
@@ -865,6 +865,11 @@ class Solver:
         is not a calibrated confidence threshold. Rejected proposals are retained
         in profile_events. Both controls are off by default.
 
+        noise_gate scales the share of the residual each added component must
+        explain to be published (64 / masked pixels, and 0.05 % of the pattern
+        energy, at 1). 0 publishes any larger model that fits better; it must be
+        finite in [0, 10].
+
         Weights are refitted at the final orientations. To refit shared blur/gain
         against the isolated component targets, enable refit_blur_gain_after_polish
         together with polish and blur_gain. The endpoint refit holds poses fixed.
@@ -881,6 +886,9 @@ class Solver:
             raise ValueError("polish_radius_deg must be finite, greater than zero and at most 5 degrees")
         if min_residual_ncc is not None and (isinstance(min_residual_ncc, (bool, np.bool_)) or not np.isfinite(min_residual_ncc) or not -1 <= min_residual_ncc <= 1):
             raise ValueError("min_residual_ncc must be None or finite in [-1, 1]")
+        if isinstance(noise_gate, (bool, np.bool_)) or not np.isfinite(noise_gate) or not 0 <= noise_gate <= 10:
+            raise ValueError("noise_gate must be finite in [0, 10]")
+        noise_gate = float(np.float32(noise_gate))
         staged = min_stage_improvement is not None
         if staged:
             if min_residual_ncc is None:
@@ -938,7 +946,7 @@ class Solver:
                 raise Error("invalid overlap trace capacity")
             events = (_n.OverlapProfileEvent * capacity)()
             count = _n.SZ()
-            options = _n.OverlapProfileOptions(16, int(polish) | (2 if min_residual_ncc is not None else 0) | (8 if refit_blur_gain_after_polish else 0), float(polish_radius_deg), float(min_residual_ncc or 0))
+            options = _n.OverlapProfileOptions(ctypes.sizeof(_n.OverlapProfileOptions), int(polish) | (2 if min_residual_ncc is not None else 0) | (8 if refit_blur_gain_after_polish else 0), float(polish_radius_deg), float(min_residual_ncc or 0), noise_gate)
             if staged:
                 options.size = ctypes.sizeof(_n.OverlapStageOptions)
                 stage_options = _n.OverlapStageOptions(options, (ctypes.c_float * 3)(*(v or 0 for v in stage_minimum)))
@@ -1012,7 +1020,7 @@ class Solver:
         if np.any(~np.isin(provenance,[0,1,0xffffffff])):
             raise Error("invalid overlap trajectory provenance")
         diagnostics.update(profile_version=3, selection_version=2, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
-            polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc,
+            polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc, noise_gate=noise_gate,
             requested_min_residual_ncc=requested_min_residual_ncc, profile_precision="f32",
             source_quaternions=source_q, profile_events=profile_events,
             component_axis="selected support order; source poses and events retain proposal provenance",

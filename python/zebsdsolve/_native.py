@@ -104,7 +104,7 @@ class OverlapProgress(ctypes.Structure):
 
 
 class OverlapProfileOptions(ctypes.Structure):
-    _fields_ = [("size", U32), ("flags", U32), ("radius_deg", ctypes.c_float), ("min_residual_ncc", ctypes.c_float)]
+    _fields_ = [("size", U32), ("flags", U32), ("radius_deg", ctypes.c_float), ("min_residual_ncc", ctypes.c_float), ("noise_gate", ctypes.c_float)]
 
 
 class OverlapStageOptions(ctypes.Structure):

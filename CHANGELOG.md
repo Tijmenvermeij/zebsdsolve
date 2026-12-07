@@ -20,6 +20,8 @@ notes.
   instead of 8–9 and reports no spurious crystal instead of 25–29, but finds 65 of
   the 76 crystals within 2° instead of 71–72: the weakest crystals in noisy cells
   now stop at the noise gate.
+- Add **Noise gate strength** (`noise_gate` / `noiseGate`, default 1): 0 turns the
+  gate off, 2 doubles it. Results record it.
 - Minimum residual NCC screens only added components. Raising it above the
   Primary NCC minimum now raises that field visibly, instead of a hidden cutoff
   that could not be lowered and hid every primary on a blank entry.

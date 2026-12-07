@@ -76,10 +76,10 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     residual_bandwidth: residualBandwidth(),
   });}catch{return `unavailable ${++contextFailures}`;}}; // never equal to another, so a failure reads as a change
   const fresh = () => !!run && run.context === context();
-  // The residual screen and stage gate, like the pool size and limit, only steer
+  // The residual screen, stage gate and noise gate, like the pool size and limit, only steer
   // the next search: a completed run freezes them in its metadata, so editing
   // them never makes it stale. A one-point test is redone with them.
-  const searchOptions = () => [$("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null, stageThresholds()];
+  const searchOptions = () => [$("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null, stageThresholds(), $("overlap-noise-gate").value];
   const pointContext = () => JSON.stringify([context(), primaryCutoff(), $("overlap-keep-n").value, $("overlap-limit").value, searchOptions()]);
   const testedPoint = cell => pointFit && pointFit.cell === cell && pointFit.context === pointContext() ? pointFit : null;
   const selected = () => $("overlap-component").value === "primary" ? -1 : Math.max(0, +$("overlap-component").value - 1);
@@ -156,7 +156,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     $("btn-overlap-test").disabled = !ready || !!st.busy || launching || !(st.cell >= 0 && st.cell < st.scan.rows * st.scan.cols);
     $("btn-overlap-settings").disabled = !!st.busy || launching;
     $("btn-overlap-export").disabled = !run?.completedCount;
-    for (const id of ["overlap-primary", "overlap-method", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;
+    for (const id of ["overlap-primary", "overlap-method", "overlap-limit", "overlap-keep-n", "overlap-blur-gain", "overlap-polish", "overlap-screen", "overlap-noise-gate", "overlap-primary-cutoff"]) $(id).disabled = !!st.busy || launching;
     $("overlap-refit-after-polish").disabled = !!st.busy || launching || !canRefitAfterPolish();
     const method = residualMethod();
     const names = {hybrid:"Hybrid", spherical:"Spherical", dictionary:"Dictionary", pca:"Dictionary PCA"};
@@ -250,7 +250,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(result.blur_gain_parameter_names)target.metadata.blur_gain_parameter_names=Array.from(result.blur_gain_parameter_names);
     if(result.model)target.metadata.model=result.model;
     if(result.fit_model !== undefined)target.metadata.model=result.fit_model;
-    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","target_noise_weighting","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
+    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","target_noise_weighting","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","noise_gate","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
     // Prepare every copied field and color before changing the visible result map.
     const seedROI=result.seed_source_roi ? Array.from(result.seed_source_roi) : null;
     if(seedROI && target.metadata.seed_source_roi && JSON.stringify(seedROI)!==JSON.stringify(target.metadata.seed_source_roi))throw Error("Primary source context changed between tiles");
@@ -313,6 +313,8 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       if(minStageImprovement.slice(0,+$('overlap-limit').value-1).some(v=>v===null)){throw new Error("Fill every ΔSSE threshold through Maximum components");}
     }
     if(minResidualNcc!==null&&(!Number.isFinite(minResidualNcc)||minResidualNcc< -1||minResidualNcc>1)){throw new Error("Minimum residual NCC must be between −1 and 1");}
+    const noiseGate=$("overlap-noise-gate").valueAsNumber;
+    if(!Number.isFinite(noiseGate)||noiseGate<0||noiseGate>10){throw new Error("Noise gate strength must be between 0 and 10");}
 
     if(!Number.isInteger(keepN) || keepN<1 || keepN>8){throw new Error("Search candidates must be an integer from 1 to 8");}
     if(keepN>1 && ["hybrid", "pca"].includes(method)) throw new Error("Multiple search candidates require Spherical or Dictionary residual indexing");
@@ -321,7 +323,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     return {
       maxComponents: +$("overlap-limit").value, primary:"stored", keepN, fitBlurGain:$("overlap-blur-gain").checked,
       polish:$("overlap-polish").checked, refitBlurGainAfterPolish:refitAfterPolish(),
-      minResidualNcc, minStageImprovement, residualBandwidth:bandwidth, residualMethod:$("overlap-method").value || null,
+      minResidualNcc, minStageImprovement, noiseGate, residualBandwidth:bandwidth, residualMethod:$("overlap-method").value || null,
       primaryMinimum, residualMapMinimum:residualCutoff(),
     };
   }
@@ -340,6 +342,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     $("overlap-link-bandwidth").checked = options.residualBandwidth === 0;
     if (options.residualBandwidth) bandwidthInput.value = customBandwidth = options.residualBandwidth;
     for (let k=2; k<=4; k++) $(`overlap-stage-${k}`).value = options.minStageImprovement?.[k-2] ?? "";
+    $("overlap-noise-gate").value = options.noiseGate ?? 1;
     sync();
   }
 
@@ -786,7 +789,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     const floor=$("overlap-screen-value").valueAsNumber;
     if($("overlap-screen").checked && Number.isFinite(floor) && floor>primaryCutoff())$("overlap-primary-cutoff").value=String(floor);
   });
-  for(const id of ["overlap-primary","overlap-limit","overlap-keep-n","overlap-blur-gain","overlap-polish","overlap-refit-after-polish","overlap-screen","overlap-screen-value","overlap-stage-2","overlap-stage-3","overlap-stage-4"])$(id).addEventListener("change",()=>{sync();redraw();if(active)showCell(st.cell);});
+  for(const id of ["overlap-primary","overlap-limit","overlap-keep-n","overlap-blur-gain","overlap-polish","overlap-refit-after-polish","overlap-screen","overlap-screen-value","overlap-noise-gate","overlap-stage-2","overlap-stage-3","overlap-stage-4"])$(id).addEventListener("change",()=>{sync();redraw();if(active)showCell(st.cell);});
   const updateView = () => {sync();redraw();if(active)showCell(st.cell);};
   for(const id of ["overlap-component","overlap-map-component","overlap-map-component-2"])$(id).addEventListener("change",updateView);
   for(let i=0;i<2;i++)mapSelect(i).addEventListener("change",()=>{

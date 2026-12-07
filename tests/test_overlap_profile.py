@@ -8,7 +8,7 @@ import test_overlap as fixtures
 
 class ProfileContract(unittest.TestCase):
     def test_layout(self):
-        self.assertEqual(ctypes.sizeof(nt.OverlapProfileOptions),16)
+        self.assertEqual(ctypes.sizeof(nt.OverlapProfileOptions),20)
         self.assertEqual(ctypes.sizeof(nt.OverlapProfileEvent),64)
         self.assertEqual(nt.OverlapProfileEvent.source_q.offset,32)
         self.assertEqual(nt.OverlapProfileEvent.joint_sse.offset,60)
@@ -19,6 +19,8 @@ class ProfileContract(unittest.TestCase):
             with self.assertRaises(ValueError):Solver.overlap_cells(old,[1],min_residual_ncc=value)
         for value in [0,6,-1,float('nan'),True]:
             with self.assertRaises(ValueError):Solver.overlap_cells(old,[1],polish_radius_deg=value)
+        for value in [-1,11,float('nan'),float('inf'),True]:
+            with self.assertRaises(ValueError):Solver.overlap_cells(old,[1],noise_gate=value)
         for polish, blur_gain in [(False, True), (True, False)]:
             with self.assertRaisesRegex(ValueError,'requires both'):
                 Solver.overlap_cells(old,[1],polish=polish,blur_gain=blur_gain,

@@ -1564,7 +1564,7 @@ export class Zebsdsolve {
   /** Candidate overlap fit; flat arrays use [cell, discovery slot, quaternion].
    * Stored primary mode requires the exact current primary context. Missing cells
    * return stop_reason=6. Caller commits a batch only after successful resolution. */
-  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth,residualMethod=null}={}) {
+  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth,residualMethod=null,noiseGate=1}={}) {
     if (residualMethod !== null && !METHODS.includes(residualMethod)) throw new RangeError("Unknown residual method");
     if(residualBandwidth!==undefined && (!Number.isInteger(residualBandwidth) || (residualBandwidth!==0 && (residualBandwidth<8 || residualBandwidth>256))))throw new RangeError("residualBandwidth must be 0 (primary) or an integer from 8 to 256");
     if(typeof polish!=="boolean")throw new RangeError("polish must be a boolean");
@@ -1573,6 +1573,8 @@ export class Zebsdsolve {
     }
     if(typeof polishRadiusDeg!=="number"||!Number.isFinite(polishRadiusDeg)||polishRadiusDeg<=0||polishRadiusDeg>5)throw new RangeError("polishRadiusDeg must be >0 and <=5 degrees");
     if(minResidualNcc!==null&&(typeof minResidualNcc!=="number"||!Number.isFinite(minResidualNcc)||minResidualNcc< -1||minResidualNcc>1))throw new RangeError("minResidualNcc must be null or finite in [-1,1]");
+    if(typeof noiseGate!=="number"||!Number.isFinite(noiseGate)||noiseGate<0||noiseGate>10)throw new RangeError("noiseGate must be finite in [0,10]");
+    noiseGate=Math.fround(noiseGate);
     const staged = minStageImprovement !== null;
     let requestedStageImprovement = null, stageMinimum = null;
     if (staged) {
@@ -1609,11 +1611,11 @@ export class Zebsdsolve {
         if (method === "spherical") usedBandwidth=this._check(this.x.ze_overlap_set_next_bandwidth(this.e,residualBandwidth??0),"overlap bandwidth") || null;
         const capacity=this.x.ze_overlap_profile_trace_capacity(this.e,n,k,keepN);
         if(n&&(!Number.isSafeInteger(capacity)||capacity<=0))throw new Error("invalid overlap trace capacity");
-        const optionsSize = staged ? 28 : 16;
+        const optionsSize = staged ? 32 : 20;
         const options=f.alloc(optionsSize),ov=new DataView(this.mem,options,optionsSize);
         ov.setUint32(0,optionsSize,true);ov.setUint32(4,(polish?1:0)|(minResidualNcc!==null?2:0)|(refitBlurGainAfterPolish?8:0),true);
-        ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);
-        if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(16+4*i,v??0,true));
+        ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);ov.setFloat32(16,noiseGate,true);
+        if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(20+4*i,v??0,true));
         const qp=f.alloc(n*k*16),ep=f.alloc(capacity*64),countp=f.alloc(4);
         this._check(await this.x.ze_overlap_cells(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k,options,qp,n*k,ep,capacity,countp),"overlap_cells");
         const count=new DataView(this.mem,countp,4).getUint32(0,true);
@@ -1630,7 +1632,7 @@ export class Zebsdsolve {
       Object.assign(out,{keep_n:keepN,candidate_method:method,requested_residual_method:residualMethod,
         candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
       const pv=new DataView(this.mem,mp,n*32);
-      Object.assign(out,{profile_version:3,selection_version:2,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,
+      Object.assign(out,{profile_version:3,selection_version:2,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,noise_gate:noiseGate,
         source_quaternions:sourceQ,profile_events:profileEvents,requested_min_residual_ncc:requestedMinResidualNcc,profile_precision:"f32",
         component_axis:"selected support order; source poses and events retain proposal provenance",
         trajectory_selection:"profiled_achieved_supports_v2",

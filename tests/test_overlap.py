@@ -586,6 +586,23 @@ class NativeDiscovery(unittest.TestCase):
         np.testing.assert_array_equal(absent['selected_contribution'],0)
         np.testing.assert_array_equal(absent['conditional'],absent['residual'])
 
+    def test_noise_gate_strength_on_noisy_known_poses(self):
+        self.s.clear_phases();self.s.add_phase(ROOT/'testdata/nickel/Ni_master_20kV.npz')
+        self.s.configure(method='spherical')
+        self.s.set_geometry(step_x_um=0,step_y_um=0)
+        q=np.random.default_rng(714).normal(size=(2,4));q=(q/np.linalg.norm(q,axis=1,keepdims=True)).astype(np.float32)
+        base=unit(self.s.simulate(q,cells=[0]*2));rng=np.random.default_rng(714)
+        patterns=np.zeros((2,48,48),np.float32)
+        patterns[0]=base[0]+.05*rng.normal(size=(48,48))
+        patterns[1]=.8*base[0]+.6*base[1]+.03*rng.normal(size=(48,48))
+        self.s.set_patterns(patterns[None])
+        orders={g:self.s.overlap_cells([0,1],max_components=4,noise_gate=g) for g in (0,1)}
+        # Ungated, both cells grow on the noise; the default gate keeps the truth.
+        np.testing.assert_array_equal(orders[0]['retained_order'],[4,4])
+        np.testing.assert_array_equal(orders[1]['retained_order'],[1,2])
+        self.assertEqual(orders[0]['noise_gate'],0)
+        self.assertEqual(orders[1]['noise_gate'],1)
+
     def test_resolution_guard_invalid_cells_and_empty(self):
         self.s.configure(binning=2, full_resolution='refine')
         with self.assertRaisesRegex(Error, 'SameResolution'):

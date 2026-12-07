@@ -358,13 +358,13 @@ fn checkProfileSupersededJointEvidence() !void {
     var next: profile.Competition = .{ .lower = pair.support, .archive = &out.archive };
     if (!next.offerJoint(pair.support.state.sse, triple, 13) or next.selection().?.support.k != 3)
         return error.ProfileThirdOrderUnassessed;
-    const winner = out.archive.best(null, 0).?;
+    const winner = out.archive.best(null, 0, profile.min_added_energy).?;
     if (winner.event != 8 or winner.support.k != 2 or winner.support.state.sse != first_pair.state.sse or
         winner.support.state.amplitude[1] != first_pair.state.amplitude[1]) return error.ProfileDiscardedBetterPair;
 
     triple.state.sse = 0.007;
     if (!next.offerJoint(pair.support.state.sse, triple, 14)) return error.ProfileBetterTripleUnassessed;
-    const best = out.archive.best(null, 0).?;
+    const best = out.archive.best(null, 0, profile.min_added_energy).?;
     if (best.event != 14 or best.support.k != 3) return error.ProfileDiscardedBetterTriple;
     out.support = best.support;
     out.updateEvidence();
@@ -377,7 +377,7 @@ fn checkProfileSupersededJointEvidence() !void {
     var pooled_trial: profile.Competition = .{ .lower = single, .archive = &pooled };
     if (!exact_trial.offerJoint(1, first_pair, 20) or !pooled_trial.offerJoint(1, first_pair, 21) or
         !pooled_trial.offerJoint(1, triple, 22)) return error.ProfileTiedSupportUnassessed;
-    if (exact.best(pooled, 0).?.event != 20) return error.ProfileArchiveTieBreakFailed;
+    if (exact.best(pooled, 0, profile.min_added_energy).?.event != 20) return error.ProfileArchiveTieBreakFailed;
     exact = .{};
     pooled = .{};
     var tied_single = single;
@@ -390,7 +390,7 @@ fn checkProfileSupersededJointEvidence() !void {
     if (!pooled_trial.offerJoint(1, tied_pair, 25)) return error.ProfileTiedSupportUnassessed;
     // A chain of ties within the SSE tolerance never adds a component: the pair must explain
     // min_added_energy more than the single.
-    if (exact.best(pooled, 0).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
+    if (exact.best(pooled, 0, profile.min_added_energy).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
     std.debug.print("Overlap restarts independently, publishes the best archived payload, and compares against the best lower order\n", .{});
 }
 
@@ -406,7 +406,7 @@ fn checkOverlapStageComparison() !void {
     var events = [_]profile.Event{event};
     if (!battle.offerJoint(single.state.sse, pair, 0)) return error.StagePairInvalid;
     battle.offerLower(other_single, 0);
-    if (!battle.gateJoint(0.25, &events) or denied.best(null, 0).?.support.k != 1 or
+    if (!battle.gateJoint(0.25, &events) or denied.best(null, 0, profile.min_added_energy).?.support.k != 1 or
         events[0].lower_sse != 0.75 or events[0].joint_sse != 0.5 or events[0].flags != profile.flag.stage_checked)
         return error.StageThresholdUsesIncorrectReferenceOrUnits;
     var allowed: profile.Archive = .{};
@@ -414,13 +414,18 @@ fn checkOverlapStageComparison() !void {
     events[0] = event;
     if (!equality.offerJoint(single.state.sse, pair, 0)) return error.StagePairInvalid;
     equality.offerLower(other_single, 0);
-    if (equality.gateJoint(0.125, &events) or allowed.best(null, 0).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
+    if (equality.gateJoint(0.125, &events) or allowed.best(null, 0, profile.min_added_energy).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
         return error.StageThresholdEqualityNotAccepted;
     std.debug.print("Overlap gate uses normalized original energy and the stronger lower comparator; equality passes\n", .{});
 }
 
 fn checkProfileGateAndDistinctMembers() !void {
     const profile = ze.engine.overlap_profile;
+    // The gate strength is decoded from the wire and must be finite in [0, 10].
+    for ([_]f32{ 0, 1, 10, -1, 11, std.math.nan(f32) }, 0..) |strength, i| {
+        const wire: profile.WireOptions = .{ .size = @sizeOf(profile.WireOptions), .flags = 0, .radius_deg = 1, .min_residual_ncc = 0, .noise_gate = strength };
+        if ((profile.Options.decode(&wire, 2) != null) != (i < 3)) return error.ProfileNoiseGateRange;
+    }
     const Support = @FieldType(profile.Outcome, "support");
     const single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.5, .amplitude = .{ 1, 0, 0, 0 } } };
     var pair: Support = .{ .k = 2, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.45, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
@@ -428,10 +433,10 @@ fn checkProfileGateAndDistinctMembers() !void {
     var round: profile.Competition = .{ .lower = single, .archive = &archive };
     if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileGateSupportUnassessed;
     // share 0.2: the pair must reach 0.5 * 0.8 = 0.4.
-    if (archive.best(null, 0.2).?.event != 1) return error.ProfileGateAdmittedSmallImprovement;
-    if (archive.best(null, 0).?.event != 2) return error.ProfileGateWithoutShareLostPair;
+    if (archive.best(null, 0.2, profile.min_added_energy).?.event != 1) return error.ProfileGateAdmittedSmallImprovement;
+    if (archive.best(null, 0, profile.min_added_energy).?.event != 2) return error.ProfileGateWithoutShareLostPair;
     pair.state.sse = 0.35;
-    if (!round.offerJoint(1, pair, 3) or archive.best(null, 0.2).?.event != 3) return error.ProfileGateRejectedLargeImprovement;
+    if (!round.offerJoint(1, pair, 3) or archive.best(null, 0.2, profile.min_added_energy).?.event != 3) return error.ProfileGateRejectedLargeImprovement;
 
     // Two members of one phase at one pose are one crystal: the joint fit is a
     // boundary that neither enters the archive nor steers the search.
@@ -441,7 +446,7 @@ fn checkProfileGateAndDistinctMembers() !void {
     var fresh: profile.Archive = .{};
     var guarded: profile.Competition = .{ .lower = single, .archive = &fresh };
     if (guarded.offerJoint(1, twin, 4) or guarded.selection() != null) return error.ProfileRepeatedCrystalSteeredSearch;
-    if (fresh.best(null, 0) != null) return error.ProfileRepeatedCrystalArchived;
+    if (fresh.best(null, 0, profile.min_added_energy) != null) return error.ProfileRepeatedCrystalArchived;
     std.debug.print("Overlap gate needs a noise-sized share per component; a repeated crystal never enters a model\n", .{});
 }
 
