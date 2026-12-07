@@ -38,10 +38,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   let rightMapCount = null, pendingRun = null, pointFit = null, renderedPreview = null, contextFailures = 0;
   const ordinaryMapTitle = $("map-well").title;
   const filterState = () => ({key:$("overlap-filter-metric").value,operator:"min",cutoff:$("overlap-filter-value").valueAsNumber});
-  const requestedPrimaryCutoff = () => $("overlap-primary-cutoff").valueAsNumber;
-  const screenCutoff = () => $("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null;
-  const effectivePrimaryCutoff = (primary, residual) => Math.fround(Math.max(primary, residual ?? -1));
-  const primaryCutoff = () => effectivePrimaryCutoff(requestedPrimaryCutoff(), screenCutoff());
+  const primaryCutoff = () => $("overlap-primary-cutoff").valueAsNumber;
   const residualCutoff = () => $("overlap-residual-cutoff").valueAsNumber;
   const bandwidthInput = $("overlap-bandwidth");
   const linkedBandwidth = () => $("overlap-link-bandwidth").checked;
@@ -149,9 +146,6 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
 
   function sync() {
     showElapsed();
-    const effective = $("overlap-primary-effective");
-    const floor = screenCutoff();
-    effective.textContent = Number.isFinite(floor) && floor > requestedPrimaryCutoff() ? `Effective ${floor}` : "";
     const ready = !!st.scan && !st.gpuLost && !!st.phaseFiles.some(p=>p.on) && !st.batchRunning;
     $("btn-overlap-run").disabled = !ready || !!st.busy || launching || ($("overlap-primary").value === "stored" && !st.results);
     const primaryButton = $("btn-overlap-primary");
@@ -232,7 +226,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     return { k:options.maxComponents, requested, state:"Running", startedAt:performance.now(), completedCount:0, fittedCount:0, unseededCount:0,
       completed:new Uint8Array(scan.rows * scan.cols), arrays:{}, rgba:{}, sourceRgba:{}, profileEvents:{},
       metadata:{schema:"zebsdsolve-overlap-candidates-v1", model:null, keep_n:options.keepN, blur_gain:options.fitBlurGain, assessment:"unassessed_candidates",
-        primary_ncc_minimum:effectivePrimaryCutoff(options.primaryMinimum, options.minResidualNcc), requested_primary_ncc_minimum:options.primaryMinimum,
+        primary_ncc_minimum:Math.fround(options.primaryMinimum),
         primary_snapshot:provenance.snapshot ?? null, orientation_polish:options.polish, refit_blur_gain_after_polish:options.refitBlurGainAfterPolish,
         min_residual_ncc:options.minResidualNcc, requested_min_stage_improvement:structuredClone(options.minStageImprovement),
         component_axis:"stable discovery order", stop_reasons:STOP, engine_version:engine.version, seed_source_roi:null,
@@ -320,7 +314,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
 
     if(!Number.isInteger(keepN) || keepN<1 || keepN>8){throw new Error("Search candidates must be an integer from 1 to 8");}
     if(keepN>1 && ["hybrid", "pca"].includes(method)) throw new Error("Multiple search candidates require Spherical or Dictionary residual indexing");
-    const primaryMinimum = requestedPrimaryCutoff();
+    const primaryMinimum = primaryCutoff();
     if (!Number.isFinite(primaryMinimum) || primaryMinimum < -1 || primaryMinimum > 1) throw new Error("Primary NCC minimum must be between −1 and 1");
     return {
       maxComponents: +$("overlap-limit").value, primary:"stored", keepN, fitBlurGain:$("overlap-blur-gain").checked,
@@ -348,7 +342,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
   }
 
   function eligibleCells(engine, results, options, scan=engine.scan) {
-    const cutoff = effectivePrimaryCutoff(options.primaryMinimum, options.minResidualNcc);
+    const cutoff = Math.fround(options.primaryMinimum);
     const seeds = engine.storedPrimaryValidity();
     return roiCells(scan, engine.settings).filter(cell=>acceptsPrimary(results,cell,cutoff,seeds[cell]));
   }
@@ -446,7 +440,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     clearPointFit();
     const cell = st.cell;
     const {primaryMinimum, residualMapMinimum, ...options} = readOptions(st.settings);
-    const cutoff = effectivePrimaryCutoff(primaryMinimum, options.minResidualNcc);
+    const cutoff = Math.fround(primaryMinimum);
     const snapshot = pointContext();
     await busy("testing overlap on point…", async () => {
       sync();
@@ -461,7 +455,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
       if (st.stop) return;
       if (snapshot !== pointContext()) throw Error("Overlap settings changed during the point test");
       if (!Number.isFinite(ncc)) throw Error("No primary solution at the selected point");
-      if (ncc < cutoff) throw Error(`Primary NCC ${value(ncc)} is below the effective minimum ${value(cutoff)}`);
+      if (ncc < cutoff) throw Error(`Primary NCC ${value(ncc)} is below the minimum ${value(cutoff)}`);
       const result = await st.ze.overlapCells([cell], {...options, primary});
       if (st.stop) return;
       if (snapshot !== pointContext()) throw Error("Overlap settings changed during the point test");

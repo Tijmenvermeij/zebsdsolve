@@ -253,7 +253,6 @@
           <label class="check" title="After polishing, refit one shared blur/gain profile against the isolated component patterns while holding the refined orientations fixed."><input type="checkbox" id="overlap-refit-after-polish" disabled> Refit blur / gain after polishing</label>
           <div class="fields">
             <label class="field"><span>Primary NCC minimum</span><input id="overlap-primary-cutoff" type="number" min="-1" max="1" step="0.01" value="0" title="Inclusive acceptance of the original primary NCC. Controls the primary map and cells eligible for the next overlap run within the ROI; completed fits retain their execution cutoff."></label>
-            <output id="overlap-primary-effective" aria-live="polite"></output>
           </div>
           <div class="fields">
             <label class="check" title="Screen each refined residual proposal before mixture fitting. If all proposals fail, retain the previous fit. This changes computation and is separate from Show only; the threshold is not calibrated confidence."><input type="checkbox" id="overlap-screen" checked> Screen residual NCC</label>
