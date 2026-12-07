@@ -239,9 +239,19 @@ Stop codes (`OVERLAP_STOP_REASONS` / browser `overlapStopReasons`) are:
 | 5 | boundary |
 | 6 | missing_primary |
 | 7 | flat_target |
-| 8 | attempt_limit (reserved) |
+| 8 | reserved (never set) |
 | 9 | invalid_target |
 | 10 | stale_primary |
+| 11 | residual_screen |
+| 12 | replacement_limit |
+| 13 | stage_improvement |
+| 14 | noise_gate |
+
+Code 14 replaces the search's stop reason (except 4) when the noise gate
+rejects a larger archived model that lowers the SSE of the published one. When
+no order-1 model was archived, a larger model is gated against the empty model
+(SSE = initial SSE) with every component counted as added; if none passes, no
+component is published.
 
 `primary="stored"` reuses the exact ordinary stored winner (`res.quat`/`phase`),
 without reindexing, chance calibration or primary refinement. A computed valid

@@ -155,6 +155,10 @@ fn finiteScore(x: f32) bool {
     return std.math.isFinite(x) and x >= 0 and x < 1e20;
 }
 
+/// Stop reason when the noise gate rejects a larger model that improves on the
+/// published one. Never replaces unresolved_addition (4).
+pub const noise_gate_stop: u32 = 14;
+
 /// A rounding tie on a direct pixel-space SSE is resolved by keeping the
 /// incumbent. The energy-proportional floor matters only very close to zero.
 pub fn improves(a: f32, b: f32, initial: f32) bool {
@@ -282,16 +286,20 @@ pub const Archive = struct {
     /// The published model: the fewest components that no larger model beats
     /// by min_share of the residual and min_energy of the pattern per added
     /// component (addedShare and min_added_energy, scaled by the noise gate).
+    /// Without an order-1 model, a larger one is gated against the empty model
+    /// (SSE = initial SSE), with every component counted as added.
     /// Ties go to the exact N=1 branch.
     pub fn best(self: Archive, pooled: ?Archive, min_share: f32, min_energy: f32) ?Achieved {
         var combined = self;
         if (pooled) |archive| combined.include(archive);
         var chosen: ?Achieved = null;
         for (combined.by_order, 0..) |entry, order| if (entry) |candidate| {
-            if (chosen) |lower| {
-                const added: f32 = @floatFromInt(order - lower.support.k);
-                const s = candidate.support.state;
-                const limit = @min(lower.support.state.sse * std.math.pow(f32, 1 - min_share, added), lower.support.state.sse - added * min_energy * s.initial_sse);
+            const s = candidate.support.state;
+            const lower_k: usize = if (chosen) |lower| lower.support.k else 0;
+            if (chosen != null or order > 1) {
+                const lower_sse = if (chosen) |lower| lower.support.state.sse else s.initial_sse;
+                const added: f32 = @floatFromInt(order - lower_k);
+                const limit = @min(lower_sse * std.math.pow(f32, 1 - min_share, added), lower_sse - added * min_energy * s.initial_sse);
                 if (limit <= 0 or !improves(s.sse, limit, s.initial_sse)) continue;
             }
             chosen = candidate;
@@ -757,8 +765,16 @@ const Row = struct {
                 selected.archive.include(other);
             }
             selected.useAchieved(achieved);
+            const ungated = exact.outcome.archive.best(archive, 0, 0).?;
+            if (achieved.support.k < ungated.support.k and selected.progress.stop_reason != 4) selected.progress.stop_reason = noise_gate_stop;
             event.flags |= flag.published;
             if (achieved.from_lower) event.flags |= flag.published_lower;
+        } else if (exact.outcome.archive.best(archive, 0, 0) != null) {
+            // Every archived model failed the gate (possible only without an
+            // order-1 model): publish none rather than the ungated search model.
+            const s = exact.outcome.support.state;
+            selected.support = .{ .state = .{ .sse = s.initial_sse, .initial_sse = s.initial_sse, .single_sse = s.single_sse, .best_single_sse = s.best_single_sse, .correlation = nan, .trial_sse = nan } };
+            if (selected.progress.stop_reason != 4) selected.progress.stop_reason = noise_gate_stop;
         }
         for (events) |*event| if (source >= 0 and event.branch == @as(u32, @intCast(source))) {
             event.flags |= flag.chosen_branch;

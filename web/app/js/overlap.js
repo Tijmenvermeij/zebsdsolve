@@ -3,7 +3,7 @@ import { drawGray, drawSigned, quantiles, viridis, download } from "./draw.js";
 
 const $ = id => document.getElementById(id);
 const COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#14b8a6"];
-const STOP = ["Running", "Component limit", "Residual exhausted", "No proposal", "Unresolved addition", "Boundary fit", "Missing primary", "Flat pattern", "Attempt limit", "Invalid target", "Stale primary", "Residual screened", "Replacement limit", "Insufficient ΔSSE"];
+const STOP = ["Running", "Component limit", "Residual exhausted", "No proposal", "Unresolved addition", "Boundary fit", "Missing primary", "Flat pattern", "—", "Invalid target", "Stale primary", "Residual screened", "Replacement limit", "Insufficient ΔSSE", "Noise gate"];
 const IGNORE = new Set(["batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refine", "ipf_colors", "ipf_lightness", "ipf_gray", "roi_x", "roi_y", "roi_w", "roi_h"]);
 const PRIMARY_MAP_DESCRIPTION = "Original indexed primary with a current stored seed and NCC at or above the primary minimum.";
 const RESIDUAL_MAP_LABEL = "First accepted residual component";

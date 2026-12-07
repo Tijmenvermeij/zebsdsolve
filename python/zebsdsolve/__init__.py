@@ -41,7 +41,7 @@ METHODS = ("spherical", "dictionary", "pca", "hybrid")
 MAPS = {"ipf_x": 0, "ipf_y": 1, "ipf_z": 2, "ncc": 3, "nmi": 4, "phase": 5, "z": 6, "sweep": 7}
 
 
-OVERLAP_STOP_REASONS = ("running", "component_limit", "flat_residual", "no_proposal", "unresolved_addition", "boundary", "missing_primary", "flat_target", "attempt_limit", "invalid_target", "stale_primary", "residual_screen", "replacement_limit", "stage_improvement")
+OVERLAP_STOP_REASONS = ("running", "component_limit", "flat_residual", "no_proposal", "unresolved_addition", "boundary", "missing_primary", "flat_target", "reserved", "invalid_target", "stale_primary", "residual_screen", "replacement_limit", "stage_improvement", "noise_gate")
 
 
 class Error(RuntimeError):
@@ -805,12 +805,10 @@ class Solver:
         fractions[(flags & 1) != 0] = np.nan
         conditioning_assessed = ((flags & (2|4)) == 0) & np.isfinite(raw[:,13])
         unresolved = (flags & 8) != 0
-        skipped = (flags & 16) != 0
         status = np.where(unresolved, "numerically_unresolved",
                           np.where((flags & 2) != 0, "flat_target",
-                                   np.where(skipped, "unresolved_candidate_skipped",
-                                            np.where((flags & 4) != 0, "conditioning_unassessed",
-                                                     np.where((flags & 1) != 0, "ill_conditioned", "solved")))))
+                                   np.where((flags & 4) != 0, "conditioning_unassessed",
+                                            np.where((flags & 1) != 0, "ill_conditioned", "solved"))))
         return {"amplitudes": amplitudes, "prepared_fractions": fractions,
                 "sse": raw[:, 0], "initial_sse": raw[:, 1],
                 "residual_norm": np.sqrt(np.maximum(raw[:, 0], 0)),
@@ -824,7 +822,6 @@ class Solver:
                 "solve_status": status,
                 "objective_valid": ~unresolved,
                 "attribution_unresolved": unresolved,
-                "unresolved_candidate_skipped": skipped,
                 "design_rank_reliable": ~unresolved & ((flags & 2) == 0),
                 "flags": flags, "conditioned": (flags & 1) != 0, "flat": (flags & 2) != 0,
                 "assessment": "unassessed_candidates", "model": "fixed_prepared_projection_nnls",
@@ -1019,7 +1016,7 @@ class Solver:
         provenance = np.array([m._pad for m in progress],np.uint32)
         if np.any(~np.isin(provenance,[0,1,0xffffffff])):
             raise Error("invalid overlap trajectory provenance")
-        diagnostics.update(profile_version=3, selection_version=2, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
+        diagnostics.update(profile_version=3, selection_version=3, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
             polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc, noise_gate=noise_gate,
             requested_min_residual_ncc=requested_min_residual_ncc, profile_precision="f32",
             source_quaternions=source_q, profile_events=profile_events,

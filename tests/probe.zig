@@ -391,6 +391,15 @@ fn checkProfileSupersededJointEvidence() !void {
     // A chain of ties within the SSE tolerance never adds a component: the pair must explain
     // min_added_energy more than the single.
     if (exact.best(pooled, 0, profile.min_added_energy).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
+    // Without an order-1 model a pair is gated against the empty model, both components added.
+    var orphan: profile.Archive = .{};
+    var orphan_trial: profile.Competition = .{ .lower = single, .archive = &orphan };
+    var weak_pair = first_pair;
+    weak_pair.state.sse = 1 - profile.min_added_energy;
+    if (!orphan_trial.offerJoint(1, weak_pair, 26)) return error.ProfileTiedSupportUnassessed;
+    if (orphan.best(null, 0, profile.min_added_energy) != null) return error.ProfileMissingSingleBypassedGate;
+    if (!orphan_trial.offerJoint(1, first_pair, 27) or orphan.best(null, 0, profile.min_added_energy).?.event != 27)
+        return error.ProfileMissingSingleRejectedStrongPair;
     std.debug.print("Overlap restarts independently, publishes the best archived payload, and compares against the best lower order\n", .{});
 }
 

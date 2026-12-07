@@ -26,6 +26,12 @@ notes.
   Primary NCC minimum now raises that field visibly, instead of a hidden cutoff
   that could not be lowered and hid every primary on a blank entry.
   The Primary NCC minimum starts at the screen's default, 0.15.
+- Stop reason 14 `noise_gate` marks cells where the noise gate rejected a larger
+  model that lowered the SSE. Without an order-1 model, a larger model
+  must now pass the gate against the empty model. On the synthetic nickel cells
+  and the nickel example, published components are unchanged; only stop
+  reasons move to 14. The unused `unresolved_candidate_skipped` flag is gone,
+  and stop code 8 is listed as reserved (`selection_version` 3).
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 

@@ -320,10 +320,8 @@ class NativeDiscovery(unittest.TestCase):
             self.assertGreater(float(r['mixture_ncc'][0]), .98)
             self.assertGreater(float(r['improvement_over_best_single'][0]), .05)
 
-    def test_historical_skipped_phase_does_not_mark_flat_stop_unresolved(self):
-        # Native event summary: a flat/invalid phase was skipped, then a later
-        # phase fit exactly at order one. GPU probe exercises skip/continue;
-        # this API fixture verifies the final diagnostic interpretation.
+    def test_flat_stop_is_not_unresolved(self):
+        # An exact order-one fit that stops on a flat residual.
         def exact_fit_after_skip(_engine, _cells, n, k, _primary, components, _length, states, _state_length, progress, _progress_length):
             self.assertEqual((n,k), (1,2))
             components[0].phase = 1
@@ -332,7 +330,6 @@ class NativeDiscovery(unittest.TestCase):
             components[1].phase = -1
             states[0].sse = 0
             states[0].initial_sse = 1
-            states[0].flags = 16
             states[0].amplitude[:] = [1,0,0,0]
             states[0].single_sse[:] = [0,1,1,1]
             states[0].condition = 1
@@ -342,7 +339,6 @@ class NativeDiscovery(unittest.TestCase):
         with patch.object(self.s._lib, 'ze_overlap_cells', side_effect=native(exact_fit_after_skip, 1)) as mocked:
             r = self.s.overlap_cells([0])
         mocked.assert_called_once()
-        self.assertTrue(r['unresolved_candidate_skipped'][0])
         self.assertTrue(r['residual_flat'][0])
         self.assertFalse(r['addition_unresolved'][0])
         self.assertEqual(r['candidate_count'][0], 1)
@@ -424,7 +420,7 @@ class NativeDiscovery(unittest.TestCase):
                 for key in scalar_scores:self.assertTrue(np.isnan(result[key][index]),key)
                 for key in ('prepared_fractions','proposal_ncc','proposal_nmi','single_sse'):
                     self.assertTrue(np.isnan(result[key][index]).all(),key)
-                for key in ('objective_valid','conditioning_assessed','design_rank_reliable','residual_flat','attribution_unresolved','conditioned','unresolved_candidate_skipped'):
+                for key in ('objective_valid','conditioning_assessed','design_rank_reliable','residual_flat','attribution_unresolved','conditioned'):
                     self.assertFalse(result[key][index],key)
                 for key in ('candidate_count','fitted_count','retained_order','proposed_count','active_count','objective_order'):
                     self.assertEqual(result[key][index],0,key)
@@ -447,7 +443,6 @@ class NativeDiscovery(unittest.TestCase):
         result=self.s.overlap_cells([0,2],max_components=1,primary='stored')
         np.testing.assert_array_equal(result['phase'][:,0],original['phase'].reshape(-1)[[0,2]])
         np.testing.assert_array_equal(result['quaternions'][:,0],original['quaternions'].reshape(-1,4)[[0,2]])
-        self.assertFalse(result['unresolved_candidate_skipped'].any())
         np.testing.assert_array_equal(result['retained_order'],1)
         np.testing.assert_array_equal(result['proposed_count'],1)
 

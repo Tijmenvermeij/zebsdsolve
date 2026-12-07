@@ -36,7 +36,9 @@ def main(args):
         checks += [[sys.executable, t] for t in sorted((ROOT / "tests").glob("test_*.py")) if t.name not in ("test_api.py", "test_app.py")]
     if "--browser" in args:
         checks += [["node", t] for t in sorted(WEB_TESTS.glob("*-browser.mjs")) if t.name not in NEEDS_ACQUISITION]
-    env = {**os.environ, "ZEBSDSOLVE_TESTDATA": os.environ.get("ZEBSDSOLVE_TESTDATA", str(ROOT / "testdata"))}
+    # Test modules import the package from python/ and shared fixtures from tests/.
+    path = os.pathsep.join(filter(None, [str(ROOT / "python"), str(ROOT / "tests"), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "PYTHONPATH": path, "ZEBSDSOLVE_TESTDATA": os.environ.get("ZEBSDSOLVE_TESTDATA", str(ROOT / "testdata"))}
     failed = []
     for check in checks:
         name = " ".join(str(Path(c).relative_to(ROOT)) if Path(c).is_relative_to(ROOT) else str(c) for c in check)

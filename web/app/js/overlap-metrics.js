@@ -21,8 +21,8 @@ export const MAPS = Object.freeze({
   single_improvement:{...METRICS.improvement_over_best_single,field:"improvement_over_best_single"},
   residual:{...METRICS.sse,field:"sse"},
   condition:{...METRICS.relative_gram_condition,field:"relative_gram_condition"},
-  count:{label:"Active fit count",description:"Number of fitted amplitudes above 1e-6. This is a numerical activity count, not an accepted count of physical overlap components."},
-  proposals:{label:"Retained candidates",description:"Number of retained orientation proposals in discovery order. A retained candidate can later receive zero amplitude; stable component slots are preserved."},
+  count:{label:"Active fit count",description:"Strictly positive fitted support size after zero-coefficient compaction. This is a numerical activity count, not an accepted number of physical components. The exported fitted_count separately uses the legacy amplitude >1e-6 display convention."},
+  proposals:{label:"Retained candidates",description:"Number of orientations retained in the selected support after replacements and zero-coefficient compaction. Slots describe the final support; proposal identities and historical order are recorded in exported events."},
   status:{label:"Stop status",description:"Why component discovery stopped: requested limit, exhausted residual, no valid addition, or an unavailable/unresolved fit. Reaching the requested limit is not proof that all those components are physically present."},
 });
 export function weightMetricKey(run) {
@@ -42,8 +42,6 @@ export function passesFilter(run,cell,component,filter) {
   return Number.isFinite(v) && Number.isFinite(filter.cutoff) && (filter.operator==="max" ? v<=filter.cutoff : v>=filter.cutoff);
 }
 export function mapDescription(kind,component,run) {
-  if(kind==="count" && run?.metadata?.profile_version)return "Strictly positive fitted support size after zero-coefficient compaction. This is a numerical activity count, not an accepted number of physical components. The exported fitted_count separately uses the legacy amplitude >1e-6 display convention.";
-  if(kind==="proposals" && run?.metadata?.profile_version)return "Number of orientations retained in the selected support after replacements and zero-coefficient compaction. Slots describe the final support; proposal identities and historical order are recorded in exported events.";
   if(kind==="fraction")return METRICS[weightMetricKey(run)].description;
   const info=MAPS[kind];
   if(kind==="proposal_ncc") {
@@ -61,8 +59,7 @@ export function acceptsPrimary(results,cell,cutoff,seedValid) {
 export function acceptsFitComponent(run,cell,component) {
   if(!run?.completed?.[cell] || component<0 || component>=run.k)return false;
   const slot=cell*run.k+component, a=run.arrays;
-  const minActiveAmplitude = run.metadata?.profile_version ? 0 : 1e-6;
-  return a.phase?.values[slot]>=0 && a.amplitudes?.values[slot]>minActiveAmplitude && a.objective_valid?.values[cell]!==0;
+  return a.phase?.values[slot]>=0 && a.amplitudes?.values[slot]>0 && a.objective_valid?.values[cell]!==0;
 }
 /** Historical residual-source score, never joint mixture NCC or a moved primary. */
 export function acceptsResidual(run,cell,component,cutoff=0) {

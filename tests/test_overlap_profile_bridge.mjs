@@ -41,7 +41,7 @@ assert.throws(()=>solver.overlapCells([123],{polish:true,refitBlurGainAfterPolis
 const result=await solver.overlapCells([123],{polish:true,minResidualNcc:1});
 assert.equal(called,1);assert.equal(result.profile_version,3);assert.equal(result.stop_reason_name[0],'residual_screen');
 assert.equal(result.profile_events[0].cell,123);assert.equal(result.source_quaternions[0],1);assert.equal(result.residual_screen.confidence_calibrated,false);
-assert.equal(result.selection_version,2);assert.equal(result.trajectory_selection,'profiled_achieved_supports_v2');
+assert.equal(result.selection_version,3);assert.equal(result.trajectory_selection,'profiled_achieved_supports_v2');
 assert.equal(result.profile_events[0].flags&768,768);assert.deepEqual([...result.winner_rank],[0,-1]);
 console.log('Exact call layout, independent controls, source poses, trace, stops and frozen metadata passed');
 
