@@ -664,7 +664,7 @@ class Solver:
     def plane_points(self):
         """The source points the last `fit_plane` measured, a fit pattern each: a dict of
         arrays: cells, pc (n × 3: where each pattern's own fit put its source, in
-        pattern-centre coordinates), fit (n × 3: where the plane has it), ncc, used (whether
+        pattern-centre coordinates; NaN where it had no fit of its own), fit (n × 3: where the plane has it), ncc, used (whether
         it took part in the plane's fit)."""
         n = self._lib.ze_plane_points(self._e, None, 0)
         buf = (_n.PlanePoint * max(n, 1))()

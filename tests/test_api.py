@@ -400,7 +400,7 @@ def main():
                   and all(np.array_equal(level[k], previous[k]) for k in ("pattern_scores", "pattern_best", "pattern_ncc"))
                   for level, previous in zip(s.pc_levels(), before_levels))
           and all(np.array_equal(a, b) for a, b in zip(s.fit_patterns(), before_patterns))
-          and all(np.array_equal(s.plane_points()[k], v) for k, v in before_points.items()))
+          and all(np.array_equal(s.plane_points()[k], v, equal_nan=True) for k, v in before_points.items()))
     s.configure(pc_z_min=0.1)
     s.configure(plane_stride=2)
     s.set_geometry(pc=p["pc"], rot=(0, 0, 0))
