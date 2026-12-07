@@ -1521,17 +1521,18 @@ function drawMapOverlay() {
     const spacing = Math.sqrt((rows * cols) / Math.max(cells.length, 1));
     const dense = cells.length > 150;
     const rad = dense ? Math.min(2.3 * u, 0.29 * spacing) : 5 * u;
-    const red = "#ff474d", outline = "#160b0b";
-    for (const c of cells) {
+    const red = "#ff474d", green = "#7fbf6e", outline = "#160b0b";
+    cells.forEach((c, b) => {
       const marker = { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad };
-      if (st.fit) {
-        over.append(svg("circle", { ...marker, fill: red, stroke: outline, "stroke-width": dense ? Math.min(0.7 * u, rad / 2) : 1.5 * u }));
+      // (after a fit, its patterns filled green; those a plane fit left out, like the lattice before a fit, hollow red rings)
+      if (st.fit && (!st.fit.used || st.fit.used[b])) {
+        over.append(svg("circle", { ...marker, fill: green, stroke: outline, "stroke-width": dense ? Math.min(0.7 * u, rad / 2) : 1.5 * u }));
       } else {
         const ring = (stroke, width) => svg("circle", { ...marker, fill: "none", stroke, "stroke-width": width });
         const width = dense ? Math.min(u, rad / 2) : 2 * u;
         over.append(ring(outline, 2 * width), ring(red, width));
       }
-    }
+    });
   }
   if (st.cell >= 0) {
     const x = st.cell % cols, y = Math.floor(st.cell / cols);
@@ -1941,8 +1942,9 @@ function showPlaneSaid(rows) {
 /** A plane fit is done (by itself, or after the vote): its numbers, its points, and everything drawn from the
  *  geometry. `vote`: a line for the vote that came before it. */
 function afterPlane(r, vote = []) {
-  st.fit = st.ze.fitPatterns();
   st.plane = { r, pts: st.ze.planePoints() };
+  // (the plane's points are the fit patterns, in the same order)
+  st.fit = { ...st.ze.fitPatterns(), used: st.plane.pts.used };
   showKv($("fit-readout"), [...planeReadout(r, vote), ...againstTrueGeometry()]);
   done("geometry");
   selectDock("plane", "geometry");
