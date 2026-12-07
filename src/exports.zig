@@ -844,6 +844,10 @@ export fn ze_overlap_set_next_bandwidth(e: *Engine, bandwidth: u32) i32 {
 /// Native IPF colors for arbitrary fitted poses, exactly the stored-map key path.
 export fn ze_orientation_colors(e: *Engine, q: [*]const f32, phases: [*]const i32, n: usize, direction: u32, out: [*]u8, len: usize) i32 {
     if (direction > 2 or len != n * 4) return failed(e, "orientation_colors", error.BadLength);
+    // one key per phase, made when its first cell comes
+    const keys = e.gpa.alloc(?sym.Key, e.phases.items.len) catch |err| return failed(e, "orientation_colors", err);
+    defer e.gpa.free(keys);
+    @memset(keys, null);
     for (0..n) |i| {
         const px = out[4 * i ..][0..4];
         px.* = .{ 0, 0, 0, 0 };
@@ -856,9 +860,10 @@ export fn ze_orientation_colors(e: *Engine, q: [*]const f32, phases: [*]const i3
         if (!std.math.isFinite(norm) or @abs(norm - 1) > 0.01) return failed(e, "orientation_colors", error.BadQuaternion);
         var v: rot.Vec3 = .{ 0, 0, 0 };
         v[direction] = 1;
-        const key = e.ipfKeyOf(@intCast(phase));
+        const key = &keys[@intCast(phase)];
+        if (key.* == null) key.* = e.ipfKeyOf(@intCast(phase));
         const d = rot.normalize(rot.qapply(.{ quat[0], quat[1], quat[2], quat[3] }, v));
-        const c = key.color(e.phases.items[@intCast(phase)].master.setting.toStandard(d));
+        const c = key.*.?.color(e.phases.items[@intCast(phase)].master.setting.toStandard(d));
         for (0..3) |j| px[j] = @intFromFloat(@round(255 * std.math.clamp(c[j], 0, 1)));
         px[3] = 255;
     }
