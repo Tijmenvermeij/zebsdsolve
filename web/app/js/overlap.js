@@ -72,13 +72,15 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     fit_blur_gain: $("overlap-blur-gain").checked,
     orientation_polish: $("overlap-polish").checked,
     refit_blur_gain_after_polish: refitAfterPolish(),
-    min_residual_ncc: $("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null,
-    min_stage_improvement: stageThresholds(),
     residual_method: residualMethod(),
     residual_bandwidth: residualBandwidth(),
   });}catch{return `unavailable ${++contextFailures}`;}}; // never equal to another, so a failure reads as a change
   const fresh = () => !!run && run.context === context();
-  const pointContext = () => JSON.stringify([context(), primaryCutoff(), $("overlap-keep-n").value, $("overlap-limit").value]);
+  // The residual screen and stage gate, like the pool size and limit, only steer
+  // the next search: a completed run freezes them in its metadata, so editing
+  // them never makes it stale. A one-point test is redone with them.
+  const searchOptions = () => [$("overlap-screen").checked ? $("overlap-screen-value").valueAsNumber : null, stageThresholds()];
+  const pointContext = () => JSON.stringify([context(), primaryCutoff(), $("overlap-keep-n").value, $("overlap-limit").value, searchOptions()]);
   const testedPoint = cell => pointFit && pointFit.cell === cell && pointFit.context === pointContext() ? pointFit : null;
   const selected = () => $("overlap-component").value === "primary" ? -1 : Math.max(0, +$("overlap-component").value - 1);
   const mapSelect = i => $(i ? "overlap-map-2" : "overlap-map");
