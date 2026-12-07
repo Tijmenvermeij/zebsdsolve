@@ -607,6 +607,8 @@ try {
     clickPrimaryCell(row,col);
     await waitFor(()=>document.getElementById('pat-cell').textContent==='row '+row+', col '+col,'screened test cell selected');
     screen.checked=true;screen.dispatchEvent(new Event('change'));cutoff.value=String(threshold);cutoff.dispatchEvent(new Event('change'));
+    require(document.getElementById('overlap-primary-cutoff').valueAsNumber===threshold,'raising the residual screen must raise the primary minimum field');
+    const primaryField=document.getElementById('overlap-primary-cutoff');primaryField.value='0';primaryField.dispatchEvent(new Event('input'));
     polish.checked=true;polish.dispatchEvent(new Event('change'));
     document.getElementById('btn-overlap-run').click();
     await waitFor(()=>document.getElementById('app').dataset.busy==='0' && document.getElementById('overlap-readout').textContent.startsWith('Complete'),'V6 profile and screen');

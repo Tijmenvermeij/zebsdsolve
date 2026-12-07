@@ -20,8 +20,9 @@ notes.
   instead of 8–9 and reports no spurious crystal instead of 25–29, but finds 65 of
   the 76 crystals within 2° instead of 71–72: the weakest crystals in noisy cells
   now stop at the noise gate.
-- Minimum residual NCC screens only added components. It no longer raises the
-  Primary NCC minimum, which hid most primaries when it was raised.
+- Minimum residual NCC screens only added components. Raising it above the
+  Primary NCC minimum now raises that field visibly, instead of a hidden cutoff
+  that could not be lowered and hid every primary on a blank entry.
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 

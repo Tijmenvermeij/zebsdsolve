@@ -605,7 +605,8 @@ searches signed residuals in the unweighted prepared domain.
 primary NCC scores the whole pattern and the residual NCC scores one added
 crystal against what the earlier fit left, so the two are not on one scale:
 eligibility and the original primary map follow the **Primary NCC minimum**
-alone. The separate
+alone. Raising the residual screen above the primary minimum raises that field
+to the same value, which can then be lowered again by hand. The separate
 **Fit map NCC minimum** filters the residual-source and numbered fit maps.
 Exports retain all computed fits.
 
