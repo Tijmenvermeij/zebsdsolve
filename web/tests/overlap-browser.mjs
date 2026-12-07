@@ -601,7 +601,6 @@ try {
     clickPrimaryCell(row,col);
     await waitFor(()=>document.getElementById('pat-cell').textContent==='row '+row+', col '+col,'screened test cell selected');
     screen.checked=true;screen.dispatchEvent(new Event('change'));cutoff.value=String(threshold);cutoff.dispatchEvent(new Event('change'));
-    require(document.getElementById('overlap-primary-effective').textContent.includes(String(threshold)),'effective primary cutoff missing');
     polish.checked=true;polish.dispatchEvent(new Event('change'));
     document.getElementById('btn-overlap-run').click();
     await waitFor(()=>document.getElementById('app').dataset.busy==='0' && document.getElementById('overlap-readout').textContent.startsWith('Complete'),'V6 profile and screen');
@@ -609,7 +608,7 @@ try {
     require(fitted.elapsed_ms>=0 && !document.getElementById('overlap-elapsed').hidden,'completed elapsed time missing');
     const left=document.getElementById('overlap-map-component');left.value='primary';left.dispatchEvent(new Event('change'));
     require(document.getElementById('map').toDataURL()!==document.getElementById('overlap-map-canvas').toDataURL(),'screened residual must leave original primary visible');
-    require(fitted.metadata.primary_ncc_minimum===Math.fround(threshold) && fitted.metadata.requested_primary_ncc_minimum===0,'primary execution cutoff missing');
+    require(fitted.metadata.primary_ncc_minimum===0 && Math.abs(fitted.metadata.min_residual_ncc-threshold)<1e-6,'the residual screen must leave the primary cutoff alone');
     require(fitted.metadata.residual_bandwidth===primaryBandwidth+4 && fitted.metadata.settings.bandwidth===primaryBandwidth,
       'manual bandwidth must be distinct from the primary setting in the export');
     require(ze.settings.bandwidth===primaryBandwidth && ze.storedPrimaryValidity(fitted.cells[0],1)[0]===1,

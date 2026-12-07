@@ -601,11 +601,11 @@ Index can use scan noise weights for the primary search. Overlap fits and
 searches signed residuals in the unweighted prepared domain.
 
 
-With **Screen residual NCC** enabled, Overlap uses the higher of the primary
-NCC minimum and the residual screen as the effective primary minimum. This
-sets eligibility from the stored primary results and filters the original
-primary map. It does not change the primary indexer's search. The residual
-screen applies again at each proposed residual component. The separate
+**Screen residual NCC** applies only to each proposed residual component. The
+primary NCC scores the whole pattern and the residual NCC scores one added
+crystal against what the earlier fit left, so the two are not on one scale:
+eligibility and the original primary map follow the **Primary NCC minimum**
+alone. The separate
 **Fit map NCC minimum** filters the residual-source and numbered fit maps.
 Exports retain all computed fits.
 
