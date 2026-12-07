@@ -77,7 +77,7 @@ fn validate(@builtin(workgroup_id) w:vec3<u32>,@builtin(local_invocation_index) 
   }
   lo[lane]=l;hi[lane]=h;valid[lane]=ok;workgroupBarrier();
   for(var d=32u;d>0u;d>>=1u){if(lane<d){lo[lane]=min(lo[lane],lo[lane+d]);hi[lane]=max(hi[lane],hi[lane+d]);valid[lane]&=valid[lane+d];}workgroupBarrier();}
-  if(lane==0u){cells[ci(b,84u+j)]=select(0.0,1.0,valid[0]>0u && hi[0]-lo[0]>1e-6*max(max(abs(lo[0]),abs(hi[0])),1e-30));}workgroupBarrier();
+  if(lane==0u){cells[ci(b,84u+j)]=select(0.0,1.0,valid[0]>0u && hi[0]>lo[0]);}workgroupBarrier();
  }
 }
 @compute @workgroup_size(1)
