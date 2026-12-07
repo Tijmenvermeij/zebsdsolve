@@ -513,7 +513,11 @@ try {
     require(fitted.metadata.residual_bandwidth===ze.settings.bandwidth,'linked bandwidth not exported');
     require(fitted.metadata.fit_model==='contrast_gain_v1' && fitted.metadata.blur_gain===true,'fitted model provenance');
     require(fitted.metadata.keep_n===5 && fitted.metadata.candidate_method==='spherical' && fitted.metadata.candidate_seed_policy,'candidate search provenance');
-    require(fitted.arrays.winner_rank.stride===2 && fitted.arrays.winner_rank.values[0]===0,'primary candidate rank missing');
+    // A replacement round may swap the primary for a pool candidate that fits
+    // better on its own (this corner cell's primary explains 2.5 % of its energy).
+    const firstRank=fitted.arrays.winner_rank.values[0];
+    require(fitted.arrays.winner_rank.stride===2 && firstRank>=0 && firstRank<=5,'first candidate rank outside pool');
+    require(firstRank===0 || fitted.arrays.sse.values[0]===fitted.arrays.best_single_sse.values[0],'a replaced primary must be the best single fit');
     const secondaryRank=fitted.arrays.winner_rank.values[1];require(fitted.arrays.phase.values[1]<0 ? secondaryRank===-1 : secondaryRank>=1 && secondaryRank<=5,'residual candidate rank outside pool');
     require(fitted.metadata.contrast_basis_preparation?.source_dc_restored===false,'contrast preparation provenance missing');
     require(fitted.metadata.component_norm_definition && fitted.arrays.contrast_basis_weights.stride===2,'model-weight provenance missing');
