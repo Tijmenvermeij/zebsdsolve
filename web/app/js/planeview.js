@@ -227,11 +227,12 @@ export function createPlaneView() {
       ctx.fillText(v.toFixed(yt.dec), x0 - 4, y);
     }
     ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, w, h); ctx.clip();
-    // the points: faint where they took part, red where they were left out; those beyond the window on its edge
+    // the points: faint where they took part, red where they were left out (those with no fit of their own,
+    // NaN, not at all); those beyond the window on its edge
     const s = n > 3000 ? 1.4 : n > 600 ? 1.8 : 2.6;
     for (let pass = 0; pass < 2; pass++) {
       for (let b = 0; b < n; b++) {
-        if (!!pts.used[b] !== !!pass) continue;
+        if (!!pts.used[b] !== !!pass || Number.isNaN(ys[b])) continue;
         const y = ys[b];
         const out = y < lo || y > hi;
         ctx.fillStyle = !pass ? "rgba(212,97,95,.6)" : out ? "rgba(230,230,232,.55)" : "rgba(200,200,206,.28)";

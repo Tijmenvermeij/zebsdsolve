@@ -33,7 +33,8 @@ const NS = detector.NS;
 /// A source point the plane fit measured on one fit pattern.
 pub const PlanePoint = extern struct {
     cell: u64 = 0,
-    /// where that pattern's own fit put its source, in pattern-centre coordinates
+    /// where that pattern's own fit put its source, in pattern-centre coordinates (NaN where it
+    /// had none: its match not accepted, or no pull of its own in the joint fit)
     pc: [3]f64 = .{ 0, 0, 0 },
     /// where the fitted plane has it
     fit: [3]f64 = .{ 0, 0, 0 },
@@ -944,7 +945,7 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
     const n = fit.n;
     const sz = fit.sz;
     const aspect = sz[1] / sz[0];
-    var res: PlaneResult = .{ .start_pc = before.pc, .start_ncc = fit.ncc, .n_patterns = @intCast(fit.n_used) };
+    var res: PlaneResult = .{ .start_pc = before.pc, .start_ncc = fit.ncc, .n_patterns = @intCast(n) };
     const trust = s.plane_trust * sz[0];
     const pts = try a.alloc(plane_mod.Point, n);
     const R = e.calibration.rotation(&before);
@@ -1181,7 +1182,10 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
     for (pts, 0..) |pt, b| {
         // (one centre: where the geometry now puts the source, by the scan's steps)
         const pc = if (model == .centre) rot.add(rot.sub(Geometry.pcOf(R_before, fit.base[b], fit.sz[0], fit.sz[1]), before.pc), said.pc) else plane_mod.at(P, pt.row, pt.col);
-        const own: [3]f64 = .{ pt.y[0] / aspect, pt.y[1], pt.y[2] };
+        // (a pattern's own source: none where it had no fit of its own, its match not accepted
+        // or, in the joint fit, no pull of its own or dropped from the fit)
+        const measured = pt.used or (s.plane_method == .points and fit.use[b]);
+        const own: [3]f64 = if (measured) .{ pt.y[0] / aspect, pt.y[1], pt.y[2] } else @splat(std.math.nan(f64));
         try e.plane_points.append(gpa, .{ .cell = fit.cells[b], .pc = own, .fit = pc, .ncc = if (fit.use[b]) fit.keep[b].ncc else fit.seed_ncc[b], .used = @intFromBool(pt.used) });
         if (!pt.used) continue;
         used += 1;

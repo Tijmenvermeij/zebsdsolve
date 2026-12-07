@@ -1485,9 +1485,11 @@ function drawMapOverlay() {
     const rad = dense ? Math.min(1.8 * u, 0.25 * spacing) : 3.5 * u;
     const fill = st.fit ? "#7fbf6e" : dense ? "var(--bad)" : "none";
     const stroke = dense ? "none" : st.fit ? "#0a0a0b" : "var(--bad)";
-    for (const c of cells) {
-      over.append(svg("circle", { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad, fill, "fill-opacity": dense ? 0.75 : 1, stroke, "stroke-width": u }));
-    }
+    cells.forEach((c, b) => {
+      // (after a plane fit, the patterns it left out are hollow red rings)
+      const out = st.fit?.used && !st.fit.used[b];
+      over.append(svg("circle", { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad, fill: out ? "none" : fill, "fill-opacity": dense ? 0.75 : 1, stroke: out ? "var(--bad)" : stroke, "stroke-width": out ? 1.5 * u : u }));
+    });
   }
   if (st.cell >= 0) {
     const x = st.cell % cols, y = Math.floor(st.cell / cols);
@@ -1888,8 +1890,9 @@ function showPlaneSaid(rows) {
 /** A plane fit is done (by itself, or after the vote): its numbers, its points, and everything drawn from the
  *  geometry. `vote`: a line for the vote that came before it. */
 function afterPlane(r, vote = []) {
-  st.fit = st.ze.fitPatterns();
   st.plane = { r, pts: st.ze.planePoints() };
+  // (the plane's points are the fit patterns, in the same order)
+  st.fit = { ...st.ze.fitPatterns(), used: st.plane.pts.used };
   showKv($("fit-readout"), [...planeReadout(r, vote), ...againstTrueGeometry()]);
   done("geometry");
   selectDock("plane", "geometry");
