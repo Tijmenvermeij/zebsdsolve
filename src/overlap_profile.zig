@@ -375,8 +375,10 @@ pub const Competition = struct {
         return true;
     }
 
+    /// A joint fit that repeats a crystal is a boundary: it may neither steer the
+    /// search nor stand for its order at a stage gate.
     pub fn offerJoint(self: *Competition, baseline_sse: f32, s: Support, event_idx: usize) bool {
-        if (!s.positive()) return false;
+        if (!s.positive() or !s.distinct()) return false;
         if (self.stage_reference_sse == null) self.archive.remember(s, event_idx, false);
         if ((self.stage_reference_sse != null or improves(s.state.sse, baseline_sse, s.state.initial_sse)) and
             (!self.joint.positive() or if (self.stage_reference_sse != null) s.state.sse < self.joint.state.sse else improves(s.state.sse, self.joint.state.sse, s.state.initial_sse)))
@@ -545,8 +547,9 @@ const Work = struct {
         }
         if (changed and !try self.fitRefinedSupport(&result)) result = seed;
         if (work.isolated.id != 0) try self.refitIsolated(&result, work);
-        // Keep the refinement only where it fits the measured pattern at least as well.
-        return if (improves(seed.state.sse, result.state.sse, seed.state.initial_sse)) seed else result;
+        // Keep the refinement unless the seed fits the measured pattern better, or
+        // polishing moved two members onto one crystal.
+        return if (!result.distinct() or improves(seed.state.sse, result.state.sse, seed.state.initial_sse)) seed else result;
     }
 
     fn fitRefinedSupport(self: *Work, support: *Support) !bool {

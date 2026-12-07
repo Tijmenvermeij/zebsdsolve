@@ -54,6 +54,7 @@ pub fn main(init: std.process.Init) !void {
     try checkProfileRawCache(&g);
     try checkProfileSupersededJointEvidence();
     try checkOverlapStageComparison();
+    try checkProfileGateAndDistinctMembers();
 }
 
 /// Exact independent score/index oracle, including chunk and lane boundaries,
@@ -416,6 +417,32 @@ fn checkOverlapStageComparison() !void {
     if (equality.gateJoint(0.125, &events) or allowed.best(null, 0).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
         return error.StageThresholdEqualityNotAccepted;
     std.debug.print("Overlap gate uses normalized original energy and the stronger lower comparator; equality passes\n", .{});
+}
+
+fn checkProfileGateAndDistinctMembers() !void {
+    const profile = ze.engine.overlap_profile;
+    const Support = @FieldType(profile.Outcome, "support");
+    const single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.5, .amplitude = .{ 1, 0, 0, 0 } } };
+    var pair: Support = .{ .k = 2, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.45, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+    var archive: profile.Archive = .{};
+    var round: profile.Competition = .{ .lower = single, .archive = &archive };
+    if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileGateSupportUnassessed;
+    // share 0.2: the pair must reach 0.5 * 0.8 = 0.4.
+    if (archive.best(null, 0.2).?.event != 1) return error.ProfileGateAdmittedSmallImprovement;
+    if (archive.best(null, 0).?.event != 2) return error.ProfileGateWithoutShareLostPair;
+    pair.state.sse = 0.35;
+    if (!round.offerJoint(1, pair, 3) or archive.best(null, 0.2).?.event != 3) return error.ProfileGateRejectedLargeImprovement;
+
+    // Two members of one phase at one pose are one crystal: the joint fit is a
+    // boundary that neither enters the archive nor steers the search.
+    var twin = pair;
+    twin.members[1] = twin.members[0];
+    twin.state.sse = 0.1;
+    var fresh: profile.Archive = .{};
+    var guarded: profile.Competition = .{ .lower = single, .archive = &fresh };
+    if (guarded.offerJoint(1, twin, 4) or guarded.selection() != null) return error.ProfileRepeatedCrystalSteeredSearch;
+    if (fresh.best(null, 0) != null) return error.ProfileRepeatedCrystalArchived;
+    std.debug.print("Overlap gate needs a noise-sized share per component; a repeated crystal never enters a model\n", .{});
 }
 
 /// Members of different phases: an archived support never repeats a crystal.
