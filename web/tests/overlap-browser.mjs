@@ -172,6 +172,9 @@ try {
     // Keep the existing unscreened/no-gain fixture for map and cancellation checks.
     blur.checked=false;blur.dispatchEvent(new Event('change'));
     screen.checked=false;screen.dispatchEvent(new Event('change'));
+    const primaryDefault=document.getElementById('overlap-primary-cutoff');
+    require(primaryDefault.value===document.getElementById('overlap-screen-value').value,'primary minimum must start at the residual screen default');
+    primaryDefault.value='0';primaryDefault.dispatchEvent(new Event('input'));
     require(document.getElementById('overlap-map-component').value==='primary' && document.getElementById('overlap-map-component-2').value==='residual','default components');
     require(JSON.stringify(Array.from(ze.storedPrimaryValidity(0,5)))==='[1,1,1,1,0]','ROI-only change preserved native seed provenance');
     let invalidSeedRange;

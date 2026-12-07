@@ -25,6 +25,7 @@ notes.
 - Minimum residual NCC screens only added components. Raising it above the
   Primary NCC minimum now raises that field visibly, instead of a hidden cutoff
   that could not be lowered and hid every primary on a blank entry.
+  The Primary NCC minimum starts at the screen's default, 0.15.
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 
