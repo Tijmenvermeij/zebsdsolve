@@ -46,23 +46,14 @@ const nuisance=overlapBlurGainMetadata(true,theta);
 assert.equal(nuisance.model,'shared_blur_gain_prepared_projection_nnls');
 assert.equal(nuisance.blur_gain,true);assert.deepEqual([...nuisance.blur_gain_theta],[...theta]);
 theta[0]=5;assert.notEqual(nuisance.blur_gain_theta[0],5);
-assert.equal(nuisance.blur_gain_optimizer.max_evaluations,92);
+assert.equal(nuisance.blur_gain_optimizer.max_evaluations,104);
 assert.equal(nuisance.blur_gain_optimizer.best_single,'independently_optimized_per_discovered_pose');
 assert.equal(nuisance.blur_gain_parameter_names.length,7);
 assert.deepEqual(overlapBlurGainMetadata(false,null),{blur_gain:false});
-assert.equal(nuisance.blur_gain_optimizer.version,1);
-assert.equal(nuisance.blur_gain_optimizer.singleton_max_evaluations,88);
-assert.ok(!('log_rho_polish_steps' in nuisance.blur_gain_optimizer));
-assert.ok(!('joint_singleton_seeds' in nuisance.blur_gain_optimizer));
-for(const version of [1,2]) {
-  const metadata=overlapBlurGainMetadata(true,theta,{ze_overlap_optimizer_version:()=>version}).blur_gain_optimizer;
-  assert.equal(metadata.version,version);
-  assert.equal(metadata.max_evaluations,version===2?104:92);
-  assert.equal(metadata.singleton_max_evaluations,version===2?96:88);
-  assert.equal('log_rho_polish_steps' in metadata,version===2);
-  assert.equal('joint_singleton_seeds' in metadata,version===2);
-}
-assert.throws(()=>overlapBlurGainMetadata(true,theta,{ze_overlap_optimizer_version:()=>3}),/unsupported overlap optimizer metadata version 3/);
+assert.equal(nuisance.blur_gain_optimizer.version,2);
+assert.equal(nuisance.blur_gain_optimizer.singleton_max_evaluations,96);
+assert.deepEqual(nuisance.blur_gain_optimizer.log_rho_polish_steps,[.04375,.021875,.0109375,.00546875]);
+assert.equal(nuisance.blur_gain_optimizer.joint_singleton_seeds,'coarse_snapshot_then_polished_after_coordinates');
 console.log('overlap blur/gain metadata: explicit opt-in, copied theta, bounds and optimizer interpretation passed');
 
 const noCompositeRecords=records.slice(0,k*32),noCompositeView=new DataView(noCompositeRecords.buffer);

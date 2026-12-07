@@ -217,15 +217,13 @@ _SIGS = {
     "ze_index_step": ([P], I64),
     "ze_index_status": ([P, ctypes.POINTER(IndexStatus)], None),
     "ze_sweep": ([P, U32, u32p], None),
-    "ze_overlap_cells": ([P, u64p, SZ, U32, ctypes.POINTER(OverlapComponent), SZ, ctypes.POINTER(OverlapState), SZ], I32),
-    "ze_overlap_cells_v2": ([P,u64p,SZ,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ],I32),
     "ze_overlap_phase_moments": ([P,f64p,SZ],I32),
-    "ze_overlap_cells_v3": ([P,u64p,SZ,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ,f32p,SZ],I32),
-    "ze_overlap_inspect_v3": ([P,U64,ctypes.POINTER(OverlapComponent),SZ,U32,f32p,SZ,f32p,SZ],I32),
-    "ze_overlap_fit_v3": ([P,f32p,f32p,U32,U32,U32,U32,f32p,f32p,ctypes.POINTER(OverlapState),f32p,f32p],I32),
-    "ze_overlap_inspect": ([P,U64,ctypes.POINTER(OverlapComponent),SZ,U32,f32p,SZ],I32),
+    "ze_overlap_set_next_method": ([P,U32], I32),
+    "ze_overlap_profile_trace_capacity": ([P,SZ,U32,U32],SZ),
+    "ze_overlap_cells": ([P,u64p,SZ,U32,U32,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ,f32p,SZ,f32p,SZ,i32p,SZ,ctypes.POINTER(OverlapProfileOptions),f32p,SZ,ctypes.POINTER(OverlapProfileEvent),SZ,ctypes.POINTER(SZ)],I32),
+    "ze_overlap_inspect": ([P,U64,ctypes.POINTER(OverlapComponent),SZ,U32,f32p,SZ,f32p,SZ],I32),
+    "ze_overlap_fit": ([P,f32p,f32p,U32,U32,U32,U32,f32p,f32p,ctypes.POINTER(OverlapState),f32p,SZ,f32p,SZ,U32,f32p,SZ],I32),
     "ze_orientation_colors": ([P,f32p,i32p,SZ,U32,u8p,SZ],I32),
-    "ze_overlap_fit": ([P, f32p, f32p, U32, U32, U32, U32, f32p, f32p, ctypes.POINTER(OverlapState)], I32),
     "ze_index_cells": ([P, u64p, SZ, f32p, SZ], I32),
     "ze_index_cells_by": ([P, u64p, SZ, U32, U32, U32, f32p, SZ], I32),
     "ze_cell_under": ([P, ctypes.c_uint64, ctypes.POINTER(Geometry), U32, U32, f32p, SZ, f32p, SZ], I32),
@@ -251,21 +249,9 @@ _SIGS = {
 }
 
 
-# Optional capability exports preserve loading older libraries with the V3 ABI.
+# Optional capability exports preserve loading older libraries.
 _OPTIONAL_SIGS = {
-    "ze_overlap_optimizer_version": ([], U32),
-    "ze_overlap_profile_version": ([], U32),
-    "ze_overlap_stage_gate_version": ([], U32),
-    "ze_overlap_set_next_method": ([P,U32], I32),
-    "ze_overlap_profile_selection_version": ([], U32),
     "ze_oxford_detector_attitude_version": ([P], U32),
-    "ze_overlap_profile_trace_capacity": ([P,SZ,U32,U32],SZ),
-    "ze_overlap_cells_v6": ([P,u64p,SZ,U32,U32,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ,f32p,SZ,f32p,SZ,i32p,SZ,ctypes.POINTER(OverlapProfileOptions),f32p,SZ,ctypes.POINTER(OverlapProfileEvent),SZ,ctypes.POINTER(SZ)],I32),
-    "ze_overlap_trajectory_version": ([], U32),
-    "ze_overlap_cells_v4": ([P,u64p,SZ,U32,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ,f32p,SZ,f32p,SZ],I32),
-    "ze_overlap_cells_v5": ([P,u64p,SZ,U32,U32,U32,U32,ctypes.POINTER(OverlapComponent),SZ,ctypes.POINTER(OverlapState),SZ,ctypes.POINTER(OverlapProgress),SZ,f32p,SZ,f32p,SZ,i32p,SZ],I32),
-    "ze_overlap_inspect_v4": ([P,U64,ctypes.POINTER(OverlapComponent),SZ,U32,f32p,SZ,f32p,SZ],I32),
-    "ze_overlap_fit_v4": ([P,f32p,f32p,U32,U32,U32,U32,f32p,f32p,ctypes.POINTER(OverlapState),f32p,SZ,f32p,SZ,U32,f32p,SZ],I32),
 }
 
 

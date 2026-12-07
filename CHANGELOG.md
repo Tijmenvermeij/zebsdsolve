@@ -11,6 +11,11 @@ notes.
 
 ### Overlap indexing
 
+- Keep one overlap model: `ze_overlap_cells`, `ze_overlap_inspect` and `ze_overlap_fit`
+  replace the v1–v6 entry points and their version queries. The source-DC gain
+  (`gain_domain` / `gainDomain`) and the greedy V4/V5 discovery are gone; every
+  request runs the model competition, with or without polishing and screening.
+
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 
 - Correct the Oxford detector Euler-to-ray conversion and effective-camera

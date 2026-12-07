@@ -1,5 +1,6 @@
 """Overlap-private V5 candidate pools; scalar tests do not convert orientations."""
 from pathlib import Path
+import ctypes
 import subprocess
 import unittest
 import threading
@@ -119,8 +120,6 @@ class KeepNProduction(unittest.TestCase):
         for invalid in (0, 9, True, 1.5):
             with self.assertRaisesRegex(ValueError, 'keep_n'):
                 self.s.overlap_cells([1], keep_n=invalid)
-        with self.assertRaisesRegex(ValueError, 'contrast'):
-            self.s.overlap_cells([1], keep_n=2, gain_domain='source_dc')
         self.s.configure(method='pca')
         with self.assertRaisesRegex(ValueError, 'PCA'):
             self.s.overlap_cells([1], keep_n=2)
@@ -158,23 +157,7 @@ class KeepNProduction(unittest.TestCase):
         again = self.s.overlap_cells([1], primary='stored', keep_n=2)
         self.assertGreater(int(again['retained_order'][0]), 0)
 
-    def test_old_runtime_guard_only_applies_to_residual_pools(self):
-        native = self.s._lib
-        class OldRuntime:
-            def __getattr__(self, name):
-                if name == 'ze_overlap_cells_v5':
-                    raise AttributeError(name)
-                return getattr(native, name)
-        self.s._lib = OldRuntime()
-        try:
-            with self.assertRaisesRegex(Error, 'native V5'):
-                self.s.overlap_cells([1], keep_n=5)
-            self.assertEqual(int(self.s.overlap_cells([1], max_components=1, keep_n=8)['winner_rank'][0, 0]), 0)
-            self.assertEqual(self.s.overlap_cells([1], keep_n=1)['keep_n'], 1)
-        finally:
-            self.s._lib = native
-
-    def test_native_v5_rejects_bad_flags_and_lengths(self):
+    def test_native_rejects_bad_flags_and_lengths(self):
         from zebsdsolve import _native as nt
         n = 1
         cells = np.array([1], np.uint64)
@@ -184,26 +167,19 @@ class KeepNProduction(unittest.TestCase):
         theta = np.empty((1, 7), np.float32)
         norms = np.empty((1, 2), np.float32)
         ranks = np.empty((1, 2), np.int32)
+        source = np.empty((1, 2, 4), np.float32)
+        options = nt.OverlapProfileOptions(16, 0, 1, 0)
+        capacity = self.s._lib.ze_overlap_profile_trace_capacity(self.s._e, n, 2, 5)
+        events = (nt.OverlapProfileEvent * capacity)()
+        count = nt.SZ()
         args = [self.s._e, cells.ctypes.data_as(nt.u64p), n, 2, 0, 1, 5,
                 out, 2, states, 1, progress, 1, theta.ctypes.data_as(nt.f32p), 1,
-                norms.ctypes.data_as(nt.f32p), 2, ranks.ctypes.data_as(nt.i32p), 2]
-        # Direct C V5 keep_n=1 must reproduce V4, independently of the wrapper's
-        # intentional default-V4 dispatch.
-        args[6] = 1
-        self.assertEqual(self.s._lib.ze_overlap_cells_v5(*args), 0, self.s._error())
-        expected = (bytes(out), bytes(states), bytes(progress), theta.copy(), norms.copy())
-        v4 = args[:6] + args[7:17]
-        self.assertEqual(self.s._lib.ze_overlap_cells_v4(*v4), 0, self.s._error())
-        self.assertEqual(bytes(out), expected[0])
-        self.assertEqual(bytes(states), expected[1])
-        self.assertEqual(bytes(progress), expected[2])
-        np.testing.assert_array_equal(theta, expected[3])
-        np.testing.assert_array_equal(norms, expected[4])
-        np.testing.assert_array_equal(ranks, [[0, 1]])
-        args[6] = 5
+                norms.ctypes.data_as(nt.f32p), 2, ranks.ctypes.data_as(nt.i32p), 2,
+                ctypes.byref(options), source.ctypes.data_as(nt.f32p), 2, events, capacity, ctypes.byref(count)]
+        self.assertEqual(self.s._lib.ze_overlap_cells(*args), 0, self.s._error())
         for index, value in ((3, 0), (4, 2), (5, 2), (6, 0), (6, 9), (8, 1), (18, 1)):
             bad = args.copy(); bad[index] = value
-            self.assertLess(self.s._lib.ze_overlap_cells_v5(*bad), 0)
+            self.assertLess(self.s._lib.ze_overlap_cells(*bad), 0)
             self.s._error()
 
 

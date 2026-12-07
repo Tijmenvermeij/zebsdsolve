@@ -43,6 +43,17 @@ def oracle(y, templates):
     return coeff, y - a @ coeff, best
 
 
+
+def native(fit, norm):
+    """A stand-in for ze_overlap_cells from a fit of the components, states and progress."""
+    def call(engine,cells,n,k,primary,_optimize,_keep,components,length,states,state_length,progress,progress_length,theta,_theta_length,norms,_norms_length,*_rest):
+        result = fit(engine,cells,n,k,primary,components,length,states,state_length,progress,progress_length)
+        for b in range(n):
+            for j,value in enumerate([0,0,1,1,1,0,0]):theta[b*7+j]=value
+        for j in range(n*k):norms[j]=norm if components[j].phase >= 0 else float('nan')
+        return result
+    return call
+
 class FixedProjectionFit(unittest.TestCase):
     def setUp(self):
         self.s = Solver()
@@ -328,26 +339,15 @@ class NativeDiscovery(unittest.TestCase):
             states[0].best_single_sse = 0
             progress[0].retained_order=1;progress[0].active_count=1;progress[0].proposed_count=1;progress[0].stop_reason=2
             return 0
-        for domain, entry in [('source_dc', 'ze_overlap_cells_v2'), ('contrast', 'ze_overlap_cells_v4')]:
-            with self.subTest(gain_domain=domain):
-                def native_fit(*args):
-                    if domain == 'source_dc':
-                        return exact_fit_after_skip(*args)
-                    engine,cells,n,k,primary,_optimize,components,length,states,state_length,progress,progress_length,theta,_theta_length,norms,_norms_length = args
-                    result = exact_fit_after_skip(engine,cells,n,k,primary,components,length,states,state_length,progress,progress_length)
-                    for b in range(n):
-                        for j,value in enumerate([0,0,1,1,1,0,0]):theta[b*7+j]=value
-                    for j in range(n*k):norms[j]=1 if components[j].phase >= 0 else float('nan')
-                    return result
-                with patch.object(self.s._lib, entry, side_effect=native_fit) as mocked:
-                    r = self.s.overlap_cells([0], gain_domain=domain)
-                mocked.assert_called_once()
-                self.assertTrue(r['unresolved_candidate_skipped'][0])
-                self.assertTrue(r['residual_flat'][0])
-                self.assertFalse(r['addition_unresolved'][0])
-                self.assertEqual(r['candidate_count'][0], 1)
-                self.assertNotEqual(r['solve_status'][0], 'unresolved_addition')
-                self.assertTrue(r['objective_valid'][0])
+        with patch.object(self.s._lib, 'ze_overlap_cells', side_effect=native(exact_fit_after_skip, 1)) as mocked:
+            r = self.s.overlap_cells([0])
+        mocked.assert_called_once()
+        self.assertTrue(r['unresolved_candidate_skipped'][0])
+        self.assertTrue(r['residual_flat'][0])
+        self.assertFalse(r['addition_unresolved'][0])
+        self.assertEqual(r['candidate_count'][0], 1)
+        self.assertNotEqual(r['solve_status'][0], 'unresolved_addition')
+        self.assertTrue(r['objective_valid'][0])
 
     def test_zero_order_unavailable_status_names_reason(self):
         for reason in (3,5):
@@ -356,23 +356,14 @@ class NativeDiscovery(unittest.TestCase):
                 states[0].sse=1;states[0].initial_sse=1;states[0].condition=1;states[0].best_single_sse=1
                 progress[0].stop_reason=reason;progress[0].proposed_count=1
                 return 0
-            for domain,entry in [('source_dc','ze_overlap_cells_v2'),('contrast','ze_overlap_cells_v4')]:
-                with self.subTest(reason=reason,gain_domain=domain):
-                    def native_fit(*args):
-                        if domain == 'source_dc':return no_design(*args)
-                        engine,cells,n,k,primary,_optimize,components,length,states,state_length,progress,progress_length,theta,_theta_length,norms,_norms_length=args
-                        result=no_design(engine,cells,n,k,primary,components,length,states,state_length,progress,progress_length)
-                        for b in range(n):
-                            for j,value in enumerate([0,0,1,1,1,0,0]):theta[b*7+j]=value
-                        for j in range(n*k):norms[j]=float('nan')
-                        return result
-                    with patch.object(self.s._lib,entry,side_effect=native_fit) as mocked:
-                        result=self.s.overlap_cells([0],gain_domain=domain)
-                    mocked.assert_called_once()
-                    self.assertFalse(result['objective_valid'][0])
-                    self.assertTrue(np.isnan(result['sse'][0]))
-                    self.assertEqual(result['solve_status'][0],result['stop_reason_name'][0])
-                    self.assertNotEqual(result['solve_status'][0],'solved')
+            with self.subTest(reason=reason):
+                with patch.object(self.s._lib,'ze_overlap_cells',side_effect=native(no_design,float('nan'))) as mocked:
+                    result=self.s.overlap_cells([0])
+                mocked.assert_called_once()
+                self.assertFalse(result['objective_valid'][0])
+                self.assertTrue(np.isnan(result['sse'][0]))
+                self.assertEqual(result['solve_status'][0],result['stop_reason_name'][0])
+                self.assertNotEqual(result['solve_status'][0],'solved')
 
     def test_masked_nonzero_constant_has_no_components(self):
         self.s.configure(mask=True)

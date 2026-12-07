@@ -1,4 +1,4 @@
-"""Reviewed V4 regressions: exact transfer consistency, robust mask anchors and KKT."""
+"""Contrast-gain regressions: exact transfer consistency, robust mask anchors and KKT."""
 from pathlib import Path
 import sys
 import unittest
@@ -15,7 +15,7 @@ class ContrastRepair(unittest.TestCase):
         self.s=Solver();self.addCleanup(self.s.close)
 
     def fit(self,y,a,enabled=False,mask=None):
-        return self.s.fit_overlap_projections(np.asarray(y)[None],np.asarray(a)[:,None],blur_gain=enabled,mask=mask,gain_domain='contrast')
+        return self.s.fit_overlap_projections(np.asarray(y)[None],np.asarray(a)[:,None],blur_gain=enabled,mask=mask)
 
     def test_source_and_target_pedestals_independently_off_and_on(self):
         grid=np.arange(23*29).reshape(23,29)

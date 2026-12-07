@@ -5,7 +5,7 @@ const shaders = @import("shaders");
 pub const capacity = 4;
 /// ABI: 16 f32, matching WGSL State. Flags: 1 ill-conditioned, 2 flat target,
 /// 4 full-Gram spectral condition unassessed, 8 unresolved attribution (NaN
-/// joint outputs), 16 unresolved discovery candidate skipped (prior fit retained).
+/// joint outputs).
 pub const State = extern struct {
     sse: f32 = 0,
     initial_sse: f32 = 0,
@@ -18,7 +18,7 @@ pub const State = extern struct {
     best_single_sse: f32 = 0,
     trial_sse: f32 = 0,
 };
-/// V2 per-cell controller state; old 64-byte State ABI is unchanged.
+/// Per-cell controller state.
 pub const Progress = extern struct {
     retained_order: u32 = 0,
     proposed_count: u32 = 0,
@@ -44,7 +44,7 @@ const Params = extern struct {
     mode: u32 = 0,
     grid_x: u32 = 1,
     width: u32 = 1,
-    pad1: u32 = 0,
+    pad: u32 = 0,
     mask: [4]f32 = @splat(0),
 };
 pub const Fit = struct {
@@ -53,7 +53,6 @@ pub const Fit = struct {
     px: u32,
     width: u32,
     mask: [3]f32,
-    contrast: bool = false,
     original: gpu.Buf = .{},
     bank: gpu.Buf = .{},
     state: gpu.Buf = .{},
@@ -84,7 +83,7 @@ pub const Fit = struct {
     /// Reuse this allocation for another batch of n prepared target rows.
     pub fn resetTarget(self: *Fit, target: gpu.Buf) void {
         if (target.id != self.original.id) self.g.copy(target, 0, self.original, 0, @as(u64, self.n) * self.px * 4);
-        self.run("initialize", .{ .n = self.n, .px = self.px }, target, target);
+        self.run("initialize", .{ .n = self.n, .px = self.px }, target);
     }
     pub fn deinit(self: *Fit) void {
         self.g.release(&self.original);
@@ -92,10 +91,9 @@ pub const Fit = struct {
         self.g.release(&self.state);
         self.g.release(&self.progress);
     }
-    fn run(self: *Fit, comptime entry: []const u8, params: Params, proposed: gpu.Buf, out: gpu.Buf) void {
+    fn run(self: *Fit, comptime entry: []const u8, params: Params, out: gpu.Buf) void {
         var p = params;
         p.width = self.width;
-        if (comptime std.mem.eql(u8, entry, "fit_nuisance")) p.pad1 = @intFromBool(self.contrast);
         p.mask = .{ self.mask[0], self.mask[1], self.mask[2], 0 };
         const grid = gpu.Gpu.flat(self.n);
         p.grid_x = grid[0];
@@ -104,40 +102,22 @@ pub const Fit = struct {
         const u = self.g.uniform(0, std.mem.asBytes(&p));
         if (comptime std.mem.eql(u8, entry, "initialize")) {
             self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.original.at(1), self.state.at(4), self.progress.at(6) });
-        } else if (comptime std.mem.eql(u8, entry, "begin_step")) {
-            self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.state.at(4), self.progress.at(6) });
-        } else if (comptime std.mem.eql(u8, entry, "fit") or std.mem.eql(u8, entry, "fit_nuisance")) {
-            self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.original.at(1), self.bank.at(2), proposed.at(3), self.state.at(4), self.progress.at(6) });
+        } else if (comptime std.mem.eql(u8, entry, "fit_nuisance")) {
+            self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.original.at(1), self.bank.at(2), self.state.at(4) });
         } else {
-            self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.original.at(1), self.bank.at(2), self.state.at(4), out.at(5), self.progress.at(6) });
+            self.g.dispatch(pipe, grid[0], grid[1], 1, &.{ u, self.original.at(1), self.bank.at(2), self.state.at(4), out.at(5) });
         }
-    }
-    pub fn begin(self: *Fit) void {
-        self.run("begin_step", .{ .n = self.n, .px = self.px }, self.original, self.original);
-    }
-    pub fn beginManaged(self: *Fit) void {
-        self.run("begin_step", .{ .n = self.n, .px = self.px, .mode = 1 }, self.original, self.original);
-    }
-    pub fn candidateManaged(self: *Fit, patterns: gpu.Buf, phase: u32, seed: bool) void {
-        self.run("fit", .{ .n = self.n, .px = self.px, .phase = phase, .mode = if (seed) 4 else 2 }, patterns, self.original);
     }
     pub fn readProgress(self: *Fit, out: []Progress) void {
         self.g.read(self.progress, 0, std.mem.sliceAsBytes(out));
     }
-    pub fn writeProgress(self: *Fit, values: []const Progress) void {
-        self.g.writeSlice(self.progress, 0, Progress, values);
-    }
-    pub fn candidate(self: *Fit, patterns: gpu.Buf, k: u32, phase: u32) void {
-        self.run("fit", .{ .n = self.n, .px = self.px, .k = k, .phase = phase }, patterns, self.original);
-    }
     pub fn nuisanceTrial(self: *Fit, singleton: bool, k: u32) void {
-        self.run("fit_nuisance", .{ .n = self.n, .px = self.px, .mode = if (singleton) 7 else 6, .k = k }, self.original, self.original);
-    }
-    pub fn fixed(self: *Fit, k: u32) void {
-        self.run("fit", .{ .n = self.n, .px = self.px, .k = k, .mode = 1 }, self.original, self.original);
+        std.debug.assert(k > 0);
+        self.run("fit_nuisance", .{ .n = self.n, .px = self.px, .mode = if (singleton) 7 else 6, .k = k }, self.original);
     }
     pub fn residual(self: *Fit, k: u32, out: gpu.Buf, normalized: bool) void {
-        self.run("make_residual", .{ .n = self.n, .px = self.px, .k = k, .mode = @intFromBool(normalized) }, self.original, out);
+        std.debug.assert(k > 0);
+        self.run("make_residual", .{ .n = self.n, .px = self.px, .k = k, .mode = @intFromBool(normalized) }, out);
     }
     pub fn read(self: *Fit, out: []State) void {
         self.g.read(self.state, 0, std.mem.sliceAsBytes(out));

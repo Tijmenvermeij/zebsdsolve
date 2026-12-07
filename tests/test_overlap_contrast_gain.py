@@ -1,4 +1,4 @@
-"""V4 image-domain oracles. Native projection geometry and frames stay unchanged."""
+"""Contrast-gain image-domain oracles. Native projection geometry and frames stay unchanged."""
 from pathlib import Path
 import sys
 import unittest
@@ -62,7 +62,7 @@ class ContrastGainFit(unittest.TestCase):
                     weights=np.linspace(.8,.2,k);weights/=weights.sum()
                     # Mix unnormalized contrast fields, retaining their unequal norms.
                     y=np.einsum('k,khw->hw',weights,contrast_transform(a,truth,mask))
-                    r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True,gain_domain='contrast',mask=mask)
+                    r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True,mask=mask)
                     self.assertLess(float(r['sse'][0]),1e-9)
                     np.testing.assert_allclose(r['contrast_basis_weights'][0],weights,atol=2e-6)
                     self.check_oracle(r,y,a,mask)
@@ -76,7 +76,7 @@ class ContrastGainFit(unittest.TestCase):
         a=rng.normal(size=(2,21,27))*np.array([1,3])[:,None,None]
         weights=np.array([.7,.3]);truth=[0,.25,1,1,1,0,0]
         y=np.einsum('k,khw->hw',weights,contrast_transform(a,truth))
-        fit=lambda aa:self.s.fit_overlap_projections(y[None],aa[:,None],blur_gain=True,gain_domain='contrast')
+        fit=lambda aa:self.s.fit_overlap_projections(y[None],aa[:,None],blur_gain=True)
         base=fit(a);offset=fit(a+np.array([12,-9])[:,None,None])
         np.testing.assert_allclose(offset['amplitudes'],base['amplitudes'],atol=2e-6)
         np.testing.assert_allclose(offset['component_norms'],base['component_norms'],rtol=2e-6)
@@ -93,7 +93,7 @@ class ContrastGainFit(unittest.TestCase):
         a=rng.integers(-3,4,size=(2,17,19)).astype(np.float32)
         for sigma in (0,1.5):
             y=np.einsum('k,khw->hw',[.7,.3],contrast_transform(a,[sigma,.25,1,1,1,0,0]))
-            fit=lambda aa:self.s.fit_overlap_projections(y[None],aa[:,None],blur_gain=True,gain_domain='contrast')
+            fit=lambda aa:self.s.fit_overlap_projections(y[None],aa[:,None],blur_gain=True)
             base=fit(a);shifted=fit(a+np.array([2**23,-2**23],np.float32)[:,None,None])
             self.assertTrue(shifted['objective_valid'][0])
             for field in ('component_norms','amplitudes','contrast_basis_weights','residual','sse','blur_gain_theta'):
@@ -104,7 +104,7 @@ class ContrastGainFit(unittest.TestCase):
         a=rng.normal(size=(2,19,25))*np.array([1,2])[:,None,None]
         a[:,~mask_pixels(a.shape[-2:],mask)]+=15
         y=np.einsum('k,khw->hw',[.65,.35],contrast_transform(a,[1.5,.25,1,1,1,0,0],mask))
-        r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True,gain_domain='contrast',mask=mask)
+        r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True,mask=mask)
         self.assertGreater(float(r['blur_gain_theta'][0,0]),.2)
         self.check_oracle(r,y,a,mask)
         premasked=a.copy();premasked[:,~mask_pixels(a.shape[-2:],mask)]=0
@@ -112,14 +112,14 @@ class ContrastGainFit(unittest.TestCase):
         correct=unit(contrast_transform(a,r['blur_gain_theta'][0],mask),mask)
         self.assertGreater(float(np.linalg.norm(wrong-correct)),.1)
 
-    def test_v4_c_export_rejects_bad_shapes_flags_and_mask(self):
+    def test_c_export_rejects_bad_shapes_flags_and_mask(self):
         from zebsdsolve import Error,_native as native
         values=np.ones(4,np.float32);amp=np.empty(1,np.float32);theta=np.array([0,0,1,1,1,0,0],np.float32)
         norms=np.empty(1,np.float32);mask=np.zeros(3,np.float32);states=(native.OverlapState*1)()
         ptr=lambda a:a.ctypes.data_as(native.f32p)
         def call(optimize=0,theta_len=1,mask_len=3,norms_len=1):
-            rc=self.s._lib.ze_overlap_fit_v4(self.s._e,ptr(values),ptr(values),1,1,2,2,ptr(amp),ptr(values),states,ptr(theta),theta_len,ptr(mask),mask_len,optimize,ptr(norms),norms_len)
-            self.s._check(rc,'fit_v4_shape_check')
+            rc=self.s._lib.ze_overlap_fit(self.s._e,ptr(values),ptr(values),1,1,2,2,ptr(amp),ptr(values),states,ptr(theta),theta_len,ptr(mask),mask_len,optimize,ptr(norms),norms_len)
+            self.s._check(rc,'fit_shape_check')
         for args in ({'optimize':2},{'theta_len':0},{'mask_len':2},{'norms_len':0}):
             with self.subTest(args=args),self.assertRaises(Error):call(**args)
         mask[0]=np.nan
@@ -128,11 +128,11 @@ class ContrastGainFit(unittest.TestCase):
     def test_identity_off_parity_and_flat_rank_fail_closed(self):
         rng=np.random.default_rng(813);a=rng.normal(size=(3,1,17,19)).astype(np.float32)
         y=np.einsum('knhw,k->nhw',a,[.5,.3,.2])
-        new=self.s.fit_overlap_projections(y,a,gain_domain='contrast')
+        new=self.s.fit_overlap_projections(y,a)
         self.check_oracle(new,y[0],a[:,0])
         np.testing.assert_allclose(new['contrast_basis_weights'][0],[.5,.3,.2],atol=2e-6)
         for target,templates in ((np.ones_like(y),a),(y,np.ones_like(a)),(y,a[[0,0]])):
-            r=self.s.fit_overlap_projections(target,templates,blur_gain=True,gain_domain='contrast')
+            r=self.s.fit_overlap_projections(target,templates,blur_gain=True)
             self.assertTrue(np.isnan(r['contrast_basis_weights']).all())
         # Invalid one retained norm invalidates the whole row; absent slots stay NaN.
         result=dict(objective_valid=np.array([True]),design_rank_reliable=np.array([True]),flat=np.array([False]),conditioned=np.array([False]))
@@ -154,19 +154,14 @@ class ContrastGainNative(unittest.TestCase):
             bb=self.s.simulate(self.fixture.q[1:2] if not mixed else self.fixture.q[2:3],cells=[1],phase=int(mixed))[0]
             a=np.stack([aa,bb]);weights=np.array([.3,.7]);truth=[0,.25,1,1,1,0,0]
             y=np.einsum('k,khw->hw',weights,contrast_transform(a,truth))
-            r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True,gain_domain='contrast')
+            r=self.s.fit_overlap_projections(y[None],a[:,None],blur_gain=True)
             self.assertLess(float(r['sse'][0]),1e-9)
             np.testing.assert_allclose(r['contrast_basis_weights'][0],weights,atol=1e-5)
 
     def test_discovery_inspection_norms_transactional_and_off_parity(self):
         self.s.index();before={key:v.copy() for key,v in self.s.results().items()}
         cells=[0,1,2,3]
-        old=self.s.overlap_cells(cells,max_components=3,primary='stored',gain_domain='source_dc')
         off=self.s.overlap_cells(cells,max_components=3,primary='stored')
-        # Stored primary/proposal context is unchanged; later residual proposals
-        # may legitimately change after the corrected V4 NNLS fit.
-        np.testing.assert_array_equal(off['quaternions'][:,0],old['quaternions'][:,0])
-        np.testing.assert_array_equal(off['phase'][:,0],old['phase'][:,0])
         for blur_gain in (False,True):
             r=off if not blur_gain else self.s.overlap_cells(cells,max_components=3,primary='stored',blur_gain=True)
             for row,cell in enumerate(cells):

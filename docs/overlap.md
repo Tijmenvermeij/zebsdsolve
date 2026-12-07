@@ -8,13 +8,12 @@ refinement supplies candidate poses. Every amplitude fit uses the original,
 once-prepared pattern, on the GPU, with nonnegative coefficients. This does not
 replace ordinary stored indexing results or change the acquisition.
 
-## Optional orientation profiling and residual screening (V6)
+## Optional orientation profiling and residual screening
 
 The Overlap tab exposes **Polish orientations** and **Screen residual NCC**.
 **Polish orientations** and **Refit blur / gain after polishing** are off by
 default. **Screen residual NCC** is on by default in the Overlap tab.
-Direct C V6 calls require polishing, screening, or both;
-use the existing V4/V5 entry points when both controls are off.
+With both controls off, the same model competition runs without them.
 Screening requires an explicitly entered threshold;
 **Show only** remains a separate display filter. The numerical controls are also
 available as:
@@ -55,7 +54,7 @@ using the current weights. It retains the existing profile if the refit
 would discard a surviving component. The equivalent API options are
 `refit_blur_gain_after_polish` in Python, `refitBlurGainAfterPolish` in JavaScript,
 and flag value 8 in C.
-V6 compacts zero coefficients: `active_count` is the strictly positive support
+The fit compacts zero coefficients: `active_count` is the strictly positive support
 size, while `fitted_count` retains the legacy `>1e-6` display convention. Inner
 nuisance-search evaluation bounds are not bounds on the whole profiled run.
 The search is bounded around immutable
@@ -63,9 +62,22 @@ native proposal seeds; the radius is in degrees. Existing spherical/dictionary
 proposal routines are reused. A better achieved lower-order explanation replaces
 the current support and triggers a fresh residual search; it is not counted as an
 extra component. Higher-order comparisons include drop-one supports. These are
-bounded best-achieved comparisons, not global-optimum guarantees. Selection version 2
-archives the complete best fit at each order. A restart can change the next
-search residual while publication retains any stronger fit already evaluated.
+bounded best-achieved comparisons, not global-optimum guarantees. Each order
+archives its complete best fit. A restart can change the next search residual
+while publication retains any stronger fit already evaluated.
+
+Publication takes the fewest components that no larger archived model beats by
+more than noise alone explains. Each added component must lower the SSE below
+`lower_sse * (1 - share)` and below `lower_sse - 5e-4 * initial_sse`, where
+`share = min(1, 64 / masked_pixels)`. On pure simulated Ni patterns with Poisson
+noise, a spurious extra component lowered the SSE by about `32 / masked_pixels`,
+so the gate sits at twice that. With an exact detector model it published no
+spurious component at 25–400 counts per pixel (60×60 and 32×32), and it still
+found a 10 % second crystal in every cell (at 32×32 and 25 counts, 34 %). A
+pattern-centre error of 0.01 still gives a spurious second component in 22–44 %
+of pure cells, because the extra component absorbs model error. An archived
+support never holds two members of one phase within 5° disorientation
+(`min_separation_deg`): such a fit is one crystal split in two.
 
 `min_residual_ncc` / `minResidualNcc` screens each native refined proposal against
 its pre-addition signed residual **before** expensive joint fitting. It requires a
@@ -77,11 +89,10 @@ The exact executed threshold and requested value are exported separately.
 
 `quaternions` contains the final fitted poses. `source_quaternions` retains the
 native proposal poses; `proposal_ncc` is the historical discovery score before
-orientation refinement. A replaced primary can have a residual-derived score, so V6
+orientation refinement. A replaced primary can have a residual-derived score, so
 component slots do not imply discovery order. `profile_events` preserves rejected
 proposals, replacements, their scan-cell IDs and the selected trajectory. Event bit
-256 marks the event that selected the support before the final orientation refinement when Options bit 4 is
-requested (the current Python and browser SDKs request it automatically).
+256 marks the event that selected the support before the final orientation refinement.
 Bit 512 indicates that
 the fit came from a singleton or a reduced support in that event. Add and
 replace bits and the stop reason describe the search path. Screening and stage comparisons are recorded before the final orientation refinement. Final fit arrays
@@ -173,13 +184,13 @@ no reliable addition exists. Historical skipped-candidate flags and the current
 addition's stop reason remain separate. Flat targets report unassessed
 conditioning and NaN condition ratios. Nonfinite prepared targets fail closed.
 
-Legacy V3–V5 discovery slots have stable identities: `[cell, discovery_slot]`, with a trailing
+Component arrays are `[cell, slot]`, with a trailing
 quaternion axis `(w,x,y,z)` in the engine's native sample-to-crystal convention.
 Browser arrays are flat cell-major typed arrays. `discovery_id` is the fixed slot
 index, or -1 for an absent record. Refitting can set an earlier distinct template's
 amplitude to zero; that record retains its phase/quaternion/slot, participates in
 later full-design fits and can reactivate. Zero amplitudes do not create a zero
-Gram column. In V3–V5, `active_count` counts amplitudes above `1e-6` for display only; that
+Gram column. `fitted_count` counts amplitudes above `1e-6` for display only; that
 threshold never modifies coefficients or SSE. A new zero-weight or non-improving
 proposal is a boundary trial: all phases are compared before stopping that cell.
 A failed addition never creates a hole followed by a later component. Flat-residual
@@ -187,7 +198,7 @@ stopping happens only between orders: every competing phase in the current order
 is compared, even after a provisional near-perfect match.
 
 Cells stop independently within a batch. `retained_order` counts retained proposal
-records, legacy `active_count` counts displayed positive contributors, and
+records, `fitted_count` counts displayed positive contributors, and
 `proposed_count` counts attempted component additions. Discovery is bounded to
 `max_components` passes. `previous_sse` and `incremental_improvement` describe the
 last attempted order; `best_single_sse` and `improvement_over_best_single` compare
@@ -276,8 +287,8 @@ pattern, residual writes 256; small solves, explicit subset SSEs and selected-ba
 copies use one lane. No production-scale throughput claim is made. Cancellation
 is checked between passes/readbacks and throws without returning a partial batch.
 
-The old `ze_overlap_cells` ABI and 32-byte Component / 64-byte State layouts remain.
-`ze_overlap_cells_v2` adds primary mode and 32-byte per-cell Progress. A separate
+`ze_overlap_cells` uses the 32-byte Component, 64-byte State and 32-byte per-cell
+Progress layouts, with the profile options and event trace above. A separate
 UI result map can own batch commits/cancellation without persisting an overlap
 map in the engine. Tests cover float64 NNLS/eigvalsh oracles, permutations,
 collective conditioning, rank failure, native spherical three/four-pose cases,
@@ -287,7 +298,7 @@ primary preservation, native IPF parity and inspection identities.
 The app's Overlap workflow uses the existing normal Index settings and can reuse
 compatible stored primary winners or run normal indexing first. ROI selection is
 context-safe and does not invalidate physically compatible seed conditioning.
-Legacy component maps keep discovery slots stable; selecting a pixel regenerates the
+Component maps keep slots stable; selecting a pixel regenerates the
 prepared-domain inspection images above. Result batches commit only on successful
 completion; cancelled or stale work does not become a partial result tile.
 Component export is versioned results JSON with provenance/arrays and nested
@@ -295,8 +306,8 @@ metadata, distinct from settings-project JSON. There is no component-result
 reimport yet. The result context is frozen against real input, preprocessing,
 geometry and phase-asset changes before inspection/export.
 
-This remains a prepared-domain candidate model. V3–V5 use fixed poses; V6
-optionally profiles orientations as described above. Calibrated physical
+This remains a prepared-domain candidate model. Orientations can optionally be
+profiled as described above. Calibrated physical
 component acceptance and legacy GUI objective parity are not claimed. The retained GaN seed315/cell2
 regression has a dictionary polar competing pose near 180° under native proper
 symmetry despite correct phase and useful reconstruction. Such search ambiguity
@@ -304,16 +315,12 @@ remains visible; DI has not been tuned for overlap. The separate Map1 and virtua
 study artifacts document their original scope and binary fingerprints.
 
 
-## V4 contrast transfer and basis weights
+## Contrast transfer and basis weights
 
-`overlap_cells` / `overlapCells` default to the explicit V4 contrast model,
-`fit_model="contrast_gain_v1"`, `gain_domain="contrast"`. Python accepts
-`gain_domain="source_dc"`; JS accepts `gainDomain:"source_dc"` to request the
-legacy source-DC path. The supplied-projection numerical seam preserves its legacy
-source-DC default and requires `gain_domain="contrast"` for V4. Older native/WASM
-builds without V4 reject a requested contrast fit clearly.
+`overlap_cells` / `overlapCells` and the supplied-projection seam use one contrast
+model, `fit_model="contrast_gain_v1"`, `gain_domain="contrast"`.
 
-For each reference T_j and shared theta, V4 computes:
+For each reference T_j and shared theta, the fit computes:
 
 ```
 v_j = gaussian_sigma(T_j)                    # full image, including outside mask
@@ -364,32 +371,25 @@ or physical phase fractions. Any invalid retained norm, flat target or unreliabl
 rank makes the whole weight row NaN. Absent slots are NaN; retained zero amplitudes
 have zero weight when the remaining valid coefficients have a positive sum.
 
-With blur/gain optimization off, V4 evaluates identity theta through the same
+With blur/gain optimization off, the fit evaluates identity theta through the same
 contrast transform and NNLS path as optimized fitting, norm output and inspection:
-one identity evaluation per required independent singleton and joint fit. It does
-not route through the legacy normalization/NNLS implementation. V3's ordinary and
-source-DC fit paths retain their own exact behavior. Inspection selects V4
-from `fit_model`, including identity fits. Frozen results without that tag, or
-with `source_dc_gain_v1`, continue through legacy V3/ordinary inspection. V3's
-source-DC transformation is unchanged. V4 uses the same optimizer version 2 and
-104/96 joint/singleton evaluation budgets described below; it changes the declared
-transfer model and certifies nonnegative amplitude faces without changing the
-orientation search/refinement procedures. Improved coefficients and residuals may
-legitimately change subsequent proposed poses.
+one identity evaluation per required independent singleton and joint fit.
+Inspection accepts only `contrast_gain_v1` results. The optimizer (version 2) uses
+the 104/96 joint/singleton evaluation budgets described below.
 
 
-V4 checks KKT conditions on every final clamped candidate coefficient vector,
+The fit checks KKT conditions on every final clamped candidate coefficient vector,
 using `g=c-G*a` and
 `tau_j=32*eps32*(sqrt(G_jj*yTy)+abs(c_j)+sum_l(abs(G_jl)*a_l))`.
 Positive coefficients require `abs(g_j)<=tau_j`; zero coefficients require
 `g_j<=tau_j`. Materially negative/nonfinite solutions are rejected, the zero face
 is not feasible by default, and no certified face yields unresolved NaN outputs.
 The existing whole-Gram rank guard remains. Eight short accumulation streams and
-fixed tree reductions compute V4 moments and direct pixel SSE; feasible ties use
-dual error, then stable subset order. V3's face selection and reductions remain
-unchanged. Metadata records the V4 solver, tolerance and anchor method.
+fixed tree reductions compute moments and direct pixel SSE; feasible ties use
+dual error, then stable subset order. Metadata records the solver, tolerance and
+anchor method.
 
-Only at the supplied-projection V4 seam, an f64 masked scalar centering pass before
+Only at the supplied-projection seam, an f64 masked scalar centering pass before
 GPU normalization protects independently shifted, representable target values.
 This introduces no spatial background operator and does not change experimental
 index preparation. Reference/source anchoring, target centering and normalization
@@ -397,16 +397,11 @@ retain their declared intensity/contrast units and do not calibrate physical
 fractions.
 
 
-## Legacy V3 source-DC blur and spatial gain
+## Blur and spatial gain
 
-Explicit Python `gain_domain="source_dc"` and JavaScript `gainDomain:"source_dc"`
-use V3 when blur/gain is enabled, and V2 when disabled. Ordinary indexing and
-proposal NCC/NMI are unchanged.
-V3 retains the 32-byte Component, 64-byte State and 32-byte Progress layouts and
-returns a separate seven-float theta per cell. The model name is
-`shared_blur_gain_prepared_projection_nnls`.
-
-For fixed discovered poses and geometry, the same theta transforms every template:
+The model name is `shared_blur_gain_prepared_projection_nnls`. Each cell returns
+seven theta values. For fixed poses and geometry, the same theta transforms every
+template (the gain G of the contrast transfer above):
 
 ```
 theta = (sigma, log_rho, power, axis_y, axis_x, offset_y, offset_x)
@@ -414,8 +409,6 @@ r = sqrt(((row - h/2 - offset_y*h)/(axis_y*h/2))^2
        + ((col - w/2 - offset_x*w)/(axis_x*w/2))^2)
 shape = max(1-r,0)^power
 G = 1 + (exp(log_rho)-1)*shape
-s[k] = masked_center_unit_norm(G * gaussian(z[k])
-                            + (exp(log_rho)-1)*shape*dc[k])
 ```
 
 The edge gain is fixed at one, removing global gain/weight degeneracy. Bounds are
@@ -424,19 +417,10 @@ and both offsets [-.15,.15] of the corresponding image dimension. These are init
 engineering bounds, not calibrated detector constraints. Gaussian filtering uses
 the same separable implementation as GPU preparation, radius ceil(3*sigma),
 truncated-edge renormalization and exact sigma-zero bypass. Same-sigma trials reuse
-the cached blurred images. Raw flat or nonfinite columns are rejected before gain
-can create artificial contrast.
-
-Both native master loaders now record the mean and standard deviation removed
-from their expanded Lambert sheets, without changing normalized values. Each
-bake also records its pre-final-normalization mean and standard deviation.
-For smoothing-only preparation `dc=(bake_mean+source_mean/source_sd)/bake_sd`;
-for bandpass or CLAHE, `dc=bake_mean/bake_sd` in the filtered master domain.
-This stable formula restores the spatially varying DC contribution without
-subtracting a large constant in f32. Identity reproduces the existing prepared
-template. Under nonlinear preparation or NLPAR, this gain is a phenomenological
-prepared-master-domain adjustment; it is not a raw detector calibration or a
-physical mixture fraction.
+the cached blurred images. Nonfinite or constant raw columns are rejected before
+gain can create artificial contrast. Under nonlinear preparation or NLPAR, this
+gain is a phenomenological prepared-master-domain adjustment; it is not a raw
+detector calibration or a physical mixture fraction.
 
 All raw projections, Gaussian/gain transforms, detector-mask normalization,
 NNLS amplitudes, direct pixel SSE comparisons, parameters and trial decisions stay
@@ -446,64 +430,35 @@ order theta, positive/negative log-rho seeds and cached independent singleton
 seeds, followed by two sweeps at each of three decreasing coordinate scales
 then four polished singleton seeds and eight final log-rho-only trials at steps ±0.04375, ±0.021875, ±0.0109375,
 and ±0.00546875 (104 joint evaluations; 96 per singleton; optimizer version 2).
-Wrappers query the loaded library/WASM optimizer version independently of the V3
-ABI. Older V3 builds without that capability export retain version-1 metadata
-(92 joint / 88 singleton evaluations); unknown versions are rejected.
 The fine trials retain the incumbent and accept only strictly smaller actual
 NNLS SSE. Current-search coarse singleton theta snapshots seed the joint search,
 so polishing the singleton baseline cannot replace its coarse joint trajectory.
-The four polished singleton seeds are evaluated after the coarse coordinate
-search, retaining both that incumbent and every feasible finer singleton fit.
-At fixed supplied poses this retains the version-1 joint incumbent before
-polishing; discovery can follow different later poses after an improved earlier
-fit. Every trial solves all K amplitudes
-against the original immutable prepared target using the existing full-Gram rank
-guard and exhaustive nonnegative active sets. A fixed budget yields a local fit;
-global optimality or convergence to the true nuisance parameters is not claimed.
+Every trial solves all K amplitudes against the original immutable prepared
+target using the existing full-Gram rank guard and exhaustive nonnegative active
+sets. A fixed budget yields a local fit; global optimality or convergence to the
+true nuisance parameters is not claimed.
 
-Each proposed pose also gets its own independent theta optimization. Any better
-independent singleton score achieved at a winning joint theta is folded back into
-its score/parameter cache. K1 therefore has exactly zero improvement over best
-single; later additions cannot discard that achieved K1 baseline. Proposed-slot
-caches reset for each winning phase competitor. The cached single scores form `single_sse` / `best_single_sse`; the shared joint fit is seeded
-from their coarse snapshots for the current search (and earlier cached singleton
-parameters during discovery), then from the polished singleton parameters after
-the coarse coordinate search. Improvement is not measured
-against singles conditionally evaluated only at the joint theta. Candidate raw
-banks, transformed banks, parameters and phase competition are transactional.
-Rejected proposals preserve the last accepted order. K1 uses this fitted model
-before its signed normalized residual feeds the native K2 proposal search.
-Earlier zero-weight discovery slots stay in later joint fits and may reactivate.
+Each proposed pose also gets its own independent theta optimization. The cached
+single scores form `single_sse` / `best_single_sse`; K1 therefore has exactly zero
+improvement over best single.
 
 The result includes `blur_gain`, `blur_gain_theta`, `blur_gain_parameter_names`
 and `blur_gain_optimizer`. The optimizer metadata records algorithm version,
 engineering bounds, evaluation limits, fit-pixel sigma units and prepared-master
-interpretation. Inspector V3 consumes the exported theta unchanged and regenerates
+interpretation. The inspector consumes the exported theta unchanged and regenerates
 the same transformed templates, composite and residual rather than reoptimizing.
 The caller must freeze theta with the existing geometry/settings/phase context.
 
 `fit_overlap_projections(patterns, projections, blur_gain=True, mask=None)` is the
 scalar numerical seam. Optional mask is `(row, col, radius)` in effective fit
-pixels. Its input projections retain their original affine intensity; no hidden
-pre-normalization discards their DC. Tests compare returned-parameter transforms,
-NNLS coefficients and direct signed residuals with independent SciPy float64
-Gaussian/NNLS calculations, including offset ellipses, nonzero DC, masks,
-rectangular images, K1–K4, identity and flat/rank-deficient designs. These are scalar
-image and linear-algebra tests. No new crystallographic mathematics or alternate
-orientation import path was introduced; native master projection and proper
-symmetry paths are preserved, so MTEX has no applicable replacement in this new
-scalar optimizer.
+pixels. Tests compare returned-parameter transforms, NNLS coefficients and direct
+signed residuals with independent float64 calculations, including masks, K1–K4,
+identity and flat/rank-deficient designs.
 
-
-For the opt-in nuisance solver, feasible subset coefficients are solved in one
-lane, while every direct signed-pixel residual square and singleton score is
-accumulated over 64 lanes with a fixed reduction tree. Subsets retain ascending
-order and strict score comparisons for deterministic ties. This avoids serial
-full-image SSE loops during repeated nuisance trials without using cancellation-
-prone energy subtraction. The original V2 kernel is unchanged. On the local
-Apple M4 Pro, an eight-cell 256 × 310 K2 supplied-projection fit (including two
-independent singleton optimizations and the joint fit) took approximately 1.05 s;
-throughput depends on the GPU and proposal-search settings.
+Feasible subset coefficients are solved in one lane, while every direct
+signed-pixel residual square and singleton score is accumulated over 64 lanes with
+a fixed reduction tree. Subsets retain ascending order and strict score comparisons
+for deterministic ties.
 
 
 ## Focused maps and display filtering
@@ -587,15 +542,11 @@ NCC cutoff.
 
 Run the native Overlap tests with
 `PYTHONPATH=python:tests python -m unittest discover -s tests -p 'test_overlap*.py'`
-after building the native library. The optional historical trajectory comparison
-reads frozen `old_dictionary.npz` and `old_spherical.npz` from
-`ZEBSDSOLVE_REFERENCE_BASELINE`. Use references captured with matching geometry,
-settings and primary seeds. `ZEBSDSOLVE_REFERENCE_ARTIFACTS` can retain the current
-capture for diagnosis.
+after building the native library.
 
-## Residual candidate pools (V5)
+## Residual candidate pools
 
-`Solver.overlap_cells(..., keep_n=N)` and JavaScript `overlapCells(..., {keepN:N})` accept integer N from 1 through 8. N applies **per phase, per residual order**. The default is 1. The ordinary first search or stored primary remains unchanged; a one-component request follows V4 regardless of N. N=1 follows the corrected V4 path exactly. Existing V2/V3 exports retain their legacy behavior.
+`Solver.overlap_cells(..., keep_n=N)` and JavaScript `overlapCells(..., {keepN:N})` accept integer N from 1 through 8. N applies **per phase, per residual order**. The default is 1. The ordinary first search or stored primary remains unchanged; a one-component request ignores N.
 
 For dictionary proposals, the overlap-private search keeps the exact top N raw inner products across all native dictionary chunks, ordered by descending score then ascending global shuffled dictionary index. It uses the normal configured search resolution and dictionary grid, without angular filtering or a new coarse/full resolution schedule. Every seed is refined at the actual cell position against the same signed normalized residual, using the normal detector mask. The immutable refined pool is arranged internally as `[phase][rank][cell]`. Missing ranks never enter refinement.
 
@@ -605,16 +556,14 @@ Each candidate is then fitted jointly with the retained K−1 raw projections ag
 
 Results include `keep_n`, `candidate_method`, `candidate_seed_policy` and the cell/component array `winner_rank`: −1 means missing, 0 means the ordinary primary, and 1…N identifies the residual seed's rank within its phase before refinement. Phase labels remain in the separate `phase` array. `proposed_count` counts attempted orders, never candidate ranks. These fields describe candidate generation and do not supply physical phase acceptance criteria.
 
-N>1 with more than one requested component requires V5 support in the loaded native library or WASM module. Legacy `source_dc` and PCA proposals reject that configuration explicitly. Small same-resolution batches remain appropriate. Spherical candidate pools additionally require that a single item's spectrum and normalization volume fit the actual adapter's buffer and binding limits; unsupported bandwidths fail explicitly before first-search work, without reducing bandwidth or changing method.
+PCA and Hybrid proposals reject N>1 with more than one requested component. Small same-resolution batches remain appropriate. Spherical candidate pools additionally require that a single item's spectrum and normalization volume fit the actual adapter's buffer and binding limits; unsupported bandwidths fail explicitly before first-search work, without reducing bandwidth or changing method.
 
 
 ## Rank-one reference protection
 
-For V5 requests with `keep_n > 1` and at least three requested components, trajectory version 1 runs two independent histories from the same prepared target and frozen primary records: the requested pooled search and the exact N=1 reference. Acquisition reading, target upload/preprocessing and ordinary primary search happen once. Each history owns its fit, residual, candidate and nuisance state. The complete valid payload with the lower final prepared-target SSE is selected per cell; exact ties select the reference. If both histories lack a valid retained fit, the reference unavailable payload is returned. A rejected addition can leave a valid earlier fit eligible for comparison. This preserves the N=1 final-SSE bound; it supplies no physical component acceptance or orientation-truth guarantee.
+With `keep_n > 1` and more than one requested component, two independent histories run from the same prepared target and frozen primary records: the requested pooled search and the exact N=1 reference. Acquisition reading, target upload/preprocessing and ordinary primary search happen once. Each history owns its fit, residual, candidate and nuisance state. Publication compares the models both histories archived; on a tie the reference wins. This preserves the N=1 final-SSE bound; it supplies no physical component acceptance or orientation-truth guarantee.
 
-This is a final choice between two complete histories, without mixing their components. A K3 request and a K4 request can select different histories, so their published prefixes need not agree. Prefixes remain immutable within each individual history. K1, N=1, K2 and legacy V2/V3/V4 numerical paths retain their existing behavior.
-
-`trajectory_source` is a per-cell signed integer: −1 unavailable, 0 ordinary/rank-one reference, 1 pooled. `trajectory_selection` declares `best_valid_final_sse_of_pooled_and_rank1_v1` only for eligible requests when the loaded runtime reports `ze_overlap_trajectory_version() == 1`. Older V5 runtimes are labeled `greedy_pooled_v5`; their reserved progress word is never interpreted as provenance. Unknown nonzero eligible protocol versions fail explicitly. The V5 C signature remains unchanged: after all GPU work, version 1 uses progress offset 28 solely for final host provenance (0 reference, 1 pooled, max-u32 unavailable). That word remains a phase gate while kernels run.
+`trajectory_source` is a per-cell signed integer: −1 unavailable, 0 ordinary/rank-one reference, 1 pooled.
 
 Versioned seed policy identifies the requested candidate generation: `spherical_localmax26_pole_quotient_2_grid_steps_v1`, `dictionary_raw_top_n_v1`, `native_single_winner_v1` for N=1, or `ordinary_primary_only_v1` for K1. Use `trajectory_source` to distinguish the selected reference from the requested pooled history.
 

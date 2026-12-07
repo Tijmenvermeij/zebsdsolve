@@ -34,9 +34,9 @@ const P = extern struct {
     phase: u32 = 0,
     seed: u32 = 0,
     step: f32 = 0,
-    dc: f32 = 0,
+    _pad0: u32 = 0,
     k: u32 = 0,
-    contrast: u32 = 0,
+    _pad1: u32 = 0,
     mask: [4]f32 = @splat(0),
 };
 pub const Model = struct {
@@ -45,7 +45,8 @@ pub const Model = struct {
     fit: *overlap.Fit,
     trial: overlap.Fit,
     raw: gpu.Buf,
-    committed: gpu.Buf,
+    /// Normalized identity projections the batch reuses across job groups.
+    projections: gpu.Buf,
     centered: gpu.Buf,
     mid: gpu.Buf,
     blurred: gpu.Buf,
@@ -54,7 +55,6 @@ pub const Model = struct {
     best_bank: gpu.Buf,
     theta: gpu.Buf,
     norms: gpu.Buf,
-    contrast: bool = false,
     optimize_enabled: bool = true,
     warm_is_identity: bool = false,
     k: u32 = 0,
@@ -62,7 +62,7 @@ pub const Model = struct {
     pub fn init(g: *gpu.Gpu, prep: *Prep, fit: *overlap.Fit) Model {
         var model = allocate(g, prep, fit);
         model.trial.resetTarget(fit.original);
-        g.clear(model.committed);
+        g.clear(model.projections);
         model.initializeState();
         return model;
     }
@@ -76,7 +76,7 @@ pub const Model = struct {
             .fit = fit,
             .trial = overlap.Fit.allocate(g, fit.n, fit.px, fit.width, fit.mask),
             .raw = g.storage(bytes),
-            .committed = g.storage(bytes),
+            .projections = g.storage(bytes),
             .centered = g.storage(bytes),
             .mid = g.storage(bytes),
             .blurred = g.storage(bytes),
@@ -95,7 +95,6 @@ pub const Model = struct {
         self.warm_is_identity = true;
     }
     /// Reuse the fixed-support workspace after the outer fit receives a new target.
-    /// The profiled controller never uses the discovery path's committed bank.
     pub fn resetProfileTarget(self: *Model) void {
         self.k = 0;
         self.single_column = 0;
@@ -104,9 +103,9 @@ pub const Model = struct {
     }
     pub fn deinit(self: *Model) void {
         self.trial.deinit();
-        inline for (.{ "raw", "committed", "centered", "mid", "blurred", "cells", "best", "best_bank", "theta", "norms" }) |field| self.g.release(&@field(self, field));
+        inline for (.{ "raw", "projections", "centered", "mid", "blurred", "cells", "best", "best_bank", "theta", "norms" }) |field| self.g.release(&@field(self, field));
     }
-    const Args = struct { mode: u32 = 0, coord: u32 = 0, phase: u32 = 0, seed: u32 = 0, step: f32 = 0, dc: f32 = 0, reuse_blur: bool = false, identity_transfer: bool = false };
+    const Args = struct { mode: u32 = 0, coord: u32 = 0, phase: u32 = 0, seed: u32 = 0, step: f32 = 0, reuse_blur: bool = false, identity_transfer: bool = false };
     fn run(self: *Model, comptime entry: []const u8, a: Args, binds: []const gpu.Bind, pixels: bool) void {
         const f = self.fit;
         const columns: u64 = if (comptime std.mem.eql(u8, entry, "center_raw"))
@@ -115,16 +114,12 @@ pub const Model = struct {
             overlap.capacity;
         const count = if (pixels) (columns * f.n * f.px + 255) / 256 else f.n;
         const grid = gpu.Gpu.flat(@intCast(count));
-        const p: P = .{ .n = f.n, .px = f.px, .width = f.width, .grid_x = grid[0], .mode = a.mode, .coord = a.coord, .phase = a.phase, .seed = a.seed, .step = a.step, .dc = a.dc, .k = self.k, .contrast = @intFromBool(self.contrast), .mask = .{ f.mask[0], f.mask[1], f.mask[2], 0 } };
+        const p: P = .{ .n = f.n, .px = f.px, .width = f.width, .grid_x = grid[0], .mode = a.mode, .coord = a.coord, .phase = a.phase, .seed = a.seed, .step = a.step, .k = self.k, .mask = .{ f.mask[0], f.mask[1], f.mask[2], 0 } };
         var all: [10]gpu.Bind = undefined;
         all[0] = self.g.uniform(0, std.mem.asBytes(&p));
         @memcpy(all[1..][0..binds.len], binds);
         const pipe = self.g.pipeline("overlap_nuisance/" ++ entry, shaders.overlap_nuisance, entry) catch gpu.NO_PIPE;
         self.g.dispatch(pipe, grid[0], grid[1], 1, all[0 .. binds.len + 1]);
-    }
-    pub fn begin(self: *Model) void {
-        self.run("begin_order", .{}, &.{ self.cells.at(5), self.fit.state.at(8) }, false);
-        self.warm_is_identity = false;
     }
     fn transform(self: *Model, singleton: bool) void {
         self.transformWithArgs(.{ .mode = @intFromBool(singleton), .coord = self.single_column }, true);
@@ -133,44 +128,40 @@ pub const Model = struct {
         // A full-image constant shift is exact preconditioning for the
         // constant-preserving Gaussian followed by masked centering. Keep a
         // separate dispatch/buffer so large DC cannot be reassociated into gain.
-        if (self.contrast) {
-            self.run("raw_median", a, &.{ self.raw.at(1), self.cells.at(5) }, false);
-            self.run("center_raw", a, &.{ self.raw.at(1), self.centered.at(15), self.cells.at(5) }, true);
-        }
+        self.run("raw_median", a, &.{ self.raw.at(1), self.cells.at(5) }, false);
+        self.run("center_raw", a, &.{ self.raw.at(1), self.centered.at(15), self.cells.at(5) }, true);
     }
     fn transformWithArgs(self: *Model, a: Args, normalize: bool) void {
         // Fixed-support columns already use the transform kernels' bank layout.
-        std.debug.assert(!a.identity_transfer or (self.contrast and self.k > 0 and a.mode == 0 and !a.reuse_blur));
+        std.debug.assert(!a.identity_transfer or (self.k > 0 and a.mode == 0 and !a.reuse_blur));
         const source = if (a.identity_transfer) self.centered else self.blurred;
         // The gain kernel uses seed to identify a direct centered input.
         const transfer_args: Args = .{ .mode = a.mode, .coord = a.coord, .seed = @intFromBool(a.identity_transfer) };
         if (!a.reuse_blur) {
             if (!a.identity_transfer) {
-                const blur_source = if (self.contrast) self.centered else self.raw;
-                self.run("blur_rows", a, &.{ blur_source.at(1), self.mid.at(3), self.cells.at(5), self.fit.progress.at(9) }, true);
-                self.run("blur_cols", a, &.{ self.mid.at(3), self.blurred.at(4), self.cells.at(5), self.fit.progress.at(9) }, true);
+                self.run("blur_rows", a, &.{ self.centered.at(1), self.mid.at(3), self.cells.at(5) }, true);
+                self.run("blur_cols", a, &.{ self.mid.at(3), self.blurred.at(4), self.cells.at(5) }, true);
                 self.run("cache_sigma", a, &.{self.cells.at(5)}, false);
             }
-            if (self.contrast) self.run("mean_blurred", a, &.{ source.at(4), self.cells.at(5), self.fit.progress.at(9) }, false);
+            self.run("mean_blurred", a, &.{ source.at(4), self.cells.at(5) }, false);
         }
-        self.run("gain", transfer_args, &.{ self.trial.bank.at(2), source.at(4), self.cells.at(5), self.fit.progress.at(9) }, true);
+        self.run("gain", transfer_args, &.{ self.trial.bank.at(2), source.at(4), self.cells.at(5) }, true);
         if (normalize) {
-            // Profiled trials have a known column count and use only this prefix.
-            // Batched discovery may have a different count for each cell.
-            const columns = if (self.k == 0) 4 else if (a.mode == 1) 1 else self.k;
+            // Trials have a known column count and use only this prefix.
+            std.debug.assert(self.k > 0);
+            const columns = if (a.mode == 1) 1 else self.k;
             self.prep.normalize(self.trial.bank, columns * self.fit.n, self.fit.px / self.fit.width, self.fit.width, self.fit.mask);
         }
     }
     fn proposeTrial(self: *Model, a: Args) void {
-        self.run("propose", a, &.{ self.cells.at(5), self.trial.state.at(6), self.fit.state.at(8), self.fit.progress.at(9) }, false);
+        self.run("propose", a, &.{ self.cells.at(5), self.trial.state.at(6), self.fit.state.at(8) }, false);
     }
 
     fn evaluate(self: *Model, a: Args, singleton: bool) void {
         self.proposeTrial(a);
         self.transformWithArgs(.{ .mode = @intFromBool(singleton), .coord = self.single_column, .reuse_blur = a.reuse_blur }, true);
-        self.trial.contrast = self.contrast;
         self.trial.nuisanceTrial(singleton, self.k);
-        self.run("retain", .{ .mode = @intFromBool(singleton), .seed = a.seed }, &.{ self.trial.bank.at(2), self.cells.at(5), self.trial.state.at(6), self.best.at(7), self.fit.progress.at(9), self.best_bank.at(10) }, false);
+        self.run("retain", .{ .mode = @intFromBool(singleton), .seed = a.seed }, &.{ self.trial.bank.at(2), self.cells.at(5), self.trial.state.at(6), self.best.at(7), self.best_bank.at(10) }, false);
     }
     // A sigma trial may leave its rejected blur in the cache. Refresh at
     // the first gain trial, then every remaining gain trial uses the same sigma
@@ -205,37 +196,18 @@ pub const Model = struct {
             self.coordinatePair(singleton, 1, step, j > 0);
         }
     }
-    pub fn candidate(self: *Model, patterns: gpu.Buf, phase: u32, dc: f32, seed: bool) void {
-        self.candidateWithID(patterns, phase, dc, seed, phase);
-    }
-    pub fn candidateWithID(self: *Model, patterns: gpu.Buf, phase: u32, dc: f32, seed: bool, candidate_id: u32) void {
-        self.g.copy(self.fit.progress, 0, self.trial.progress, 0, @as(u64, self.fit.n) * @sizeOf(overlap.Progress));
-        self.run("stage", .{ .dc = dc }, &.{ self.raw.at(1), self.cells.at(5), self.fit.progress.at(9), self.committed.at(11), patterns.at(13) }, false);
-        self.run("validate", .{}, &.{ self.raw.at(1), self.cells.at(5) }, false);
-        self.centerRaw(.{});
-        self.single_column = 0;
-        // Discovery singleton is the proposed final column.
-        self.run("set_single_column", .{}, &.{ self.cells.at(5), self.fit.progress.at(9) }, false);
-        self.optimize(true);
-        self.run("save_single", .{}, &.{ self.cells.at(5), self.best.at(7) }, false);
-        self.optimize(false);
-        self.run("commit", .{ .phase = phase, .seed = @intFromBool(seed), .coord = candidate_id }, &.{ self.raw.at(1), self.cells.at(5), self.best.at(7), self.fit.state.at(8), self.fit.progress.at(9), self.committed.at(11) }, false);
-        self.run("commit_pixels", .{}, &.{ self.raw.at(1), self.fit.bank.at(2), self.cells.at(5), self.fit.progress.at(9), self.best_bank.at(10), self.committed.at(11) }, false);
-    }
     /// Recompute the unnormalized final contrast norms without touching fit.bank.
-    /// Discovery uses only the committed raw bank; rejected staged columns cannot leak.
-    pub fn readNorms(self: *Model, out: [][4]f32, committed: bool) void {
-        self.run("prepare_final", .{ .seed = @intFromBool(committed) }, &.{ self.raw.at(1), self.cells.at(5), self.fit.progress.at(9), self.committed.at(11) }, false);
+    pub fn readNorms(self: *Model, out: [][4]f32) void {
+        self.run("prepare_final", .{}, &.{self.cells.at(5)}, false);
         self.run("validate", .{}, &.{ self.raw.at(1), self.cells.at(5) }, false);
         self.centerRaw(.{});
         self.transformWithArgs(.{ .mode = 2 }, false);
-        self.run("component_norms", .{ .mode = 2 }, &.{ self.trial.bank.at(2), self.fit.progress.at(9), self.norms.at(14) }, false);
+        self.run("component_norms", .{ .mode = 2 }, &.{ self.trial.bank.at(2), self.norms.at(14) }, false);
         self.g.read(self.norms, 0, std.mem.sliceAsBytes(out));
     }
     pub fn fixed(self: *Model, templates: []const f32, k: u32) void {
         self.k = k;
         self.g.writeSlice(self.raw, 0, f32, templates);
-        self.g.copy(self.fit.progress, 0, self.trial.progress, 0, @as(u64, self.fit.n) * @sizeOf(overlap.Progress));
         self.run("validate", .{}, &.{ self.raw.at(1), self.cells.at(5) }, false);
         self.centerRaw(.{});
         for (0..k) |j| {
@@ -247,10 +219,6 @@ pub const Model = struct {
         self.run("finish_fixed", .{}, &.{ self.cells.at(5), self.best.at(7), self.fit.state.at(8) }, false);
         self.g.copy(self.best_bank, 0, self.fit.bank, 0, @as(u64, 4) * self.fit.n * self.fit.px * 4);
     }
-    pub fn readWinnerIDs(self: *Model, out: []f32) void {
-        self.run("read_winner_ids", .{}, &.{ self.cells.at(5), self.theta.at(12) }, false);
-        self.g.read(self.theta, 0, std.mem.sliceAsBytes(out));
-    }
     pub fn readTheta(self: *Model, out: []Theta) void {
         self.run("read_theta", .{}, &.{ self.cells.at(5), self.theta.at(12) }, false);
         self.g.read(self.theta, 0, std.mem.sliceAsBytes(out));
@@ -259,7 +227,7 @@ pub const Model = struct {
     // Raw and blur-cache
     // invalidation form one operation even if the next theta has the same sigma.
     pub fn profileRawChanged(self: *Model, k: u32) void {
-        std.debug.assert(self.contrast and k > 0 and k <= 4);
+        std.debug.assert(k > 0 and k <= 4);
         self.k = k;
         if (self.fit.n == 1) {
             self.g.writeSlice(self.cells, 65 * 4, f32, &.{-1});
@@ -270,7 +238,7 @@ pub const Model = struct {
         self.centerRaw(.{});
     }
 
-    /// Exactly one shared-theta evaluation, with the V4 GPU active-set NNLS.
+    /// Exactly one shared-theta evaluation, with the GPU active-set NNLS.
     /// Both its state and its normalized columns belong to this particular pose.
     pub fn profileFixedTheta(self: *Model, theta: Theta) void {
         self.prepareFixedTheta(theta);
@@ -294,13 +262,12 @@ pub const Model = struct {
 
     fn transformWarmTheta(self: *Model, normalize: bool) void {
         self.proposeTrial(.{ .seed = 1 });
-        self.transformWithArgs(.{ .identity_transfer = self.contrast and self.warm_is_identity }, normalize);
+        self.transformWithArgs(.{ .identity_transfer = self.warm_is_identity }, normalize);
     }
 
     /// Prepare the single packed input column in raw for projection reuse.
     /// This does not update working theta or trial state. No blur cache is read.
     pub fn prepareIdentityColumn(self: *Model) void {
-        std.debug.assert(self.contrast);
         self.k = 1;
         // Packed raw contains only column one. Ignore the unused scratch columns.
         const packed_column: Args = .{ .seed = 1 };
@@ -313,7 +280,7 @@ pub const Model = struct {
     /// orientation derivatives. The detector computes masked centering and
     /// differentiation of the NCC norm from the transferred columns.
     pub fn transferJacobian(self: *Model, jacobian: gpu.Buf, theta: Theta) gpu.Buf {
-        std.debug.assert(self.fit.n == 1 and self.contrast);
+        std.debug.assert(self.fit.n == 1);
         self.g.copy(jacobian, 0, self.raw, 0, @as(u64, 4) * self.fit.px * @sizeOf(f32));
         self.profileRawChanged(4);
         self.setWarmTheta(theta);
@@ -322,7 +289,6 @@ pub const Model = struct {
     }
 
     fn fitPreparedProfile(self: *Model) void {
-        self.trial.contrast = true;
         self.trial.nuisanceTrial(false, self.k);
     }
 
@@ -368,17 +334,17 @@ pub const Model = struct {
 
     pub fn readProfileNorms(self: *Model, theta: Theta, out: *[4]f32) void {
         self.g.writeSlice(self.cells, 0, f32, &theta);
-        self.transformWithArgs(.{ .identity_transfer = self.contrast and self.fit.n == 1 and std.mem.eql(f32, &theta, &identity) }, false);
-        self.run("component_norms", .{}, &.{ self.trial.bank.at(2), self.fit.progress.at(9), self.norms.at(14) }, false);
+        self.transformWithArgs(.{ .identity_transfer = self.fit.n == 1 and std.mem.eql(f32, &theta, &identity) }, false);
+        self.run("component_norms", .{}, &.{ self.trial.bank.at(2), self.norms.at(14) }, false);
         self.g.read(self.norms, 0, std.mem.asBytes(out));
     }
 
     /// Exact inspector transformation with the exported fixed parameters.
-    pub fn apply(self: *Model, patterns: gpu.Buf, dc: f32, theta: Theta) gpu.Buf {
+    pub fn apply(self: *Model, patterns: gpu.Buf, theta: Theta) gpu.Buf {
         self.k = 1;
         self.g.copy(patterns, 0, self.raw, 0, @as(u64, self.fit.n) * self.fit.px * 4);
         self.g.writeSlice(self.cells, 0, f32, &theta);
-        self.g.writeSlice(self.cells, 64 * 4, f32, &.{ dc, -1 });
+        self.g.writeSlice(self.cells, 65 * 4, f32, &.{-1});
         self.run("validate", .{}, &.{ self.raw.at(1), self.cells.at(5) }, false);
         self.centerRaw(.{});
         self.transform(false);

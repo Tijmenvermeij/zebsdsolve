@@ -1,4 +1,4 @@
-"""V6 profile contract and GPU integration against once-prepared native fixtures."""
+"""Overlap profile contract and GPU integration against once-prepared native fixtures."""
 import ctypes
 import unittest
 from types import SimpleNamespace
@@ -13,20 +13,12 @@ class ProfileContract(unittest.TestCase):
         self.assertEqual(nt.OverlapProfileEvent.source_q.offset,32)
         self.assertEqual(nt.OverlapProfileEvent.joint_sse.offset,60)
 
-    def test_options_and_old_runtime_fail_before_native_work(self):
+    def test_options_fail_before_native_work(self):
         old=SimpleNamespace(_lib=object())
         for value in [float('nan'),float('inf'),2,-2,True]:
             with self.assertRaises(ValueError):Solver.overlap_cells(old,[1],min_residual_ncc=value)
         for value in [0,6,-1,float('nan'),True]:
             with self.assertRaises(ValueError):Solver.overlap_cells(old,[1],polish_radius_deg=value)
-        with self.assertRaisesRegex(Error,'native V6'):Solver.overlap_cells(old,[1],polish=True)
-        with self.assertRaisesRegex(Error,'native V6'):Solver.overlap_cells(old,[1],min_residual_ncc=0)
-        with self.assertRaisesRegex(ValueError,'contrast'):Solver.overlap_cells(old,[1],polish=True,gain_domain='source_dc')
-        older = SimpleNamespace(_lib=SimpleNamespace(
-            ze_overlap_cells_v6=True, ze_overlap_profile_version=lambda: 1,
-            ze_overlap_profile_trace_capacity=True))
-        with self.assertRaisesRegex(Error,'updated native library'):
-            Solver.overlap_cells(older,[1],polish=True,blur_gain=True)
         for polish, blur_gain in [(False, True), (True, False)]:
             with self.assertRaisesRegex(ValueError,'requires both'):
                 Solver.overlap_cells(old,[1],polish=polish,blur_gain=blur_gain,
@@ -223,9 +215,8 @@ class ProfileProduction(unittest.TestCase):
                 events=[e for e in z['profile_events'] if e['cell']==cell and e['flags']&128]
                 self.assertTrue(events)
                 self.assertTrue(all(e['branch']==z['trajectory_source'][row] for e in events))
-                if z['selection_version']==2:
-                    witness, = [e for e in events if e['flags'] & 256]
-                    self.assertFalse(witness['flags'] & 2)
+                witness, = [e for e in events if e['flags'] & 256]
+                self.assertFalse(witness['flags'] & 2)
 
     def test_stage_gate_stops_before_searching_the_next_order(self):
         from pathlib import Path

@@ -819,14 +819,6 @@ export fn ze_index_cells_by(e: *Engine, cells: [*]const u64, n: usize, method: u
     return 0;
 }
 
-/// Fixed prepared-domain overlap candidates (cell-major component axis, currently 1..2).
-/// States are 16 f32 per cell; components are 32 bytes. No stored results are replaced.
-export fn ze_overlap_cells(e: *Engine, cells: [*]const u64, n: usize, k: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize) i32 {
-    const residual = e.takeOverlapSearch();
-    e.overlapCells(cells[0..n], k, out[0..len], states[0..state_len], residual) catch |err| return failed(e, "overlap_cells", err);
-    return 0;
-}
-
 /// Stage a residual search method for the next overlap call. Zero inherits the
 /// indexing method. Values 1 through 4 are spherical, dictionary, PCA and Hybrid.
 export fn ze_overlap_set_next_method(e: *Engine, method: u32) i32 {
@@ -849,18 +841,6 @@ export fn ze_overlap_set_next_bandwidth(e: *Engine, bandwidth: u32) i32 {
     return @intCast(if (bandwidth == 0) e.set.bandwidth else bandwidth);
 }
 
-/// V2 keeps Component/State ABI and adds 32-byte per-cell Progress.
-export fn ze_overlap_cells_v2(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize) i32 {
-    const residual = e.takeOverlapSearch();
-    if (primary > 1) return failed(e, "overlap_cells", error.BadPrimaryMode);
-    e.overlapCellsV2(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], residual) catch |err| return failed(e, "overlap_cells", err);
-    return 0;
-}
-export fn ze_overlap_inspect(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, out: [*]f32, len: usize) i32 {
-    e.cancel.set(false);
-    e.overlapInspect(cell, components[0..n], selected, out[0..len]) catch |err| return failed(e, "overlap_inspect", err);
-    return 0;
-}
 /// Native IPF colors for arbitrary fitted poses, exactly the stored-map key path.
 export fn ze_orientation_colors(e: *Engine, q: [*]const f32, phases: [*]const i32, n: usize, direction: u32, out: [*]u8, len: usize) i32 {
     if (direction > 2 or len != n * 4) return failed(e, "orientation_colors", error.BadLength);
@@ -882,14 +862,6 @@ export fn ze_orientation_colors(e: *Engine, q: [*]const f32, phases: [*]const i3
         for (0..3) |j| px[j] = @intFromFloat(@round(255 * std.math.clamp(c[j], 0, 1)));
         px[3] = 255;
     }
-    return 0;
-}
-
-/// Numerical seam: normalize supplied target/templates on the GPU and solve NNLS.
-export fn ze_overlap_fit(e: *Engine, target: [*]const f32, templates: [*]const f32, n: u32, k: u32, h: u32, w: u32, amplitudes: [*]f32, residual: [*]f32, states: [*]engine.overlap.State) i32 {
-    if (n == 0 or k == 0 or k > 4 or h == 0 or w == 0) return failed(e, "overlap_fit", error.BadLength);
-    const px = @as(usize, h) * w;
-    e.fitOverlapProjections(target[0 .. n * px], templates[0 .. k * n * px], n, k, h, w, amplitudes[0 .. n * k], residual[0 .. n * px], states[0..n]) catch |err| return failed(e, "overlap_fit", err);
     return 0;
 }
 
@@ -1221,127 +1193,63 @@ export fn ze_profile_report(e: *Engine, buf: [*]u8, cap: usize) usize {
     return e.g.profileReport(buf[0..cap]);
 }
 
-/// Optimizer semantics are independent of the stable V3 fit/inspection ABI.
-export fn ze_overlap_optimizer_version() u32 {
-    return 2;
-}
-
-/// V3 opt-in shared nuisance fitting. Theta is cell-major, seven f32 values.
-export fn ze_overlap_cells_v3(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize) i32 {
-    const residual = e.takeOverlapSearch();
-    if (primary > 1) return failed(e, "overlap_cells", error.BadPrimaryMode);
-    e.overlapCellsV3(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], residual) catch |err| return failed(e, "overlap_cells", err);
-    return 0;
-}
-export fn ze_overlap_inspect_v3(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
-    e.cancel.set(false);
-    if (theta_len != 7) return failed(e, "overlap_inspect", error.BadLength);
-    const lo = [_]f32{ 0, -1.386295, 0.25, 0.6, 0.6, -0.15, -0.15 };
-    const hi = [_]f32{ 5, 1.386295, 8, 1.4, 1.4, 0.15, 0.15 };
-    for (theta[0..7], lo, hi) |v, l, h| if (!std.math.isFinite(v) or v < l or v > h) return failed(e, "overlap_inspect", error.BadNuisanceParameters);
-    e.overlapInspectV3(cell, components[0..n], selected, theta[0..7].*, out[0..len]) catch |err| return failed(e, "overlap_inspect", err);
-    return 0;
-}
-export fn ze_overlap_fit_v3(e: *Engine, target: [*]const f32, templates: [*]const f32, n: u32, k: u32, h: u32, w: u32, amplitudes: [*]f32, residual: [*]f32, states: [*]engine.overlap.State, theta: [*]engine.overlap_nuisance.Theta, mask: [*]const f32) i32 {
-    if (n == 0 or k == 0 or k > 4 or h == 0 or w == 0) return failed(e, "overlap_fit", error.BadLength);
-    const px = @as(usize, h) * w;
-    e.fitOverlapProjectionsV3(target[0 .. n * px], templates[0 .. k * n * px], n, k, h, w, amplitudes[0 .. n * k], residual[0 .. n * px], states[0..n], theta[0..n], mask[0..3].*) catch |err| return failed(e, "overlap_fit", err);
-    return 0;
-}
-
-/// Affine scalars actually used by the current-level nuisance projection. No GPU read.
-/// Rows: source mean, source SD, bake mean, bake SD, effective projected DC.
+/// The affine scalars of each phase's projection at the current level, no GPU read:
+/// source mean, source SD, bake mean, bake SD.
 export fn ze_overlap_phase_moments(e: *Engine, out: [*]f64, len: usize) i32 {
-    if (len != e.phases.items.len * 5) return failed(e, "overlap_phase_moments", error.BadLength);
-    const lv = e.levelOf(.search);
-    const level = @intFromEnum(lv);
+    if (len != e.phases.items.len * 4) return failed(e, "overlap_phase_moments", error.BadLength);
+    const level = @intFromEnum(e.levelOf(.search));
     for (e.phases.items, 0..) |*phase, i| {
-        const values = [_]f64{ phase.master.source_mean, phase.master.source_sd, phase.bake_mean[level], phase.bake_sd[level], e.overlapDC(phase, lv) };
-        @memcpy(out[i * 5 ..][0..5], &values);
+        const values = [_]f64{ phase.master.source_mean, phase.master.source_sd, phase.bake_mean[level], phase.bake_sd[level] };
+        @memcpy(out[i * 4 ..][0..4], &values);
     }
     return 0;
 }
 
-/// Explicit V4 contrast transfer. V3 remains the source-DC model for frozen replay.
-export fn ze_overlap_cells_v4(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize) i32 {
-    const residual = e.takeOverlapSearch();
-    if (primary > 1 or optimize > 1 or k == 0 or k > 4) return failed(e, "overlap_cells_v4", error.BadFlags);
-    const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_cells_v4", error.BadLength);
-    if (len != nk or state_len != n or progress_len != n or theta_len != n or norms_len != nk) return failed(e, "overlap_cells_v4", error.BadLength);
-    e.overlapCellsV4(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len], residual) catch |err| return failed(e, "overlap_cells_v4", err);
-    return 0;
-}
-export fn ze_overlap_inspect_v4(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
+/// Five images of one cell's fit (overlap_profile.inspect) at the frozen blur/gain parameters.
+export fn ze_overlap_inspect(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
     e.cancel.set(false);
-    if (theta_len != 7 or n == 0 or n > 4 or selected >= n) return failed(e, "overlap_inspect_v4", error.BadLength);
+    if (theta_len != 7 or n == 0 or n > 4 or selected >= n) return failed(e, "overlap_inspect", error.BadLength);
     const lo = [_]f32{ 0, -1.386295, 0.25, 0.6, 0.6, -0.15, -0.15 };
     const hi = [_]f32{ 5, 1.386295, 8, 1.4, 1.4, 0.15, 0.15 };
-    for (theta[0..7], lo, hi) |v, l, h| if (!std.math.isFinite(v) or v < l or v > h) return failed(e, "overlap_inspect_v4", error.BadNuisanceParameters);
-    e.overlapInspectV4(cell, components[0..n], selected, theta[0..7].*, out[0..len]) catch |err| return failed(e, "overlap_inspect_v4", err);
+    for (theta[0..7], lo, hi) |v, l, h| if (!std.math.isFinite(v) or v < l or v > h) return failed(e, "overlap_inspect", error.BadNuisanceParameters);
+    engine.overlap_profile.inspect(e, cell, components[0..n], selected, theta[0..7].*, out[0..len]) catch |err| return failed(e, "overlap_inspect", err);
     return 0;
 }
-export fn ze_overlap_fit_v4(e: *Engine, target: [*]const f32, templates: [*]const f32, n: u32, k: u32, h: u32, w: u32, amplitudes: [*]f32, residual: [*]f32, states: [*]engine.overlap.State, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, mask: [*]const f32, mask_len: usize, optimize: u32, norms: [*]f32, norms_len: usize) i32 {
-    if (n == 0 or k == 0 or k > 4 or h == 0 or w == 0 or optimize > 1) return failed(e, "overlap_fit_v4", error.BadFlags);
-    const px = std.math.mul(usize, h, w) catch return failed(e, "overlap_fit_v4", error.BadLength);
-    const np = std.math.mul(usize, n, px) catch return failed(e, "overlap_fit_v4", error.BadLength);
-    const knp = std.math.mul(usize, k, np) catch return failed(e, "overlap_fit_v4", error.BadLength);
-    const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_fit_v4", error.BadLength);
-    if (theta_len != n or norms_len != nk or mask_len != 3 or px > 131072) return failed(e, "overlap_fit_v4", error.BadLength);
-    for (mask[0..3]) |v| if (!std.math.isFinite(v)) return failed(e, "overlap_fit_v4", error.BadMask);
-    if (mask[2] < 0) return failed(e, "overlap_fit_v4", error.BadMask);
-    e.fitOverlapProjectionsV4(target[0..np], templates[0..knp], n, k, h, w, amplitudes[0..nk], residual[0..np], states[0..n], theta[0..theta_len], mask[0..3].*, optimize == 1, norms[0..norms_len]) catch |err| return failed(e, "overlap_fit_v4", err);
-    return 0;
-}
-
-/// V5: keep_n candidates per phase for each residual order, separate winner rank.
-export fn ze_overlap_cells_v5(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize) i32 {
-    const residual = e.takeOverlapSearch();
-    if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n < 1 or keep_n > 8) return failed(e, "overlap_cells_v5", error.BadFlags);
-    const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_cells_v5", error.BadLength);
-    if (len != nk or state_len != n or progress_len != n or theta_len != n or norms_len != nk or rank_len != nk) return failed(e, "overlap_cells_v5", error.BadLength);
-    e.overlapCellsV5(cells[0..n], k, primary == 1, out[0..len], states[0..state_len], progress[0..progress_len], theta[0..theta_len], optimize == 1, norms[0..norms_len], keep_n, winner_ranks[0..rank_len], residual) catch |err| return failed(e, "overlap_cells_v5", err);
+/// Numerical seam: normalize supplied target and templates on the GPU and solve the NNLS.
+export fn ze_overlap_fit(e: *Engine, target: [*]const f32, templates: [*]const f32, n: u32, k: u32, h: u32, w: u32, amplitudes: [*]f32, residual: [*]f32, states: [*]engine.overlap.State, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, mask: [*]const f32, mask_len: usize, optimize: u32, norms: [*]f32, norms_len: usize) i32 {
+    if (n == 0 or k == 0 or k > 4 or h == 0 or w == 0 or optimize > 1) return failed(e, "overlap_fit", error.BadFlags);
+    const px = std.math.mul(usize, h, w) catch return failed(e, "overlap_fit", error.BadLength);
+    const np = std.math.mul(usize, n, px) catch return failed(e, "overlap_fit", error.BadLength);
+    const knp = std.math.mul(usize, k, np) catch return failed(e, "overlap_fit", error.BadLength);
+    const nk = std.math.mul(usize, n, k) catch return failed(e, "overlap_fit", error.BadLength);
+    if (theta_len != n or norms_len != nk or mask_len != 3) return failed(e, "overlap_fit", error.BadLength);
+    for (mask[0..3]) |v| if (!std.math.isFinite(v)) return failed(e, "overlap_fit", error.BadMask);
+    if (mask[2] < 0) return failed(e, "overlap_fit", error.BadMask);
+    engine.overlap_profile.fitProjections(e, target[0..np], templates[0..knp], n, k, h, w, amplitudes[0..nk], residual[0..np], states[0..n], theta[0..theta_len], mask[0..3].*, optimize == 1, norms[0..norms_len]) catch |err| return failed(e, "overlap_fit", err);
     return 0;
 }
 
-/// Versioned host-only provenance in V5 progress._pad for keep_n>1,K>=3.
-export fn ze_overlap_trajectory_version() u32 {
-    return 1;
-}
-
-/// V6 overlap-private profiled model competition. All sizes are element counts,
-/// including source_q (one four-float quaternion per output component) and
-/// events (one 64-byte Event per slot). A failing call publishes zero events.
-export fn ze_overlap_profile_version() u32 {
-    return 3;
-}
-
-export fn ze_overlap_profile_selection_version() u32 {
-    return 2;
-}
-
-export fn ze_overlap_stage_gate_version() u32 {
-    return 1;
-}
-
+/// Events one overlap call can write: give ze_overlap_cells at least this many.
 export fn ze_overlap_profile_trace_capacity(e: *Engine, n: usize, k: u32, keep_n: u32) usize {
     return engine.overlap_profile.traceCapacity(n, e.phases.items.len, k, keep_n) catch 0;
 }
 
-/// Explicit opt-in. Enable orientation polishing, residual screening, or both.
-/// Call V4/V5 for the legacy fixed-pose, unscreened overlap trajectory.
-export fn ze_overlap_cells_v6(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize, options: *const engine.overlap_profile.WireOptions, source_q: [*][4]f32, source_len: usize, events: [*]engine.overlap_profile.Event, event_capacity: usize, event_count: *usize) i32 {
+/// Overlap components of `cells` (overlap_profile.fitCells). All sizes are element counts,
+/// including source_q (one four-float quaternion per output component) and events (one
+/// 64-byte Event per slot). A failing call publishes zero events.
+export fn ze_overlap_cells(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize, options: *const engine.overlap_profile.WireOptions, source_q: [*][4]f32, source_len: usize, events: [*]engine.overlap_profile.Event, event_capacity: usize, event_count: *usize) i32 {
     const residual = e.takeOverlapSearch();
     event_count.* = 0;
-    if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n == 0 or keep_n > 8) return failed(e, "overlap_cells_v6", error.BadFlags);
-    if (options.size != @sizeOf(engine.overlap_profile.WireOptions) and options.size != @sizeOf(engine.overlap_profile.WireStageOptions)) return failed(e, "overlap_cells_v6", error.BadProfileOptions);
-    const decoded = engine.overlap_profile.Options.decode(options, k) orelse return failed(e, "overlap_cells_v6", error.BadProfileOptions);
-    event_count.* = e.overlapCellsV6(cells[0..n], k, primary == 1, .{
+    if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n == 0 or keep_n > 8) return failed(e, "overlap_cells", error.BadFlags);
+    if (options.size != @sizeOf(engine.overlap_profile.WireOptions) and options.size != @sizeOf(engine.overlap_profile.WireStageOptions)) return failed(e, "overlap_cells", error.BadProfileOptions);
+    const decoded = engine.overlap_profile.Options.decode(options, k) orelse return failed(e, "overlap_cells", error.BadProfileOptions);
+    event_count.* = engine.overlap_profile.fitCells(e, cells[0..n], k, primary == 1, .{
         .components = out[0..len],
         .states = states[0..state_len],
         .progress = progress[0..progress_len],
         .theta = theta[0..theta_len],
         .norms = norms[0..norms_len],
         .ranks = winner_ranks[0..rank_len],
-    }, optimize == 1, keep_n, decoded, source_q[0..source_len], events[0..event_capacity], residual) catch |err| return failed(e, "overlap_cells_v6", err);
+    }, optimize == 1, keep_n, decoded, source_q[0..source_len], events[0..event_capacity], residual) catch |err| return failed(e, "overlap_cells", err);
     return 0;
 }

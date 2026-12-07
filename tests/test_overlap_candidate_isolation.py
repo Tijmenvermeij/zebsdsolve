@@ -65,7 +65,7 @@ class CandidateIsolation(unittest.TestCase):
                 s.set_patterns(target[None, None])
                 s.index()
                 stored = {k: v.copy() for k, v in s.results().items() if isinstance(v, np.ndarray)}
-                result = s.overlap_cells([0], max_components=2, primary='stored', blur_gain=True, gain_domain='contrast')
+                result = s.overlap_cells([0], max_components=2, primary='stored', blur_gain=True)
                 self.assertEqual(int(result['retained_order'][0]), 2)
                 self.assertEqual(sorted(result['phase'][0].tolist()), [0, 1])
                 self.assertTrue(result['objective_valid'][0])

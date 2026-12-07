@@ -37,14 +37,12 @@ const WARM_MAX = 400;
 
 export const overlapStopReasons = Object.freeze(["running","component_limit","flat_residual","no_proposal","unresolved_addition","boundary","missing_primary","flat_target","attempt_limit","invalid_target","stale_primary","residual_screen","replacement_limit","stage_improvement"]);
 
-export function overlapBlurGainMetadata(enabled, theta, runtimeExports={}) {
+export function overlapBlurGainMetadata(enabled, theta) {
   if(!enabled)return {blur_gain:false};
-  const version=runtimeExports.ze_overlap_optimizer_version?.()??1;
-  if(version!==1 && version!==2)throw new RangeError(`unsupported overlap optimizer metadata version ${version}`);
-  const fine=version===2?{log_rho_polish_steps:[.04375,.021875,.0109375,.00546875],joint_singleton_seeds:"coarse_snapshot_then_polished_after_coordinates"}:{};
   return {blur_gain:true,blur_gain_theta:Float32Array.from(theta),model:"shared_blur_gain_prepared_projection_nnls",
     blur_gain_parameter_names:["sigma","log_rho","power","axis_y","axis_x","offset_y","offset_x"],
-    blur_gain_optimizer:{method:"bounded_coordinate_pattern_search_variable_projection",version,max_evaluations:version===2?104:92,singleton_max_evaluations:version===2?96:88,initial_steps:[1.5,.35,2,.2,.2,.06,.06],scales:[1,.5,.25],sweeps_per_scale:2,...fine,
+    blur_gain_optimizer:{method:"bounded_coordinate_pattern_search_variable_projection",version:2,max_evaluations:104,singleton_max_evaluations:96,initial_steps:[1.5,.35,2,.2,.2,.06,.06],scales:[1,.5,.25],sweeps_per_scale:2,
+      log_rho_polish_steps:[.04375,.021875,.0109375,.00546875],joint_singleton_seeds:"coarse_snapshot_then_polished_after_coordinates",
       bounds:[[0,5],[-Math.log(4),Math.log(4)],[.25,8],[.6,1.4],[.6,1.4],[-.15,.15],[-.15,.15]],sigma_units:"effective_fit_pixels",gain_domain:"prepared_master",physical_fractions:false,
       convergence:"fixed_budget_local_search",best_single:"independently_optimized_per_discovered_pose",best_single_refinement:"winning_joint_theta_single_projection",pixel_sse:"direct_parallel_64_lanes"}};
 }
@@ -529,31 +527,13 @@ function ioImports(state) {
 }
 
 
-/** Decode host provenance only for the capability/version that owns offset 28. */
-export function overlapTrajectoryMetadata(out, progress, keepN, k, version=0) {
-  const n=out.retained_order.length;
-  if(keepN>1&&k>=3&&![0,1].includes(version))throw new Error(`unsupported overlap trajectory version ${version}`);
-  if(keepN>1&&k>=3&&version===1){
-    const pv=new DataView(progress.buffer,progress.byteOffset,progress.byteLength);
-    return {trajectory_selection:"best_valid_final_sse_of_pooled_and_rank1_v1",
-      trajectory_source:Int32Array.from({length:n},(_,b)=>{
-        const source=pv.getUint32(b*32+28,true);
-        if(![0,1,0xffffffff].includes(source))throw new Error("invalid V5 overlap trajectory provenance");
-        return source===0xffffffff?-1:source;
-      })};
-  }
-  return {trajectory_selection:k===1?"ordinary_primary_only_v1":keepN===1?"rank1_only_v1":"greedy_pooled_v5",
-    trajectory_source:Int32Array.from({length:n},(_,b)=>out.retained_order[b]>0&&out.objective_valid[b]&&Number.isFinite(out.sse[b])&&out.sse[b]>=0&&Number.isFinite(out.initial_sse[b])&&out.initial_sse[b]>1e-12?(keepN>1&&k>1?1:0):-1)};
-}
-
-/** V6 request-local trace; cells map local indices back to immutable scan IDs. */
-export function decodeOverlapProfileEvents(bytes, cells, selectionVersion=1, staged=false) {
-  const flagMask = staged ? 4095 : selectionVersion === 2 ? 1023 : 255;
-  if(bytes.byteLength%64)throw new RangeError("V6 overlap trace must contain complete 64-byte events");
+/** The request-local overlap trace; cells map local indices back to immutable scan IDs. */
+export function decodeOverlapProfileEvents(bytes, cells) {
+  if(bytes.byteLength%64)throw new RangeError("overlap trace must contain complete 64-byte events");
   const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),events=[];
   for(let o=0;o<bytes.byteLength;o+=64){
     const cell_index=v.getUint32(o,true),branch=v.getUint32(o+4,true),flags=v.getUint32(o+24,true);
-    if(cell_index>=cells.length||branch>1||(flags&~flagMask))throw new Error("invalid V6 overlap event");
+    if(cell_index>=cells.length||branch>1||(flags&~4095))throw new Error("invalid overlap event");
     events.push({cell_index,cell:Number(cells[cell_index]),branch,order:v.getUint32(o+8,true),attempt:v.getUint32(o+12,true),
       phase:v.getInt32(o+16,true),rank:v.getInt32(o+20,true),flags,result_order:v.getUint32(o+28,true),
       source_q:Array.from({length:4},(_,j)=>v.getFloat32(o+32+j*4,true)),residual_ncc:v.getFloat32(o+48,true),
@@ -564,7 +544,7 @@ export function decodeOverlapProfileEvents(bytes, cells, selectionVersion=1, sta
 
 // Exports that never wait (plain calls); every other function export may suspend (on the GPU
 // or on a file read) and is called through WebAssembly.promising.
-const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_optimizer_version", "ze_overlap_trajectory_version", "ze_overlap_profile_version", "ze_overlap_profile_selection_version", "ze_overlap_stage_gate_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
+const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
   "ze_has_acquisition_calibration", "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
   "ze_get_geometry", "ze_set_geometry", "ze_clear_phases", "ze_phase_count", "ze_phase_info", "ze_pattern_shape", "ze_nlpar_view",
   "ze_seed_source_roi", "ze_stored_primary_validity", "ze_phase_generation", "ze_orientation_colors", "ze_pc_scores", "ze_fit_patterns", "ze_results", "ze_map", "ze_ipf_key", "ze_export", "ze_frame", "ze_set_frame", "ze_export_snapshot", "ze_export_oxford_snapshot", "ze_result_checkpoint", "ze_restore_result_checkpoint", "ze_result_chance", "ze_bunge", "ze_reduce", "ze_disorientation", "ze_shader",
@@ -1580,7 +1560,7 @@ export class Zebsdsolve {
   /** Candidate overlap fit; flat arrays use [cell, discovery slot, quaternion].
    * Stored primary mode requires the exact current primary context. Missing cells
    * return stop_reason=6. Caller commits a batch only after successful resolution. */
-  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,gainDomain="contrast",keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth,residualMethod=null}={}) {
+  overlapCells(cells, {maxComponents=2, primary="search",fitBlurGain=false,keepN=1,polish=false,refitBlurGainAfterPolish=false,minResidualNcc=null,minStageImprovement=null,polishRadiusDeg=1,residualBandwidth,residualMethod=null}={}) {
     if (residualMethod !== null && !METHODS.includes(residualMethod)) throw new RangeError("Unknown residual method");
     if(residualBandwidth!==undefined && (!Number.isInteger(residualBandwidth) || (residualBandwidth!==0 && (residualBandwidth<8 || residualBandwidth>256))))throw new RangeError("residualBandwidth must be 0 (primary) or an integer from 8 to 256");
     if(typeof polish!=="boolean")throw new RangeError("polish must be a boolean");
@@ -1597,32 +1577,13 @@ export class Zebsdsolve {
           Array.from(minStageImprovement).some((v, i) => i >= maxComponents - 1 ? v !== null : !Number.isFinite(v) || v < 0 || v > 1)) {
         throw new RangeError("Enter a ΔSSE minimum in [0, 1] for each requested addition, with null for unused stages");
       }
-      if (this.x.ze_overlap_stage_gate_version?.() !== 1) throw new Error("Stage improvement requires a current WASM overlap module");
       requestedStageImprovement = [...minStageImprovement];
       stageMinimum = requestedStageImprovement.map(v => v === null ? null : Math.fround(v));
     }
     const requestedMinResidualNcc=minResidualNcc;
     if(minResidualNcc!==null)minResidualNcc=Math.fround(minResidualNcc);
     polishRadiusDeg=Math.fround(polishRadiusDeg);
-    const profile=polish||minResidualNcc!==null;
-    let profileVersion = 1, selectionVersion = 1;
-    if(profile){
-      if(gainDomain!=="contrast")throw new RangeError("overlap profiling requires contrast gain");
-      if(!this.x.ze_overlap_cells_v6||!this.x.ze_overlap_profile_version||!this.x.ze_overlap_profile_trace_capacity)throw new Error("overlap profiling requires WASM V6 support; load a current module");
-      profileVersion = this.x.ze_overlap_profile_version();
-      if (![1, 2, 3].includes(profileVersion)) throw new Error("unsupported overlap profile version");
-      if (polish && fitBlurGain && profileVersion < 2) throw new Error("Polishing with blur/gain requires an updated WASM module");
-      selectionVersion = this.x.ze_overlap_profile_selection_version?.() ?? 1;
-      if (![1, 2].includes(selectionVersion)) throw new Error("unsupported overlap selection version");
-    }
-    if(!["contrast","source_dc"].includes(gainDomain))throw new RangeError("gainDomain must be contrast or source_dc");
     if(!Number.isInteger(keepN)||keepN<1||keepN>8)throw new RangeError("keepN must be an integer from 1 through 8");
-    if(keepN>1&&maxComponents>1){
-      if(gainDomain!=="contrast")throw new RangeError("keepN > 1 requires contrast gain");
-      if(!this.x.ze_overlap_cells_v5)throw new Error("keepN > 1 requires WASM V5 overlap support; load a current module");
-    }
-    const contrast=gainDomain==="contrast";
-    if(contrast&&!this.x.ze_overlap_cells_v4)throw new Error("contrast gain requires WASM V4 overlap support; load a current module or explicitly use gainDomain:'source_dc'");
     if(!Number.isInteger(maxComponents)||maxComponents<1||maxComponents>4)throw new RangeError("maxComponents must be 1..4");
     if(!["search","stored"].includes(primary))throw new RangeError("primary must be search or stored");
     cells=Array.from(cells,Number);
@@ -1636,108 +1597,78 @@ export class Zebsdsolve {
         throw new RangeError("Residual bandwidth requires Spherical residual indexing");
 
       const n=cells.length,k=maxComponents,cp=f.alloc(n*k*32),sp=f.alloc(n*64),mp=f.alloc(n*32);
-      const tp=fitBlurGain||contrast?f.alloc(n*7*4):0,np=contrast?f.alloc(n*k*4):0;
-      const wp=profile||keepN>1&&k>1?f.alloc(n*k*4):0;
+      const tp=f.alloc(n*7*4),np=f.alloc(n*k*4),wp=f.alloc(n*k*4);
       let profileEvents=[],sourceQ=null;
-      const trajectoryVersion=keepN>1&&k>=3&&this.x.ze_overlap_trajectory_version?this.x.ze_overlap_trajectory_version():0;
-      if(![0,1].includes(trajectoryVersion))throw new Error(`unsupported overlap trajectory version ${trajectoryVersion}`);
-      const setBandwidth=this.x.ze_overlap_set_next_bandwidth;
-      if(residualBandwidth && !setBandwidth)throw new Error("Custom residual bandwidth requires a current WASM module");
-      const setMethod = this.x.ze_overlap_set_next_method;
-      if (residualMethod !== null && !setMethod) throw new Error("Residual method selection requires a current WASM module");
       let usedBandwidth=method==="spherical" ? settings.bandwidth : null;
       try {
-        if (setMethod) this._check(setMethod(this.e, maxComponents > 1 ? METHODS.indexOf(residualMethod) + 1 : 0), "overlap method");
-        if (setBandwidth && method === "spherical") usedBandwidth=this._check(setBandwidth(this.e,residualBandwidth??0),"overlap bandwidth") || null;
-        if(profile){
-          const capacity=this.x.ze_overlap_profile_trace_capacity(this.e,n,k,keepN);
-          if(n&&(!Number.isSafeInteger(capacity)||capacity<=0))throw new Error("invalid V6 overlap trace capacity");
-          const optionsSize = staged ? 28 : 16;
-          const options=f.alloc(optionsSize),ov=new DataView(this.mem,options,optionsSize);
-          ov.setUint32(0,optionsSize,true);ov.setUint32(4,(polish?1:0)|(minResidualNcc!==null?2:0)|(selectionVersion===2?4:0)|(refitBlurGainAfterPolish?8:0),true);
-          ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);
-          if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(16+4*i,v??0,true));
-          const qp=f.alloc(n*k*16),ep=f.alloc(capacity*64),countp=f.alloc(4);
-          this._check(await this.x.ze_overlap_cells_v6(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k,options,qp,n*k,ep,capacity,countp),"overlap_cells_v6");
-          const count=new DataView(this.mem,countp,4).getUint32(0,true);
-          if(count>capacity)throw new Error("V6 overlap trace exceeds allocated capacity");
-          sourceQ=new Float32Array(this.mem,qp,n*k*4).slice();
-          profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*64),cells,selectionVersion,staged);
-        }else if(contrast&&keepN>1&&k>1)this._check(await this.x.ze_overlap_cells_v5(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k),"overlap_cells_v5");
-        else if(contrast)this._check(await this.x.ze_overlap_cells_v4(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,cp,n*k,sp,n,mp,n,tp,n,np,n*k),"overlap_cells_v4");
-        else if(fitBlurGain)this._check(await this.x.ze_overlap_cells_v3(this.e,f.u64(cells),n,k,primary==="stored"?1:0,cp,n*k,sp,n,mp,n,tp,n),"overlap_cells");
-        else this._check(await this.x.ze_overlap_cells_v2(this.e,f.u64(cells),n,k,primary==="stored"?1:0,cp,n*k,sp,n,mp,n),"overlap_cells");
+        this._check(this.x.ze_overlap_set_next_method(this.e, maxComponents > 1 ? METHODS.indexOf(residualMethod) + 1 : 0), "overlap method");
+        if (method === "spherical") usedBandwidth=this._check(this.x.ze_overlap_set_next_bandwidth(this.e,residualBandwidth??0),"overlap bandwidth") || null;
+        const capacity=this.x.ze_overlap_profile_trace_capacity(this.e,n,k,keepN);
+        if(n&&(!Number.isSafeInteger(capacity)||capacity<=0))throw new Error("invalid overlap trace capacity");
+        const optionsSize = staged ? 28 : 16;
+        const options=f.alloc(optionsSize),ov=new DataView(this.mem,options,optionsSize);
+        ov.setUint32(0,optionsSize,true);ov.setUint32(4,(polish?1:0)|(minResidualNcc!==null?2:0)|(refitBlurGainAfterPolish?8:0),true);
+        ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);
+        if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(16+4*i,v??0,true));
+        const qp=f.alloc(n*k*16),ep=f.alloc(capacity*64),countp=f.alloc(4);
+        this._check(await this.x.ze_overlap_cells(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k,options,qp,n*k,ep,capacity,countp),"overlap_cells");
+        const count=new DataView(this.mem,countp,4).getUint32(0,true);
+        if(count>capacity)throw new Error("overlap trace exceeds allocated capacity");
+        sourceQ=new Float32Array(this.mem,qp,n*k*4).slice();
+        profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*64),cells);
       } finally {
         // Also clear on an ABI validation failure before the engine consumes it.
-        if(setBandwidth)setBandwidth(this.e,0);
-        if(setMethod)setMethod(this.e,0);
+        this.x.ze_overlap_set_next_bandwidth(this.e,0);
+        this.x.ze_overlap_set_next_method(this.e,0);
       }
       const out=decodeOverlapArrays(new Uint8Array(this.mem,cp,n*k*32).slice(),new Float32Array(this.mem,sp,n*16).slice(),new Uint8Array(this.mem,mp,n*32).slice(),cells,k);
-      out.winner_rank=wp?new Int32Array(this.mem,wp,n*k).slice():Int32Array.from(out.phase,(phase,i)=>phase<0?-1:i%k===0?0:1);
+      out.winner_rank=new Int32Array(this.mem,wp,n*k).slice();
       Object.assign(out,{keep_n:keepN,candidate_method:method,requested_residual_method:residualMethod,
         candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
-      Object.assign(out,overlapTrajectoryMetadata(out,new Uint8Array(this.mem,mp,n*32),keepN,k,trajectoryVersion));
-      if(profile){
-        const pv=new DataView(this.mem,mp,n*32);
-        Object.assign(out,{profile_version:profileVersion,selection_version:selectionVersion,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,
-          source_quaternions:sourceQ,profile_events:profileEvents,requested_min_residual_ncc:requestedMinResidualNcc,profile_precision:"f32",
-          component_axis:"selected support order; source poses and events retain proposal provenance",
-          trajectory_selection:selectionVersion===2?"profiled_achieved_supports_v2":"profiled_complete_trajectories_v1",
-          trajectory_source:Int32Array.from({length:n},(_,b)=>{const p=pv.getUint32(b*32+28,true);if(![0,1,0xffffffff].includes(p))throw Error("invalid V6 overlap trajectory provenance");return p===0xffffffff?-1:p;}),
-          residual_screen:{enabled:minResidualNcc!==null,minimum:minResidualNcc,comparison:"finite inclusive >= before fitting each proposal",confidence_calibrated:false}});
-        if (staged) out.stage_gate = {
-          version:1, minimum:stageMinimum, requested_minimum:requestedStageImprovement,
-          orders:[2,3,4], comparison:"(strongest lower-order SSE in the same branch and round minus best joint SSE) divided by original prepared-pattern energy",
-          joint_candidate:"positive addition only; residual NCC screened first",
-          confidence_calibrated:false,
-        };
-      }
+      const pv=new DataView(this.mem,mp,n*32);
+      Object.assign(out,{profile_version:3,selection_version:2,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,
+        source_quaternions:sourceQ,profile_events:profileEvents,requested_min_residual_ncc:requestedMinResidualNcc,profile_precision:"f32",
+        component_axis:"selected support order; source poses and events retain proposal provenance",
+        trajectory_selection:"profiled_achieved_supports_v2",
+        trajectory_source:Int32Array.from({length:n},(_,b)=>{const p=pv.getUint32(b*32+28,true);if(![0,1,0xffffffff].includes(p))throw Error("invalid overlap trajectory provenance");return p===0xffffffff?-1:p;}),
+        residual_screen:{enabled:minResidualNcc!==null,minimum:minResidualNcc,comparison:"finite inclusive >= before fitting each proposal",confidence_calibrated:false}});
+      if (staged) out.stage_gate = {
+        version:1, minimum:stageMinimum, requested_minimum:requestedStageImprovement,
+        orders:[2,3,4], comparison:"(strongest lower-order SSE in the same branch and round minus best joint SSE) divided by original prepared-pattern energy",
+        joint_candidate:"positive addition only; residual NCC screened first",
+        confidence_calibrated:false,
+      };
       const rp=f.alloc(16),hasROI=primary==="stored"&&this.x.ze_seed_source_roi(this.e,rp);
       const seed_source_roi=hasROI?Array.from(new Uint32Array(this.mem,rp,4)):null;
-      const metadata=overlapBlurGainMetadata(fitBlurGain,fitBlurGain?new Float32Array(this.mem,tp,n*7):null,this.x);
-      Object.assign(metadata,{fit_model:contrast?"contrast_gain_v1":"source_dc_gain_v1",gain_domain:gainDomain});
-      if(contrast){
-        Object.assign(out,metadata);
-        Object.assign(metadata,contrastBasisMetadata(out,new Float32Array(this.mem,np,n*k),new Float32Array(this.mem,tp,n*7)));
-        const settings=this.settings;
-        metadata.contrast_basis_preparation=Object.fromEntries(["master_smooth","clahe","bandpass"].map(key=>[key,settings[key]]));
-      }
-      if(fitBlurGain||contrast){
-        const phases=this.phases.length,moments=f.alloc(phases*5*8);
-        this._check(this.x.ze_overlap_phase_moments(this.e,moments,phases*5),"overlap_phase_moments");
-        const values=new Float64Array(this.mem,moments,phases*5),rows=Array.from({length:phases},(_,i)=>Array.from(values.slice(i*5,(i+1)*5)));
-        if(contrast){
-          const provenance={phase_moment_names:["source_mean","source_sd","bake_mean","bake_sd"],phase_moments:rows.map(row=>row.slice(0,4)),source_dc_restored:false};
-          Object.assign(metadata.contrast_basis_preparation,provenance);
-          if(fitBlurGain)Object.assign(metadata.blur_gain_optimizer,provenance);
-        }else Object.assign(metadata.blur_gain_optimizer,{phase_moment_names:["source_mean","source_sd","bake_mean","bake_sd","effective_dc"],phase_moments:rows,phase_dc:rows.map(row=>row[4]),dc_units:"baked_master_standard_deviations"});
-      }
-      if(profile){
-        Object.assign(metadata,{active_count_definition:"strictly_positive_compacted_support_size",fitted_count_definition:"amplitude_above_1e-6_display_only",
-          profile_optimizer:{version:profileVersion,enabled:polish,geometry:"fixed",trust_centre:"immutable_native_source_pose",radius_deg:polishRadiusDeg,
-            ...(profileVersion >= 3 ? {
-              method:"conditional_detector_gauss_newton",scope:"retained_support_after_discovery",
-              minimum_retained_components:maxComponents===1?1:2,
-              target:"original_prepared_minus_other_frozen_contributions",
-              angular_iterations:settings.refine_iters,max_angular_step_deg:settings.refine_step,
-              nuisance_schedule:fitBlurGain?(refitBlurGainAfterPolish?"discovery_then_isolated_endpoint":"discovery_only"):"disabled",
-              publication_weights:"final_joint_nnls",event_metrics:"discovery_before_orientation_refinement"
-            } : {
-              method:"bounded_crystal_frame_axis_poll_variable_projection",
-              singleton_starts_x_radius_factors:[0,.5,-.5],joint_starts:1,angular_step_radius_factors:[.5,.25,.125],max_sweeps_per_scale:2,
-              nuisance_schedule:fitBlurGain?(refitBlurGainAfterPolish?"full_at_entry_and_after_final_pose_change":"full_at_entry"):"disabled",
-            }),
-            max_replacements_per_attempted_order:2,
-            best_single_scope:"strongest_achieved_across_eligible_supports_and_both_complete_histories"}});
-        if(fitBlurGain){const optimizer=metadata.blur_gain_optimizer;
-          optimizer.max_evaluations_per_inner_joint_search=optimizer.max_evaluations;delete optimizer.max_evaluations;
-          optimizer.max_evaluations_per_inner_singleton_search=optimizer.singleton_max_evaluations;delete optimizer.singleton_max_evaluations;
-          Object.assign(optimizer,{evaluation_bound_scope:"one_inner_search_not_total_profile",best_single:"strongest_achieved_singleton_across_candidates_and_complete_histories",
-            best_single_refinement:profileVersion >= 3 ? "discovery_pose_and_nuisance_fit" : "same_objective_bounded_pose_and_nuisance_profiles_when_enabled",joint_singleton_seeds:{k1:"separate_coarse_and_polished_theta_tables",k_gt_1:"same_achieved_member_theta_in_both_seed_tables"}});
-        }
+      const metadata=overlapBlurGainMetadata(fitBlurGain,fitBlurGain?new Float32Array(this.mem,tp,n*7):null);
+      Object.assign(metadata,{fit_model:"contrast_gain_v1",gain_domain:"contrast"});
+      Object.assign(out,metadata);
+      Object.assign(metadata,contrastBasisMetadata(out,new Float32Array(this.mem,np,n*k),new Float32Array(this.mem,tp,n*7)));
+      metadata.contrast_basis_preparation=Object.fromEntries(["master_smooth","clahe","bandpass"].map(key=>[key,settings[key]]));
+      const phases=this.phases.length,moments=f.alloc(phases*4*8);
+      this._check(this.x.ze_overlap_phase_moments(this.e,moments,phases*4),"overlap_phase_moments");
+      const values=new Float64Array(this.mem,moments,phases*4);
+      const provenance={phase_moment_names:["source_mean","source_sd","bake_mean","bake_sd"],phase_moments:Array.from({length:phases},(_,i)=>Array.from(values.slice(i*4,(i+1)*4))),source_dc_restored:false};
+      Object.assign(metadata.contrast_basis_preparation,provenance);
+      if(fitBlurGain)Object.assign(metadata.blur_gain_optimizer,provenance);
+      Object.assign(metadata,{active_count_definition:"strictly_positive_compacted_support_size",fitted_count_definition:"amplitude_above_1e-6_display_only",
+        profile_optimizer:{version:3,enabled:polish,geometry:"fixed",trust_centre:"immutable_native_source_pose",radius_deg:polishRadiusDeg,
+          method:"conditional_detector_gauss_newton",scope:"retained_support_after_discovery",
+          minimum_retained_components:maxComponents===1?1:2,
+          target:"original_prepared_minus_other_frozen_contributions",
+          angular_iterations:settings.refine_iters,max_angular_step_deg:settings.refine_step,
+          nuisance_schedule:fitBlurGain?(refitBlurGainAfterPolish?"discovery_then_isolated_endpoint":"discovery_only"):"disabled",
+          publication_weights:"final_joint_nnls",event_metrics:"discovery_before_orientation_refinement",
+          max_replacements_per_attempted_order:2,
+          best_single_scope:"strongest_achieved_across_eligible_supports_and_both_complete_histories"}});
+      if(fitBlurGain){const optimizer=metadata.blur_gain_optimizer;
+        optimizer.max_evaluations_per_inner_joint_search=optimizer.max_evaluations;delete optimizer.max_evaluations;
+        optimizer.max_evaluations_per_inner_singleton_search=optimizer.singleton_max_evaluations;delete optimizer.singleton_max_evaluations;
+        Object.assign(optimizer,{evaluation_bound_scope:"one_inner_search_not_total_profile",best_single:"strongest_achieved_singleton_across_candidates_and_complete_histories",
+          best_single_refinement:"discovery_pose_and_nuisance_fit",joint_singleton_seeds:{k1:"separate_coarse_and_polished_theta_tables",k_gt_1:"same_achieved_member_theta_in_both_seed_tables"}});
       }
       return Object.assign(out,metadata,{primary,seed_source_roi,geometry:this.geometry,settings,phases:this.phases,oxford_detector_attitude_version:this.detectorAttitudeVersion,
-        residual_bandwidth:usedBandwidth,target_noise_weighting:setMethod ? "none" : undefined});
+        residual_bandwidth:usedBandwidth,target_noise_weighting:"none"});
     }));
   }
 
@@ -1765,15 +1696,10 @@ export class Zebsdsolve {
         v.setFloat32(j*32+24,result.proposal_ncc?.[index]??0,true);v.setFloat32(j*32+28,result.proposal_nmi?.[index]??0,true);
       }
       const [h,w]=this.shape(),px=h*w,out=f.alloc(5*px*4);
-      const fitModel=result.fit_model??"source_dc_gain_v1";
-      if(!["contrast_gain_v1","source_dc_gain_v1"].includes(fitModel))throw new RangeError(`unsupported overlap fit_model ${fitModel}`);
-      if(fitModel==="contrast_gain_v1"||result.blur_gain){
-        const theta=Float32Array.from(result.blur_gain_theta.slice(row*7,(row+1)*7));
-        if(theta.length!==7)throw new RangeError("expected seven frozen blur/gain parameters");
-        const inspect=fitModel==="contrast_gain_v1"?this.x.ze_overlap_inspect_v4:this.x.ze_overlap_inspect_v3;
-        if(!inspect)throw new Error("contrast inspection requires WASM V4 overlap support");
-        this._check(await inspect(this.e,BigInt(cell),cp,k,selectedComponent,f.f32(theta),7,out,5*px),"overlap_inspect");
-      }else this._check(await this.x.ze_overlap_inspect(this.e,BigInt(cell),cp,k,selectedComponent,out,5*px),"overlap_inspect");
+      if(result.fit_model!=="contrast_gain_v1")throw new RangeError("only contrast-gain overlap results can be inspected");
+      const theta=Float32Array.from(result.blur_gain_theta.slice(row*7,(row+1)*7));
+      if(theta.length!==7)throw new RangeError("expected seven frozen blur/gain parameters");
+      this._check(await this.x.ze_overlap_inspect(this.e,BigInt(cell),cp,k,selectedComponent,f.f32(theta),7,out,5*px),"overlap_inspect");
       const data=new Float32Array(this.mem,out,5*px).slice(),answer={shape:[h,w]};
       ["measured","conditional","selected_contribution","composite","residual"].forEach((key,i)=>answer[key]=data.slice(i*px,(i+1)*px));
       return answer;

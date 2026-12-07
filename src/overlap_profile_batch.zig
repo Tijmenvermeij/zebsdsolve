@@ -175,7 +175,7 @@ pub const Batch = struct {
                     const key = ProjectionKey.init(phase_id, pose);
                     const dest = column * n + lane;
                     if (cache.indices.get(key)) |slot| {
-                        g.copy(self.model.committed, slot * bytes, self.model.trial.bank, dest * bytes, bytes);
+                        g.copy(self.model.projections, slot * bytes, self.model.trial.bank, dest * bytes, bytes);
                         continue;
                     }
                     const pending = cache.pending.getOrPutAssumeCapacity(key);
@@ -204,7 +204,7 @@ pub const Batch = struct {
                 }
                 for (cache.keys[0..misses], 0..) |key, i| {
                     const slot = cache.insert(key);
-                    g.copy(self.fit.bank, i * bytes, self.model.committed, slot * bytes, bytes);
+                    g.copy(self.fit.bank, i * bytes, self.model.projections, slot * bytes, bytes);
                 }
             }
         }
@@ -219,7 +219,6 @@ pub const Batch = struct {
         const n = lanes.len;
         self.fit.n = @intCast(n);
         self.model.trial.n = @intCast(n);
-        self.model.contrast = true;
         self.model.optimize_enabled = self.optimize;
         const bytes = @as(u64, self.fit.px) * @sizeOf(f32);
         for (lanes, 0..) |job, lane| {

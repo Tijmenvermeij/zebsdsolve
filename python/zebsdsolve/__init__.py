@@ -812,7 +812,7 @@ class Solver:
                 "domain": "zero_mean_unit_norm_prepared_pattern",
                 "physical_fractions": False, "blur_gain_parity": False}
 
-    def overlap_cells(self, cells, max_components=2, primary="search", blur_gain=False, gain_domain="contrast", keep_n=1, polish=False, min_residual_ncc=None, polish_radius_deg=1.0, min_stage_improvement=None, refit_blur_gain_after_polish=False, residual_method=None):
+    def overlap_cells(self, cells, max_components=2, primary="search", blur_gain=False, keep_n=1, polish=False, min_residual_ncc=None, polish_radius_deg=1.0, min_stage_improvement=None, refit_blur_gain_after_polish=False, residual_method=None):
         """Discover one through four candidate components with the configured search and
         GPU joint nonnegative projection fitting. residual_method can override the
         search for residuals. Hybrid and Dictionary PCA return one candidate per phase.
@@ -825,15 +825,17 @@ class Solver:
         unassessed candidates, including for singleton/noise inputs. Stored primary
         results and original acquisition patterns are preserved.
 
-        V4 defaults to gain_domain='contrast': blur the full baked reference,
-        center it over the mask, apply shared spatial gain, then masked-center and
-        normalize for KKT-checked NNLS. blur_gain=False evaluates identity theta
-        through the same contrast transform and NNLS solver. component_norms undo numerical column normalization when forming
-        contrast_basis_weights, relative to the globally standardized baked-master
-        basis; these are not calibrated raw-intensity or physical volume fractions.
-        gain_domain='source_dc' explicitly selects legacy V3. Frozen inspection
-        follows fit_model, preserving legacy results. No target or residual receives
-        another background filter.
+        Each model blurs the full baked reference, centers it over the mask, applies
+        shared spatial gain, then masked-centers and normalizes for KKT-checked NNLS.
+        blur_gain=False evaluates identity theta through the same contrast transform
+        and NNLS solver. component_norms undo numerical column normalization when
+        forming contrast_basis_weights, relative to the globally standardized
+        baked-master basis; these are not calibrated raw-intensity or physical volume
+        fractions. No target or residual receives another background filter.
+
+        Every order competes as a complete model: an extra component is published
+        only when it lowers the SSE by more than noise alone would, and never when it
+        repeats a crystal already in the fit.
 
         polish=True refines each retained pose by detector Gauss–Newton on
         the signed experimental pattern minus the other fitted contributions.
@@ -842,7 +844,7 @@ class Solver:
         min_residual_ncc optionally screens EACH refined
         residual proposal before fitting; it is separate from display filtering and
         is not a calibrated confidence threshold. Rejected proposals are retained
-        in profile_events. Both controls are off by default, preserving V4/V5.
+        in profile_events. Both controls are off by default.
 
         Weights are refitted at the final orientations. To refit shared blur/gain
         against the isolated component targets, enable refit_blur_gain_after_polish
@@ -852,7 +854,6 @@ class Solver:
         or full_resolution='none' for reduced pixels. Residuals stay signed and bypass all nonlinear
         preprocessing. Start with small batches: the GPU moment solver is provisional.
         """
-        profile = bool(polish) or min_residual_ncc is not None
         if not isinstance(polish, (bool, np.bool_)):
             raise ValueError("polish must be a boolean")
         if not isinstance(refit_blur_gain_after_polish, (bool, np.bool_)) or (refit_blur_gain_after_polish and not (polish and blur_gain)):
@@ -880,26 +881,10 @@ class Solver:
                 raise ValueError("enter a ΔSSE minimum in [0, 1] for each requested addition, with None for unused stages")
             stage_requested = [None if v is None else float(v) for v in stage_requested]
             stage_minimum = [None if v is None else float(np.float32(v)) for v in stage_requested]
-            if not hasattr(self._lib, "ze_overlap_stage_gate_version") or self._lib.ze_overlap_stage_gate_version() != 1:
-                raise Error("stage improvement requires a current native overlap library")
         requested_min_residual_ncc = min_residual_ncc
         if min_residual_ncc is not None:
             min_residual_ncc = float(np.float32(min_residual_ncc))
         polish_radius_deg = float(np.float32(polish_radius_deg))
-        if profile:
-            if gain_domain != "contrast":
-                raise ValueError("overlap profiling requires gain_domain='contrast'")
-            if not all(hasattr(self._lib, name) for name in ("ze_overlap_cells_v6", "ze_overlap_profile_version", "ze_overlap_profile_trace_capacity")):
-                raise Error("overlap profiling requires native V6 support; load a current library")
-            profile_version = int(self._lib.ze_overlap_profile_version())
-            if profile_version not in (1, 2, 3):
-                raise Error("unsupported overlap profile version")
-            if polish and blur_gain and profile_version < 2:
-                raise Error("Polishing with blur/gain requires an updated native library")
-            selection_version = int(self._lib.ze_overlap_profile_selection_version()) if hasattr(self._lib, "ze_overlap_profile_selection_version") else 1
-            if selection_version not in (1, 2):
-                raise Error("unsupported overlap selection version")
-            event_flag_mask = 4095 if staged else 1023 if selection_version == 2 else 255
         if isinstance(keep_n, bool) or not isinstance(keep_n, (int, np.integer)) or not 1 <= keep_n <= 8:
             raise ValueError("keep_n must be an integer from 1 through 8")
         if residual_method is not None and residual_method not in METHODS:
@@ -907,18 +892,8 @@ class Solver:
         method = self.settings["method"]
         if residual_method is not None and max_components > 1:
             method = residual_method
-        if keep_n > 1 and max_components > 1:
-            if gain_domain != "contrast":
-                raise ValueError("keep_n > 1 requires gain_domain='contrast'")
-            if method in ("hybrid", "pca"):
-                raise ValueError("Hybrid and Dictionary PCA residuals support one search candidate per phase")
-            if not hasattr(self._lib, "ze_overlap_cells_v5"):
-                raise Error("keep_n > 1 requires native V5 overlap support; load a current library")
-        if gain_domain not in ("contrast","source_dc"):
-            raise ValueError("gain_domain must be 'contrast' or 'source_dc'")
-        contrast=gain_domain=="contrast"
-        if contrast and not hasattr(self._lib,"ze_overlap_cells_v4"):
-            raise Error("contrast gain requires native V4 overlap support; load a current library or explicitly use gain_domain='source_dc'")
+        if keep_n > 1 and max_components > 1 and method in ("hybrid", "pca"):
+            raise ValueError("Hybrid and Dictionary PCA residuals support one search candidate per phase")
         if isinstance(max_components, bool) or max_components not in (1, 2, 3, 4):
             raise ValueError("max_components must be 1 through 4")
         if primary not in ("search","stored"):
@@ -934,51 +909,34 @@ class Solver:
         theta=np.empty((n,7),np.float32)
         norms=np.empty((n,k),np.float32)
         winner_ranks=np.full((n,k),-1,np.int32)
-        trajectory_version = int(self._lib.ze_overlap_trajectory_version()) if keep_n > 1 and k >= 3 and hasattr(self._lib, "ze_overlap_trajectory_version") else 0
-        if trajectory_version not in (0, 1):
-            raise Error(f"unsupported overlap trajectory version {trajectory_version}")
         source_q = np.zeros((n,k,4),np.float32)
         profile_events = []
-        set_method = getattr(self._lib, "ze_overlap_set_next_method", None)
-        if residual_method is not None and set_method is None:
-            raise Error("residual method selection requires a current native overlap library")
         try:
-            if set_method is not None:
-                override = METHODS.index(residual_method) + 1 if residual_method is not None and k > 1 else 0
-                self._check(set_method(self._e, override), "overlap method")
-            if profile:
-                capacity = int(self._lib.ze_overlap_profile_trace_capacity(self._e,n,k,int(keep_n)))
-                if n and capacity <= 0:
-                    raise Error("invalid V6 overlap trace capacity")
-                events = (_n.OverlapProfileEvent * capacity)()
-                count = _n.SZ()
-                options = _n.OverlapProfileOptions(16, int(polish) | (2 if min_residual_ncc is not None else 0) | (4 if selection_version == 2 else 0) | (8 if refit_blur_gain_after_polish else 0), float(polish_radius_deg), float(min_residual_ncc or 0))
-                if staged:
-                    options.size = ctypes.sizeof(_n.OverlapStageOptions)
-                    stage_options = _n.OverlapStageOptions(options, (ctypes.c_float * 3)(*(v or 0 for v in stage_minimum)))
-                    options_pointer = ctypes.cast(ctypes.byref(stage_options), ctypes.POINTER(_n.OverlapProfileOptions))
-                else:
-                    options_pointer = ctypes.byref(options)
-                self._check(self._lib.ze_overlap_cells_v6(self._e,_ptr(c,_n.u64p),n,k,int(primary=="stored"),int(blur_gain),int(keep_n),components,n*k,states,n,progress,n,_ptr(theta,_n.f32p),n,_ptr(norms,_n.f32p),n*k,_ptr(winner_ranks,_n.i32p),n*k,options_pointer,_ptr(source_q,_n.f32p),n*k,events,capacity,ctypes.byref(count)),"overlap_cells_v6")
-                if count.value > capacity:
-                    raise Error("V6 overlap trace exceeds allocated capacity")
-                for event in events[:count.value]:
-                    if event.cell_index >= n or event.branch not in (0,1) or event.flags & ~event_flag_mask:
-                        raise Error("invalid V6 overlap event")
-                    row = {name: list(event.source_q) if name == "source_q" else getattr(event,name) for name,_ in _n.OverlapProfileEvent._fields_}
-                    row["cell"] = int(c[event.cell_index])
-                    profile_events.append(row)
-            elif contrast and keep_n > 1 and k > 1:
-                self._check(self._lib.ze_overlap_cells_v5(self._e,_ptr(c,_n.u64p),n,k,int(primary=="stored"),int(blur_gain),int(keep_n),components,n*k,states,n,progress,n,_ptr(theta,_n.f32p),n,_ptr(norms,_n.f32p),n*k,_ptr(winner_ranks,_n.i32p),n*k),"overlap_cells_v5")
-            elif contrast:
-                self._check(self._lib.ze_overlap_cells_v4(self._e,_ptr(c,_n.u64p),n,k,int(primary=="stored"),int(blur_gain),components,n*k,states,n,progress,n,_ptr(theta,_n.f32p),n,_ptr(norms,_n.f32p),n*k),"overlap_cells_v4")
-            elif blur_gain:
-                self._check(self._lib.ze_overlap_cells_v3(self._e,_ptr(c,_n.u64p),n,k,int(primary=="stored"),components,n*k,states,n,progress,n,_ptr(theta,_n.f32p),n),"overlap_cells")
+            override = METHODS.index(residual_method) + 1 if residual_method is not None and k > 1 else 0
+            self._check(self._lib.ze_overlap_set_next_method(self._e, override), "overlap method")
+            capacity = int(self._lib.ze_overlap_profile_trace_capacity(self._e,n,k,int(keep_n)))
+            if n and capacity <= 0:
+                raise Error("invalid overlap trace capacity")
+            events = (_n.OverlapProfileEvent * capacity)()
+            count = _n.SZ()
+            options = _n.OverlapProfileOptions(16, int(polish) | (2 if min_residual_ncc is not None else 0) | (8 if refit_blur_gain_after_polish else 0), float(polish_radius_deg), float(min_residual_ncc or 0))
+            if staged:
+                options.size = ctypes.sizeof(_n.OverlapStageOptions)
+                stage_options = _n.OverlapStageOptions(options, (ctypes.c_float * 3)(*(v or 0 for v in stage_minimum)))
+                options_pointer = ctypes.cast(ctypes.byref(stage_options), ctypes.POINTER(_n.OverlapProfileOptions))
             else:
-                self._check(self._lib.ze_overlap_cells_v2(self._e, _ptr(c, _n.u64p), n, k, int(primary=="stored"), components, n*k, states,n,progress,n), "overlap_cells")
+                options_pointer = ctypes.byref(options)
+            self._check(self._lib.ze_overlap_cells(self._e,_ptr(c,_n.u64p),n,k,int(primary=="stored"),int(blur_gain),int(keep_n),components,n*k,states,n,progress,n,_ptr(theta,_n.f32p),n,_ptr(norms,_n.f32p),n*k,_ptr(winner_ranks,_n.i32p),n*k,options_pointer,_ptr(source_q,_n.f32p),n*k,events,capacity,ctypes.byref(count)),"overlap_cells")
+            if count.value > capacity:
+                raise Error("overlap trace exceeds allocated capacity")
+            for event in events[:count.value]:
+                if event.cell_index >= n or event.branch not in (0,1) or event.flags & ~4095:
+                    raise Error("invalid overlap event")
+                row = {name: list(event.source_q) if name == "source_q" else getattr(event,name) for name,_ in _n.OverlapProfileEvent._fields_}
+                row["cell"] = int(c[event.cell_index])
+                profile_events.append(row)
         finally:
-            if set_method is not None:
-                set_method(self._e, 0)
+            self._lib.ze_overlap_set_next_method(self._e, 0)
         quats = np.empty((n, k, 4), np.float32)
         phase = np.empty((n, k), np.int32)
         amp = np.empty((n, k), np.float32)
@@ -990,8 +948,6 @@ class Solver:
                 quats[b, j], phase[b, j], amp[b, j] = record.q, record.phase, record.amplitude
                 ncc[b, j], nmi[b, j] = record.proposal_ncc, record.proposal_nmi
         ncc[phase<0]=np.nan;nmi[phase<0]=np.nan
-        if not profile and (keep_n == 1 or k == 1):
-            winner_ranks[:] = np.where(phase >= 0, np.where(np.arange(k)[None] == 0, 0, 1), -1)
         diagnostics = self._overlap_diagnostics(states, amp)
         diagnostics.update(cells=c.copy(), quaternions=quats, phase=phase,
                            proposal_ncc=ncc, proposal_nmi=nmi,
@@ -1032,84 +988,56 @@ class Solver:
                            keep_n=int(keep_n), candidate_method=method, requested_residual_method=residual_method,
                            candidate_seed_policy="ordinary_primary_only_v1" if k == 1 else "native_single_winner_v1" if keep_n == 1 else "spherical_localmax26_pole_quotient_2_grid_steps_v1" if method == "spherical" else "dictionary_raw_top_n_v1",
                            winner_rank=winner_ranks)
-        if set_method is not None:
-            diagnostics["target_noise_weighting"] = "none"
-        valid_trajectory = (diagnostics["retained_order"] > 0) & diagnostics["objective_valid"] & np.isfinite(diagnostics["sse"]) & (diagnostics["sse"] >= 0) & np.isfinite(diagnostics["initial_sse"]) & (diagnostics["initial_sse"] > 1e-12)
-        if not profile and keep_n > 1 and k >= 3 and trajectory_version == 1:
-            provenance = np.array([m._pad for m in progress], np.uint32)
-            if np.any(~np.isin(provenance, [0, 1, 0xffffffff])):
-                raise Error("invalid V5 overlap trajectory provenance")
-            diagnostics["trajectory_source"] = np.where(provenance == 0xffffffff, -1, provenance.astype(np.int64)).astype(np.int32)
-            diagnostics["trajectory_selection"] = "best_valid_final_sse_of_pooled_and_rank1_v1"
-        else:
-            diagnostics["trajectory_source"] = np.where(valid_trajectory, int(keep_n > 1 and k > 1), -1).astype(np.int32)
-            diagnostics["trajectory_selection"] = "ordinary_primary_only_v1" if k == 1 else "rank1_only_v1" if keep_n == 1 else "greedy_pooled_v5"
-        if profile:
-            provenance = np.array([m._pad for m in progress],np.uint32)
-            if np.any(~np.isin(provenance,[0,1,0xffffffff])):
-                raise Error("invalid V6 overlap trajectory provenance")
-            diagnostics.update(profile_version=profile_version, selection_version=selection_version, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
-                polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc,
-                requested_min_residual_ncc=requested_min_residual_ncc, profile_precision="f32",
-                source_quaternions=source_q, profile_events=profile_events,
-                component_axis="selected support order; source poses and events retain proposal provenance",
-                trajectory_source=np.where(provenance==0xffffffff,-1,provenance.astype(np.int64)).astype(np.int32),
-                trajectory_selection="profiled_achieved_supports_v2" if selection_version == 2 else "profiled_complete_trajectories_v1",
-                residual_screen={"enabled":min_residual_ncc is not None,"minimum":min_residual_ncc,"comparison":"finite inclusive >= before fitting each proposal","confidence_calibrated":False})
-            if staged:
-                diagnostics["stage_gate"] = dict(
-                    version=1, minimum=stage_minimum, requested_minimum=stage_requested, orders=[2, 3, 4],
-                    comparison="(strongest lower-order SSE in the same branch and round minus best joint SSE) divided by original prepared-pattern energy",
-                    joint_candidate="positive addition only; residual NCC screened first", confidence_calibrated=False,
-                )
+        diagnostics["target_noise_weighting"] = "none"
+        provenance = np.array([m._pad for m in progress],np.uint32)
+        if np.any(~np.isin(provenance,[0,1,0xffffffff])):
+            raise Error("invalid overlap trajectory provenance")
+        diagnostics.update(profile_version=3, selection_version=2, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
+            polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc,
+            requested_min_residual_ncc=requested_min_residual_ncc, profile_precision="f32",
+            source_quaternions=source_q, profile_events=profile_events,
+            component_axis="selected support order; source poses and events retain proposal provenance",
+            trajectory_source=np.where(provenance==0xffffffff,-1,provenance.astype(np.int64)).astype(np.int32),
+            trajectory_selection="profiled_achieved_supports_v2",
+            residual_screen={"enabled":min_residual_ncc is not None,"minimum":min_residual_ncc,"comparison":"finite inclusive >= before fitting each proposal","confidence_calibrated":False})
+        if staged:
+            diagnostics["stage_gate"] = dict(
+                version=1, minimum=stage_minimum, requested_minimum=stage_requested, orders=[2, 3, 4],
+                comparison="(strongest lower-order SSE in the same branch and round minus best joint SSE) divided by original prepared-pattern energy",
+                joint_candidate="positive addition only; residual NCC screened first", confidence_calibrated=False,
+            )
         diagnostics.update(self._blur_gain_metadata(blur_gain,theta))
-        diagnostics.update(fit_model="contrast_gain_v1" if contrast else "source_dc_gain_v1",gain_domain=gain_domain)
-        if contrast:
-            diagnostics.update(self._contrast_metadata(diagnostics,amp,norms,phase>=0,theta,"globally_standardized_baked_master_contrast"))
-            diagnostics["contrast_basis_preparation"]={key:self.settings[key] for key in ("master_smooth","clahe","bandpass")}
-        if blur_gain or contrast:
-            moments=np.empty((len(self.phases),5),np.float64)
-            self._check(self._lib.ze_overlap_phase_moments(self._e,_ptr(moments,_n.f64p),moments.size),"overlap_phase_moments")
-            if contrast:
-                provenance=dict(phase_moment_names=["source_mean","source_sd","bake_mean","bake_sd"],phase_moments=moments[:,:4].tolist(),source_dc_restored=False)
-                diagnostics["contrast_basis_preparation"].update(provenance)
-                if blur_gain:diagnostics["blur_gain_optimizer"].update(provenance)
-            else:
-                diagnostics["blur_gain_optimizer"].update(phase_moment_names=["source_mean","source_sd","bake_mean","bake_sd","effective_dc"],phase_moments=moments.tolist(),phase_dc=moments[:,4].tolist(),dc_units="baked_master_standard_deviations")
-        if profile:
-            diagnostics.update(
-                active_count_definition="strictly_positive_compacted_support_size",
-                fitted_count_definition="amplitude_above_1e-6_display_only",
-                profile_optimizer={"version":profile_version,"enabled":bool(polish),
-                    "geometry":"fixed","trust_centre":"immutable_native_source_pose","radius_deg":polish_radius_deg,
-                    **({
-                        "method":"conditional_detector_gauss_newton","scope":"retained_support_after_discovery",
-                        "minimum_retained_components":1 if max_components == 1 else 2,
-                        "target":"original_prepared_minus_other_frozen_contributions",
-                        "angular_iterations":self.settings["refine_iters"],
-                        "max_angular_step_deg":self.settings["refine_step"],
-                        "nuisance_schedule":("disabled" if not blur_gain else
-                            "discovery_then_isolated_endpoint" if refit_blur_gain_after_polish else "discovery_only"),
-                        "publication_weights":"final_joint_nnls",
-                        "event_metrics":"discovery_before_orientation_refinement"
-                    } if profile_version >= 3 else {
-                        "method":"bounded_crystal_frame_axis_poll_variable_projection",
-                        "singleton_starts_x_radius_factors":[0,.5,-.5],"joint_starts":1,
-                        "angular_step_radius_factors":[.5,.25,.125],"max_sweeps_per_scale":2,
-                        "nuisance_schedule":("disabled" if not blur_gain else
-                            "full_at_entry_and_after_final_pose_change" if refit_blur_gain_after_polish else "full_at_entry")
-                    }),
-                    "max_replacements_per_attempted_order":2,
-                    "best_single_scope":"strongest_achieved_across_eligible_supports_and_both_complete_histories"})
-            if blur_gain:
-                optimizer=diagnostics["blur_gain_optimizer"]
-                optimizer["max_evaluations_per_inner_joint_search"]=optimizer.pop("max_evaluations")
-                optimizer["max_evaluations_per_inner_singleton_search"]=optimizer.pop("singleton_max_evaluations")
-                optimizer.update(evaluation_bound_scope="one_inner_search_not_total_profile",
-                    best_single="strongest_achieved_singleton_across_candidates_and_complete_histories",
-                    best_single_refinement=("discovery_pose_and_nuisance_fit" if profile_version >= 3
-                        else "same_objective_bounded_pose_and_nuisance_profiles_when_enabled"),
-                    joint_singleton_seeds={"k1":"separate_coarse_and_polished_theta_tables","k_gt_1":"same_achieved_member_theta_in_both_seed_tables"})
+        diagnostics.update(self._contrast_metadata(diagnostics,amp,norms,phase>=0,theta,"globally_standardized_baked_master_contrast"))
+        diagnostics["contrast_basis_preparation"]={key:self.settings[key] for key in ("master_smooth","clahe","bandpass")}
+        moments=np.empty((len(self.phases),4),np.float64)
+        self._check(self._lib.ze_overlap_phase_moments(self._e,_ptr(moments,_n.f64p),moments.size),"overlap_phase_moments")
+        provenance=dict(phase_moment_names=["source_mean","source_sd","bake_mean","bake_sd"],phase_moments=moments.tolist(),source_dc_restored=False)
+        diagnostics["contrast_basis_preparation"].update(provenance)
+        if blur_gain:diagnostics["blur_gain_optimizer"].update(provenance)
+        diagnostics.update(
+            active_count_definition="strictly_positive_compacted_support_size",
+            fitted_count_definition="amplitude_above_1e-6_display_only",
+            profile_optimizer={"version":3,"enabled":bool(polish),
+                "geometry":"fixed","trust_centre":"immutable_native_source_pose","radius_deg":polish_radius_deg,
+                "method":"conditional_detector_gauss_newton","scope":"retained_support_after_discovery",
+                "minimum_retained_components":1 if max_components == 1 else 2,
+                "target":"original_prepared_minus_other_frozen_contributions",
+                "angular_iterations":self.settings["refine_iters"],
+                "max_angular_step_deg":self.settings["refine_step"],
+                "nuisance_schedule":("disabled" if not blur_gain else
+                    "discovery_then_isolated_endpoint" if refit_blur_gain_after_polish else "discovery_only"),
+                "publication_weights":"final_joint_nnls",
+                "event_metrics":"discovery_before_orientation_refinement",
+                "max_replacements_per_attempted_order":2,
+                "best_single_scope":"strongest_achieved_across_eligible_supports_and_both_complete_histories"})
+        if blur_gain:
+            optimizer=diagnostics["blur_gain_optimizer"]
+            optimizer["max_evaluations_per_inner_joint_search"]=optimizer.pop("max_evaluations")
+            optimizer["max_evaluations_per_inner_singleton_search"]=optimizer.pop("singleton_max_evaluations")
+            optimizer.update(evaluation_bound_scope="one_inner_search_not_total_profile",
+                best_single="strongest_achieved_singleton_across_candidates_and_complete_histories",
+                best_single_refinement="discovery_pose_and_nuisance_fit",
+                joint_singleton_seeds={"k1":"separate_coarse_and_polished_theta_tables","k_gt_1":"same_achieved_member_theta_in_both_seed_tables"})
         return diagnostics
 
     @property
@@ -1145,18 +1073,11 @@ class Solver:
             records[j].amplitude=float(result["amplitudes"][row,j])
         h,w=self.shape()
         images=np.empty((5,h,w),np.float32)
-        fit_model=result.get("fit_model","source_dc_gain_v1")
-        if fit_model not in ("contrast_gain_v1","source_dc_gain_v1"):
-            raise ValueError(f"unsupported overlap fit_model {fit_model}")
-        if fit_model=="contrast_gain_v1" or result.get("blur_gain",False):
-            theta=np.ascontiguousarray(result["blur_gain_theta"][row],np.float32)
-            if theta.shape!=(7,):raise ValueError("expected seven frozen blur/gain parameters")
-            name="ze_overlap_inspect_v4" if fit_model=="contrast_gain_v1" else "ze_overlap_inspect_v3"
-            fn=getattr(self._lib,name,None)
-            if fn is None:raise Error("contrast inspection requires native V4 overlap support")
-            self._check(fn(self._e,int(cell),records,k,int(selected_component),_ptr(theta,_n.f32p),7,_ptr(images,_n.f32p),images.size),"overlap_inspect")
-        else:
-            self._check(self._lib.ze_overlap_inspect(self._e,int(cell),records,k,int(selected_component),_ptr(images,_n.f32p),images.size),"overlap_inspect")
+        if result.get("fit_model")!="contrast_gain_v1":
+            raise ValueError("only contrast-gain overlap results can be inspected")
+        theta=np.ascontiguousarray(result["blur_gain_theta"][row],np.float32)
+        if theta.shape!=(7,):raise ValueError("expected seven frozen blur/gain parameters")
+        self._check(self._lib.ze_overlap_inspect(self._e,int(cell),records,k,int(selected_component),_ptr(theta,_n.f32p),7,_ptr(images,_n.f32p),images.size),"overlap_inspect")
         return dict(shape=(h,w),**{name:images[i].copy() for i,name in enumerate(("measured","conditional","selected_contribution","composite","residual"))})
 
     @staticmethod
@@ -1185,22 +1106,18 @@ class Solver:
 
     def _blur_gain_metadata(self,enabled,theta):
         if not enabled:return {"blur_gain":False}
-        query=getattr(self._lib,"ze_overlap_optimizer_version",None)
-        version=int(query()) if query is not None else 1
-        if version not in (1,2):
-            raise Error(f"unsupported overlap optimizer metadata version {version}")
-        fine=dict(log_rho_polish_steps=[.04375,.021875,.0109375,.00546875],
-                  joint_singleton_seeds="coarse_snapshot_then_polished_after_coordinates") if version==2 else {}
         return dict(blur_gain=True,blur_gain_theta=theta.copy(),
                     model="shared_blur_gain_prepared_projection_nnls",
                     blur_gain_parameter_names=["sigma","log_rho","power","axis_y","axis_x","offset_y","offset_x"],
-                    blur_gain_optimizer=dict(method="bounded_coordinate_pattern_search_variable_projection",version=version,
-                        max_evaluations=104 if version==2 else 92,singleton_max_evaluations=96 if version==2 else 88,initial_steps=[1.5,.35,2,.2,.2,.06,.06],scales=[1,.5,.25],sweeps_per_scale=2,
+                    blur_gain_optimizer=dict(method="bounded_coordinate_pattern_search_variable_projection",version=2,
+                        max_evaluations=104,singleton_max_evaluations=96,initial_steps=[1.5,.35,2,.2,.2,.06,.06],scales=[1,.5,.25],sweeps_per_scale=2,
                         bounds=[[0,5],[-float(np.log(4)),float(np.log(4))],[.25,8],[.6,1.4],[.6,1.4],[-.15,.15],[-.15,.15]],
                         sigma_units="effective_fit_pixels",gain_domain="prepared_master",physical_fractions=False,
-                        convergence="fixed_budget_local_search",best_single="independently_optimized_per_discovered_pose",best_single_refinement="winning_joint_theta_single_projection",pixel_sse="direct_parallel_64_lanes",**fine))
+                        convergence="fixed_budget_local_search",best_single="independently_optimized_per_discovered_pose",best_single_refinement="winning_joint_theta_single_projection",pixel_sse="direct_parallel_64_lanes",
+                        log_rho_polish_steps=[.04375,.021875,.0109375,.00546875],
+                        joint_singleton_seeds="coarse_snapshot_then_polished_after_coordinates"))
 
-    def fit_overlap_projections(self, patterns, projections, blur_gain=False, mask=None, gain_domain="source_dc"):
+    def fit_overlap_projections(self, patterns, projections, blur_gain=False, mask=None):
         """GPU numerical fit for supplied projections, without crystallographic search.
 
         patterns: (n,h,w); projections: (K,n,h,w), K=1..4. Each vector is centered
@@ -1211,18 +1128,13 @@ class Solver:
         bounded symmetric Jacobi solver. Every whole design passes a conservative
         f32 rank check; unresolved designs
         have NaN joint outputs and retain valid independent single_sse diagnostics.
-        This numerical seam defaults to legacy gain_domain='source_dc'. Explicit
-        gain_domain='contrast' uses V4 and returns component_norms and basis weights
-        in the supplied reference units. With blur_gain=False its theta is identity;
+        The fit uses the same contrast transform as overlap_cells and returns
+        component_norms and basis weights in the supplied reference units. With
+        blur_gain=False its theta is identity;
         blur_gain=True fits bounded shared blur/gain. mask=(row,col,radius) is in fit
         pixels. The fit is local; no target or residual is background-filtered again.
         Input arrays are never modified. Maximum 131072 pixels; use binning for discovery.
         """
-        if gain_domain not in ("contrast","source_dc"):
-            raise ValueError("gain_domain must be 'contrast' or 'source_dc'")
-        contrast=gain_domain=="contrast"
-        if contrast and not hasattr(self._lib,"ze_overlap_fit_v4"):
-            raise Error("contrast gain requires native V4 overlap support; load a current library or explicitly use gain_domain='source_dc'")
         x = np.ascontiguousarray(patterns, dtype=np.float32)
         a = np.ascontiguousarray(projections, dtype=np.float32)
         if x.ndim != 3 or a.ndim != 4 or a.shape[1:] != x.shape or not 1 <= a.shape[0] <= 4 or any(v == 0 for v in x.shape):
@@ -1236,23 +1148,14 @@ class Solver:
         states = (_n.OverlapState * n)()
         theta=np.empty((n,7),np.float32)
         norms=np.empty((n,k),np.float32)
-        if blur_gain or contrast:
-            m=np.zeros(3,np.float32) if mask is None else np.ascontiguousarray(mask,np.float32)
-            if m.shape!=(3,) or not np.isfinite(m).all() or m[2]<0:raise ValueError("mask must be (row,col,radius) in fit pixels")
-            m=m.copy();m[2]**=2
-            if contrast:
-                self._check(self._lib.ze_overlap_fit_v4(self._e,_ptr(x,_n.f32p),_ptr(a,_n.f32p),n,k,h,w,_ptr(amp,_n.f32p),_ptr(residual,_n.f32p),states,_ptr(theta,_n.f32p),n,_ptr(m,_n.f32p),3,int(blur_gain),_ptr(norms,_n.f32p),n*k),"fit_overlap_projections_v4")
-            else:
-                self._check(self._lib.ze_overlap_fit_v3(self._e,_ptr(x,_n.f32p),_ptr(a,_n.f32p),n,k,h,w,_ptr(amp,_n.f32p),_ptr(residual,_n.f32p),states,_ptr(theta,_n.f32p),_ptr(m,_n.f32p)),"fit_overlap_projections")
-        else:
-            if mask is not None:raise ValueError("mask requires blur_gain=True")
-            self._check(self._lib.ze_overlap_fit(self._e, _ptr(x, _n.f32p), _ptr(a, _n.f32p), n, k, h, w,
-                                               _ptr(amp, _n.f32p), _ptr(residual, _n.f32p), states), "fit_overlap_projections")
+        m=np.zeros(3,np.float32) if mask is None else np.ascontiguousarray(mask,np.float32)
+        if m.shape!=(3,) or not np.isfinite(m).all() or m[2]<0:raise ValueError("mask must be (row,col,radius) in fit pixels")
+        m=m.copy();m[2]**=2
+        self._check(self._lib.ze_overlap_fit(self._e,_ptr(x,_n.f32p),_ptr(a,_n.f32p),n,k,h,w,_ptr(amp,_n.f32p),_ptr(residual,_n.f32p),states,_ptr(theta,_n.f32p),n,_ptr(m,_n.f32p),3,int(blur_gain),_ptr(norms,_n.f32p),n*k),"fit_overlap_projections")
         result = self._overlap_diagnostics(states, amp)
         result["residual"] = residual
         result.update(self._blur_gain_metadata(blur_gain,theta))
-        result.update(fit_model="contrast_gain_v1" if contrast else "source_dc_gain_v1",gain_domain=gain_domain)
-        if contrast:result.update(self._contrast_metadata(result,amp,norms,np.ones(amp.shape,bool),theta,"supplied_projection_contrast"))
+        result.update(self._contrast_metadata(result,amp,norms,np.ones(amp.shape,bool),theta,"supplied_projection_contrast"))
         return result
 
     def tune(self, progress=None):

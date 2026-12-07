@@ -1,4 +1,4 @@
-//! Opt-in V6 overlap model competition. All measured pixels, detector
+//! The overlap model competition. All measured pixels, detector
 //! projections, contrast transfer, NNLS, residuals and nuisance fits stay on
 //! the GPU. The host compares small, complete achieved support records.
 const std = @import("std");
@@ -32,7 +32,7 @@ pub const WireStageOptions = extern struct {
 pub const refit_after_polish: u32 = 8;
 
 pub const Options = struct {
-    flags: u32 = 1, // 1 polish pose, 2 screen residual NCC, 4 emit publication witness, 8 refit blur/gain after polishing
+    flags: u32 = 0, // 1 polish pose, 2 screen residual NCC, 8 refit blur/gain after polishing
     radius_deg: f32 = 1,
     min_residual_ncc: f32 = 0,
     min_stage_improvement: ?[3]f32 = null,
@@ -61,7 +61,7 @@ pub const Options = struct {
             if (self.flags & 2 == 0) return false;
             for (limits) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return false;
         }
-        return self.flags & 3 != 0 and self.flags & ~@as(u32, 15) == 0 and
+        return self.flags & ~@as(u32, 11) == 0 and
             (self.flags & refit_after_polish == 0 or self.flags & 1 != 0) and
             std.math.isFinite(self.radius_deg) and self.radius_deg > 0 and self.radius_deg <= 5 and
             std.math.isFinite(self.min_residual_ncc) and @abs(self.min_residual_ncc) <= 1;
@@ -99,7 +99,7 @@ pub const flag = struct {
 };
 comptime {
     if (@sizeOf(WireOptions) != 16 or @sizeOf(WireStageOptions) != 28 or @sizeOf(Event) != 64 or @offsetOf(Event, "source_q") != 32 or @offsetOf(Event, "residual_ncc") != 48)
-        @compileError("V6 overlap ABI layout mismatch");
+        @compileError("overlap ABI layout mismatch");
 }
 
 const max_replacements = 2;
@@ -723,7 +723,7 @@ const Row = struct {
         for (events) |*event| event.branch = 1;
     }
 
-    fn select(self: *Row, compare_pooled: bool, options: Options, min_share: f32) struct { outcome: Outcome, events: []Event } {
+    fn select(self: *Row, compare_pooled: bool, min_share: f32) struct { outcome: Outcome, events: []Event } {
         const exact = &self.histories[0];
         const pooled = &self.histories[1];
         const exact_used = exact.used;
@@ -747,10 +747,8 @@ const Row = struct {
                 selected.archive.include(other);
             }
             selected.useAchieved(achieved);
-            if (options.flags & 4 != 0) {
-                event.flags |= flag.published;
-                if (achieved.from_lower) event.flags |= flag.published_lower;
-            }
+            event.flags |= flag.published;
+            if (achieved.from_lower) event.flags |= flag.published_lower;
         }
         for (events) |*event| if (source >= 0 and event.branch == @as(u32, @intCast(source))) {
             event.flags |= flag.chosen_branch;
@@ -1107,7 +1105,7 @@ pub fn batchWidth(e: *const core.Engine) u32 {
     return batched.maxLanes(e, px);
 }
 
-pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record, missing: []const u32, hw: [2]u32, outputs: core.Engine.OverlapTrajectoryPayload, optimize: bool, keep_n: u32, prm: core.Search, req: *Request) !void {
+fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record, missing: []const u32, hw: [2]u32, outputs: Payload, optimize: bool, keep_n: u32, prm: core.Search, req: *Request) !void {
     const g = &e.g;
     // Retire per-call scratch before the next tile allocates its workspace.
     defer g.submit();
@@ -1190,7 +1188,6 @@ pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Re
     defer fit.deinit();
     var model = nuisance.Model.init(g, &e.prep, &fit);
     defer model.deinit();
-    model.contrast = true;
     model.optimize_enabled = optimize;
     var refinement: ?Refinement = if (req.options.flags & 1 != 0)
         Refinement.init(g, px, k, req.options.flags & refit_after_polish != 0)
@@ -1200,7 +1197,7 @@ pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Re
     for (rows, missing, 0..) |*row, absent, i| {
         if (e.cancel.get()) return error.Cancelled;
         if (absent != 0) continue;
-        const result = row.select(compare_pooled, req.options, min_share);
+        const result = row.select(compare_pooled, min_share);
         std.mem.copyForwards(Event, req.events[req.used..][0..result.events.len], result.events);
         req.used += result.events.len;
         var selected = result.outcome;
@@ -1231,4 +1228,282 @@ pub fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Re
         outputs.theta[i] = selected.support.theta;
     }
     if (e.cancel.get()) return error.Cancelled;
+}
+
+/// One overlap call's per-cell outputs, cell-major with a component axis.
+pub const Payload = struct {
+    components: []overlap.Component,
+    states: []overlap.State,
+    progress: []overlap.Progress,
+    theta: []Theta,
+    norms: []f32,
+    ranks: []i32,
+};
+
+/// Candidate overlap components of `cells`, in [cell][component] order: a fixed
+/// prepared-domain projection model, not a physical raw-intensity decomposition.
+/// Stored indexing results and the acquisition are untouched. Transactional: no
+/// partial components, ranks or diagnostics reach the caller if cancellation,
+/// allocation or device work fails. Returns the number of events written.
+pub fn fitCells(e: *core.Engine, ids: []const u64, k: u32, stored: bool, outputs: Payload, optimize: bool, keep_n: u32, options: Options, source_q: []Quat, events: []Event, prm: core.Search) !usize {
+    if (!options.valid() or (options.flags & refit_after_polish != 0 and !optimize)) return error.BadProfileOptions;
+    const n = ids.len;
+    const nk = try std.math.mul(usize, n, k);
+    if (outputs.components.len != nk or outputs.states.len != n or outputs.progress.len != n or outputs.theta.len != n or
+        outputs.norms.len != nk or outputs.ranks.len != nk or source_q.len != nk) return error.BadLength;
+    const capacity = try traceCapacity(n, e.phases.items.len, k, keep_n);
+    if (events.len < capacity) return error.ProfileTraceTooSmall;
+    var arena = std.heap.ArenaAllocator.init(e.gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const temp: Payload = .{
+        .components = try alloc.alloc(overlap.Component, nk),
+        .states = try alloc.alloc(overlap.State, n),
+        .progress = try alloc.alloc(overlap.Progress, n),
+        .theta = try alloc.alloc(Theta, n),
+        .norms = try alloc.alloc(f32, nk),
+        .ranks = try alloc.alloc(i32, nk),
+    };
+    var req: Request = .{ .options = options, .source_q = try alloc.alloc(Quat, nk), .events = try alloc.alloc(Event, capacity) };
+    @memset(temp.norms, nan);
+    @memset(temp.ranks, -1);
+    @memset(temp.theta, nuisance.identity);
+    @memset(req.source_q, @splat(0));
+    // K1 only requests the ordinary primary. In particular, PCA is valid
+    // here and SI must not allocate a volume for a nonexistent residual.
+    try prepare(e, ids, k, stored, temp, if (k == 1) 1 else keep_n, optimize, prm, &req);
+    if (n > 0 and e.cancel.get()) return error.Cancelled;
+    inline for (.{ "components", "states", "progress", "theta", "norms", "ranks" }) |field| @memcpy(@field(outputs, field), @field(temp, field));
+    @memcpy(source_q, req.source_q);
+    @memcpy(events[0..req.used], req.events[0..req.used]);
+    return req.used;
+}
+
+/// The primary of every cell (searched, or the stored result where it is
+/// current), the prepared targets on the GPU, then the model competition.
+fn prepare(e: *core.Engine, ids: []const u64, k: u32, stored: bool, out: Payload, keep_n: u32, optimize: bool, prm: core.Search, req: *Request) !void {
+    if (k < 1 or k > overlap.capacity) return error.OverlapComponentsMustBeOneThroughFour;
+    const n = ids.len;
+    if (e.phases.items.len == 0) return error.NoPhases;
+    const lv = e.levelOf(.search);
+    if (e.levelOf(.refine) != lv or e.levelOf(.score) != lv) return error.OverlapRequiresSameResolutionUseFullSizeForNothing;
+    const info_ = try e.info();
+    for (ids) |cell| if (cell >= @as(u64, info_.rows) * info_.cols) {
+        return error.BadCell;
+    };
+    const stored_context_current = stored and e.storedPrimaryContextCurrent();
+    if (stored and e.res.seed_context != null and !stored_context_current) return error.StoredPrimaryContextStaleRerunIndex;
+    for (out.components) |*c| c.* = .{};
+    for (out.progress) |*m| m.* = .{};
+    for (out.states) |*state| state.* = .{};
+    if (n == 0) return;
+    const hw = try e.patternShape(lv);
+    const px = hw[0] * hw[1];
+    if (px > 131072) return error.OverlapPatternTooLargeUseBinning;
+    const ni: u32 = @intCast(n);
+    const g = &e.g;
+    const scratch_bytes = @max(@as(u64, overlap.capacity) * ni * px * 4, @as(u64, ni) * @sizeOf(overlap.State));
+    if (scratch_bytes > @min(g.lim.max_storage_binding, g.lim.max_buffer)) return error.OverlapBatchTooLargeUseSmallerBatches;
+    const gpa = e.gpa;
+    if (k > 1 and keep_n > 1) switch (prm.method) {
+        .pca => return error.MultiCandidatePcaUnsupported,
+        .hybrid => return error.MultiCandidateHybridUnsupported,
+        else => {},
+    };
+    if (e.phases.items.len * keep_n > (1 << 24)) return error.TooManyCandidateIdentities;
+    // Reset before preflight can suspend; never clear cancellation after a wait.
+    e.cancel.set(false);
+    // Fail on unsupported one-item SI allocations before ordinary fresh K1.
+    if (k > 1 and keep_n > 1 and prm.method == .spherical) {
+        const candidate_band = try e.band(prm.bandwidth, lv);
+        const limit = @min(g.lim.max_storage_binding, g.lim.max_buffer);
+        for (candidate_band.ph.items) |slot| {
+            const ph = &slot.?.gpu;
+            if (ph.specBytes(&candidate_band.tables) > limit or ph.volumeCells(&candidate_band.tables) * 4 > limit) return error.BandwidthExceedsDeviceLimit;
+        }
+    }
+    if (e.cancel.get()) return error.Cancelled;
+    const recs = try gpa.alloc(core.Record, e.phases.items.len * n);
+    defer gpa.free(recs);
+    const missing = try gpa.alloc(u32, n);
+    defer gpa.free(missing);
+    @memset(missing, 0);
+    if (stored) {
+        @memset(recs, .{ .q = @splat(0), .ncc = -2, .nmi = 0, .step = 0, .z = 0 });
+        var valid_count: usize = 0;
+        for (ids, 0..) |cell, i| {
+            const c: usize = @intCast(cell);
+            const primary_status = e.storedPrimaryStatus(c, stored_context_current);
+            missing[i] = @intFromEnum(primary_status);
+            if (primary_status != .valid) continue;
+            const phase = e.res.phase[c];
+            valid_count += 1;
+            // sweep=-1 may still hold a computed valid best winner.
+            recs[@as(usize, @intCast(phase)) * n + i] = .{ .q = e.res.quat[4 * c ..][0..4].*, .ncc = e.res.ncc[c], .nmi = e.res.nmi[c], .step = 0, .z = 0 };
+        }
+        if (valid_count == 0) {
+            for (out.progress, out.states, missing) |*m, *state, reason| {
+                m.* = .{ .stop_reason = reason, .previous_sse = nan, .incremental_improvement = nan, ._pad = unselected };
+                state.* = .{ .sse = nan, .initial_sse = nan, .single_sse = @splat(nan), .correlation = nan, .condition = nan, .best_single_sse = nan, .trial_sse = nan };
+            }
+            if (e.cancel.get()) return error.Cancelled;
+            return;
+        }
+        // Stored winner reuse never calls indexCells/calibrate/refine. Prepare
+        // only resources needed for future residual proposals; upload once.
+        e.det.chunk_px = e.set.refine_pixels;
+        e.det.wg = e.set.wg_refine;
+        try e.prepareMasters(&.{lv});
+        try e.uploadCellsAs(ids, &.{lv}, .{ .weighted = false });
+    } else {
+        // Keep the ordinary first search and use its once-filtered, unweighted input for the mixture.
+        var target: gpu.Buf = .{};
+        defer g.release(&target);
+        try e.indexCellsAs(ids, e.searchOf(), recs, &target);
+        if (target.id != 0) g.copy(target, 0, e.pats[@intFromEnum(lv)], 0, @as(u64, ni) * px * 4);
+    }
+    if (e.cancel.get()) return error.Cancelled;
+    if (k > 1 and (prm.method == .pca or prm.method == .hybrid)) {
+        const fr = try e.frame(lv);
+        const t = try e.translationOf(&e.geo, lv);
+        const t_avg: [3]f32 = .{ @floatCast(t[0]), @floatCast(t[1]), @floatCast(t[2]) };
+        for (e.phases.items) |*phase| {
+            if (e.cancel.get()) return error.Cancelled;
+            if (prm.method == .pca) {
+                try e.preparePca(phase, prm.dict_grid, lv, fr, t_avg, true);
+            } else {
+                try e.prepareHybrid(phase, lv, fr, t_avg, true);
+            }
+        }
+    }
+    if (e.cancel.get()) return error.Cancelled;
+    return run(e, ids, k, recs, missing, hw, out, optimize, keep_n, prm, req);
+}
+
+/// Five images in the original prepared-target units, regenerated for one
+/// cell: measured, conditional-on-others, selected contribution, composite,
+/// signed final residual. The caller freezes and validates the context.
+pub fn inspect(e: *core.Engine, cell: u64, components: []const overlap.Component, selected: u32, theta: Theta, out: []f32) !void {
+    if (components.len == 0 or components.len > 4 or selected >= components.len) return error.BadLength;
+    const info_ = try e.info();
+    if (cell >= @as(u64, info_.rows) * info_.cols) return error.BadCell;
+    const lv = e.levelOf(.search);
+    if (e.levelOf(.refine) != lv or e.levelOf(.score) != lv) return error.OverlapRequiresSameResolutionUseFullSizeForNothing;
+    const hw = try e.patternShape(lv);
+    const px = @as(usize, hw[0]) * hw[1];
+    if (out.len != 5 * px or px > 131072) return error.BadLength;
+    try e.uploadCellsAs(&.{cell}, &.{lv}, .{ .weighted = false });
+    e.g.read(e.pats[@intFromEnum(lv)], 0, std.mem.sliceAsBytes(out[0..px]));
+    try e.g.wait();
+    const mask = e.maskOf(hw[0], hw[1]);
+    var lo: f32 = std.math.inf(f32);
+    var hi: f32 = -std.math.inf(f32);
+    for (out[0..px], 0..) |v, i| {
+        const dr = @as(f32, @floatFromInt(i / hw[1])) - mask[0];
+        const dc = @as(f32, @floatFromInt(i % hw[1])) - mask[1];
+        if (mask[2] <= 0 or dr * dr + dc * dc <= mask[2]) {
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+        }
+    }
+    if (hi - lo <= 1e-6 * @max(@max(@abs(lo), @abs(hi)), 1e-30)) @memset(out[0..px], 0);
+    @memcpy(out[px .. 2 * px], out[0..px]);
+    @memset(out[2 * px ..], 0);
+    try e.prepareMasters(&.{lv});
+    const fr = try e.frame(lv);
+    const sim = try e.gpa.alloc(f32, px);
+    defer e.gpa.free(sim);
+    var fit = overlap.Fit.init(&e.g, 1, @intCast(px), hw[1], mask, e.pats[@intFromEnum(lv)]);
+    defer fit.deinit();
+    var model = nuisance.Model.init(&e.g, &e.prep, &fit);
+    defer model.deinit();
+    for (components, 0..) |c, j| {
+        if (!std.math.isFinite(c.amplitude) or c.amplitude < 0) return error.BadComponent;
+        if (c.phase < 0) {
+            if (c.amplitude != 0) return error.BadComponent;
+            continue;
+        }
+        if (c.phase >= e.phases.items.len) return error.NoSuchPhase;
+        var norm: f32 = 0;
+        for (c.q) |v| norm += v * v;
+        if (!std.math.isFinite(norm) or @abs(norm - 1) > 0.01) return error.BadQuaternion;
+        e.det.setPoses(&.{.{ .t = try e.positionOf(&e.geo, cell, lv), .pat = 0, .q = c.q }});
+        e.det.project(e.phases.items[@intCast(c.phase)].det[@intFromEnum(lv)], fr, 1);
+        const prepared = model.apply(e.det.sims, theta);
+        e.g.read(prepared, 0, std.mem.sliceAsBytes(sim));
+        try e.g.wait();
+        for (sim, 0..) |v, i| {
+            const a = c.amplitude * v;
+            out[3 * px + i] += a;
+            if (j == selected) out[2 * px + i] = a else out[px + i] -= a;
+        }
+    }
+    for (0..px) |i| out[4 * px + i] = out[i] - out[3 * px + i];
+}
+
+/// Fixed supplied projections: a small public numerical seam for known-answer
+/// checks, normalized on the GPU with no hidden filters. Templates are
+/// [component][pattern][pixel], the target [pattern][pixel].
+pub fn fitProjections(e: *core.Engine, target: []const f32, templates: []const f32, n: u32, k: u32, h: u32, w: u32, amplitudes: []f32, residual: []f32, states: []overlap.State, theta: []Theta, mask: [3]f32, optimize: bool, norms: []f32) !void {
+    if (n == 0 or h == 0 or w == 0 or k == 0 or k > overlap.capacity) return error.BadLength;
+    const px = @as(usize, h) * w;
+    if (px > 131072) return error.OverlapPatternTooLargeUseBinning;
+    if (target.len != n * px or templates.len != k * n * px or amplitudes.len != n * k or residual.len != target.len or states.len != n or theta.len != n or norms.len != n * k) return error.BadLength;
+    for (target) |v| if (!std.math.isFinite(v)) {
+        return error.NonFinitePattern;
+    };
+    for (templates) |v| if (!std.math.isFinite(v)) {
+        return error.NonFinitePattern;
+    };
+    const g = &e.g;
+    const scratch_bytes = @max(@as(u64, overlap.capacity) * n * px * 4, @as(u64, n) * @sizeOf(overlap.State));
+    if (scratch_bytes > @min(g.lim.max_storage_binding, g.lim.max_buffer)) return error.OverlapBatchTooLargeUseSmallerBatches;
+    var original = g.storage(target.len * 4);
+    defer g.release(&original);
+    var output = g.storage(target.len * 4);
+    defer g.release(&output);
+    {
+        // Scalar centering only: protect this supplied-image seam from a
+        // representable target pedestal. Experimental index preparation and
+        // every spatial/background operator remain unchanged.
+        const stable_target = try e.gpa.alloc(f32, target.len);
+        defer e.gpa.free(stable_target);
+        for (0..n) |b| {
+            const image = target[b * px ..][0..px];
+            var anchor: f64 = 0;
+            var total: f64 = 0;
+            var count: usize = 0;
+            for (image, 0..) |v, i| {
+                const dy = @as(f64, @floatFromInt(i / w)) - mask[0];
+                const dx = @as(f64, @floatFromInt(i % w)) - mask[1];
+                if (mask[2] > 0 and dy * dy + dx * dx > mask[2]) continue;
+                if (count == 0) anchor = v;
+                total += @as(f64, v) - anchor;
+                count += 1;
+            }
+            const mean_delta = total / @as(f64, @floatFromInt(@max(count, 1)));
+            for (image, 0..) |v, i| stable_target[b * px + i] = @floatCast((@as(f64, v) - anchor) - mean_delta);
+        }
+        g.writeSlice(original, 0, f32, stable_target);
+    }
+    e.prep.filter(original, n, h, w, .{ .mask = mask });
+    var fit = overlap.Fit.init(g, n, @intCast(px), w, mask, original);
+    defer fit.deinit();
+    var model = nuisance.Model.init(g, &e.prep, &fit);
+    defer model.deinit();
+    model.optimize_enabled = optimize;
+    model.fixed(templates, k);
+    // Reserve both host destinations before queuing either readback.
+    const final_norms = try e.gpa.alloc([4]f32, n);
+    defer e.gpa.free(final_norms);
+    model.readTheta(theta);
+    model.readNorms(final_norms);
+    fit.residual(k, output, false);
+    fit.read(states);
+    g.read(output, 0, std.mem.sliceAsBytes(residual));
+    try g.wait();
+    for (states, final_norms, 0..) |state, row, b| for (0..k) |j| {
+        amplitudes[b * k + j] = state.amplitude[j];
+        norms[b * k + j] = row[j];
+    };
 }
