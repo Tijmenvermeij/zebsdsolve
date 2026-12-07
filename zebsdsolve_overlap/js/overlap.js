@@ -778,6 +778,12 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     customBandwidth=bandwidthInput.value;
     sync();redraw();if(active)showCell(st.cell);
   });
+  // Raising the residual screen raises the primary minimum in its own field,
+  // so the primary cutoff in use is always the one shown.
+  for(const id of ["overlap-screen","overlap-screen-value"])$(id).addEventListener("change",()=>{
+    const floor=$("overlap-screen-value").valueAsNumber;
+    if($("overlap-screen").checked && Number.isFinite(floor) && floor>primaryCutoff())$("overlap-primary-cutoff").value=String(floor);
+  });
   for(const id of ["overlap-primary","overlap-limit","overlap-keep-n","overlap-blur-gain","overlap-polish","overlap-refit-after-polish","overlap-screen","overlap-screen-value","overlap-stage-2","overlap-stage-3","overlap-stage-4"])$(id).addEventListener("change",()=>{sync();redraw();if(active)showCell(st.cell);});
   const updateView = () => {sync();redraw();if(active)showCell(st.cell);};
   for(const id of ["overlap-component","overlap-map-component","overlap-map-component-2"])$(id).addEventListener("change",updateView);
