@@ -343,7 +343,14 @@ try {
     window.dispatchEvent(new MouseEvent('mouseup',{clientX:x+25,clientY:y+20,button:0,bubbles:true}));
     require(Math.abs(mapGeometry()[0].left-beforePan.left)>10,'right map pan did not move');assertLinked('right map pan');
     $('btn-zoom').click();assertLinked('reset zoom');
-    const c=canvas.getBoundingClientRect(),px=c.left+c.width/75*.5,py=c.top+c.height/55*.5;
+    // The noise gate keeps a second component only where it fits, so click a
+    // computed cell whose right neighbour also has one.
+    const fit=await exportOverlap(),cols=ze.scan.cols;
+    const second=cell=>{const row=fit.cells.indexOf(cell);return row>=0 && fit.arrays.phase.values[row*4+1]>=0 && fit.arrays.amplitudes.values[row*4+1]>0;};
+    const picked=fit.cells.find(cell=>(cell+1)%cols!==0 && second(cell) && second(cell+1));
+    require(picked!==undefined,'fixture needs neighbouring cells with a second component');
+    const pickedRow=Math.floor(picked/cols),pickedCol=picked%cols;
+    const c=canvas.getBoundingClientRect(),px=c.left+c.width/cols*(pickedCol+.5),py=c.top+c.height/ze.scan.rows*(pickedRow+.5);
     canvas.dispatchEvent(new MouseEvent('mousedown',{clientX:px,clientY:py,button:0,bubbles:true}));
     window.dispatchEvent(new MouseEvent('mouseup',{clientX:px,clientY:py,button:0,bubbles:true}));
     require($('overlap-component').value==='2','right map click did not inspect its component');
@@ -353,7 +360,7 @@ try {
     inspector.value='1';inspector.dispatchEvent(new Event('change'));
     well.focus();
     well.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
-    require($('pat-cell').textContent==='row 0, col 1' && inspector.value==='2','focused map arrows should inspect its numbered component');
+    require($('pat-cell').textContent==='row '+pickedRow+', col '+(pickedCol+1) && inspector.value==='2','focused map arrows should inspect its numbered component');
 
     // Residual display filtering leaves the original primary source unchanged.
     $('overlap-map-component').value='primary';$('overlap-map-component').dispatchEvent(new Event('change'));
