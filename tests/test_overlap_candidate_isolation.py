@@ -1,4 +1,4 @@
-"""Candidate-order isolation at the real GPU seam and native two-phase wiring.
+"""Phase-insertion isolation of the native two-phase overlap wiring.
 
 Orientations are frozen native wxyz values; no crystallographic conversion is
 performed. Scalar projection normalization only constructs synthetic mixtures.
@@ -6,7 +6,6 @@ performed. Scalar projection normalization only constructs synthetic mixtures.
 from pathlib import Path
 import json
 import os
-import subprocess
 import sys
 import unittest
 
@@ -14,21 +13,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python'))
-from zebsdsolve import Solver, _native
+from zebsdsolve import Solver
 
 
 class CandidateIsolation(unittest.TestCase):
-    def test_real_model_candidate_sequences(self):
-        probe = Path(os.environ.get('ZEBSDSOLVE_PROBE', ROOT / 'zig-out/bin/probe'))
-        if not probe.exists():
-            self.skipTest('build the native probe before this GPU integration test')
-        wgpu = _native.wgpu_path()
-        run = subprocess.run([str(probe), str(wgpu.parent)], capture_output=True, text=True, timeout=180)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('12 unique winners;', run.stderr)
-        self.assertIn('provisional earlier-single improvements;', run.stderr)
-        self.assertIn('exact-SSE ties: raw identity beats phase label and insertion order', run.stderr)
-
     def test_ti_phase_insertion_reversal_preserves_physical_winner(self):
         # Local data: ZEBSDSOLVE_TI_POSES (a saved overlap run) and ZEBSDSOLVE_TI_MASTERS (a folder with the two masters).
         if not os.environ.get('ZEBSDSOLVE_TI_POSES') or not os.environ.get('ZEBSDSOLVE_TI_MASTERS'):

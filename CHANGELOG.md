@@ -15,6 +15,11 @@ notes.
   replace the v1–v6 entry points and their version queries. The source-DC gain
   (`gain_domain` / `gainDomain`) and the greedy V4/V5 discovery are gone; every
   request runs the model competition, with or without polishing and screening.
+  On 28 synthetic nickel cells with known poses (1–4 crystals, 0–5 % noise, 4 seeds),
+  a default request with K=4 now keeps the right number of crystals in 21 cells
+  instead of 8–9 and reports no spurious crystal instead of 25–29, but finds 65 of
+  the 76 crystals within 2° instead of 71–72: the weakest crystals in noisy cells
+  now stop at the noise gate.
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 

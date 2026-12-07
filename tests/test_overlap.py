@@ -573,7 +573,7 @@ class NativeDiscovery(unittest.TestCase):
         np.testing.assert_array_equal(result['phase'][0],-1)
         self.assertEqual(result['retained_order'][0],0)
         for k in (3,4):
-            self.assertEqual(result['retained_order'][k],4)
+            self.assertEqual(result['retained_order'][k],k)
             for truth in q[:k]:
                 error=np.degrees(self.s.disorientation(result['quaternions'][k],np.tile(truth,(4,1))))
                 self.assertLess(float(error.min()),2)
