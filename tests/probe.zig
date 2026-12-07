@@ -773,8 +773,8 @@ fn checkProfileRawCache(g: *gpu.Gpu) !void {
 fn checkProfileSupersededJointEvidence() !void {
     const profile = ze.engine.overlap_profile;
     const Support = @FieldType(profile.Outcome, "support");
-    const single: Support = .{ .k = 1, .state = .{ .initial_sse = 1, .sse = 0.04, .amplitude = .{ 1, 0, 0, 0 } } };
-    const first_pair: Support = .{ .k = 2, .state = .{ .initial_sse = 1, .sse = 0.011, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+    const single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.04, .amplitude = .{ 1, 0, 0, 0 } } };
+    const first_pair: Support = .{ .k = 2, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.011, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
     var out: profile.Outcome = .{ .support = single, .progress = .{} };
     var initial: profile.Competition = .{ .lower = single, .archive = &out.archive };
     if (!initial.offerJoint(1, single, 6)) return error.ProfileSingletonUnassessed;
@@ -798,7 +798,7 @@ fn checkProfileSupersededJointEvidence() !void {
     invalid.state.amplitude[1] = 0;
     if (reopened.offerJoint(0.04, invalid, 12)) return error.ProfileZeroFaceEnteredWrongArchiveOrder;
 
-    var triple: Support = .{ .k = 3, .state = .{ .initial_sse = 1, .sse = 0.015, .amplitude = .{ 0.6, 0.3, 0.1, 0 } } };
+    var triple: Support = .{ .k = 3, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = 0.015, .amplitude = .{ 0.6, 0.3, 0.1, 0 } } };
     var next: profile.Competition = .{ .lower = pair.support, .archive = &out.archive };
     if (!next.offerJoint(pair.support.state.sse, triple, 13) or next.selection().?.support.k != 3)
         return error.ProfileThirdOrderUnassessed;
@@ -832,16 +832,18 @@ fn checkProfileSupersededJointEvidence() !void {
         return error.ProfileTiedSupportUnassessed;
     tied_pair.state.sse = 0.5;
     if (!pooled_trial.offerJoint(1, tied_pair, 25)) return error.ProfileTiedSupportUnassessed;
-    if (exact.best(pooled, 0).?.event != 24) return error.ProfileToleranceChainAdmittedWorseSupport;
+    // A chain of ties within the SSE tolerance never adds a component: the pair must explain
+    // min_added_energy more than the single.
+    if (exact.best(pooled, 0).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
     std.debug.print("V6 restarts independently, publishes the best archived payload, and compares against the best lower order\n", .{});
 }
 
 fn checkOverlapStageComparison() !void {
     const profile = ze.engine.overlap_profile;
     const Support = @FieldType(profile.Outcome, "support");
-    const single: Support = .{ .k = 1, .state = .{ .initial_sse = 2, .sse = 1.0, .amplitude = .{ 1, 0, 0, 0 } } };
-    const pair: Support = .{ .k = 2, .state = .{ .initial_sse = 2, .sse = 0.5, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
-    const other_single: Support = .{ .k = 1, .state = .{ .initial_sse = 2, .sse = 0.75, .amplitude = .{ 1, 0, 0, 0 } } };
+    const single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 2, .sse = 1.0, .amplitude = .{ 1, 0, 0, 0 } } };
+    const pair: Support = .{ .k = 2, .members = apart(Support), .state = .{ .initial_sse = 2, .sse = 0.5, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+    const other_single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 2, .sse = 0.75, .amplitude = .{ 1, 0, 0, 0 } } };
     const event: profile.Event = .{ .cell_index = 0, .branch = 0, .order = 2, .attempt = 0, .phase = 0, .rank = 1, .source_q = .{ 1, 0, 0, 0 }, .baseline_sse = 1 };
     var denied: profile.Archive = .{};
     var battle: profile.Competition = .{ .archive = &denied, .lower = single, .stage_reference_sse = single.state.sse };
@@ -859,4 +861,11 @@ fn checkOverlapStageComparison() !void {
     if (equality.gateJoint(0.125, &events) or allowed.best(null, 0).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
         return error.StageThresholdEqualityNotAccepted;
     std.debug.print("Overlap gate uses normalized original energy and the stronger lower comparator; equality passes\n", .{});
+}
+
+/// Members of different phases: an archived support never repeats a crystal.
+fn apart(comptime S: type) @FieldType(S, "members") {
+    var members: @FieldType(S, "members") = @splat(.{});
+    for (&members, 0..) |*member, j| member.source.phase = @intCast(j);
+    return members;
 }
