@@ -67,25 +67,116 @@ archives its complete best fit. A restart can change the next search residual
 while publication retains any stronger fit already evaluated.
 
 Publication takes the fewest components that no larger archived model beats by
-more than noise alone explains. Each added component must lower the SSE below
-`lower_sse * (1 - share)` and below `lower_sse - 5e-4 * initial_sse`, where
-`share = min(1, 64 / masked_pixels)`. On pure simulated Ni patterns with Poisson
-noise, a spurious extra component lowered the SSE by about `32 / masked_pixels`,
-so the gate sits at twice that. With an exact detector model it published no
-spurious component at 25–400 counts per pixel (60×60 and 32×32), and it still
-found a 10 % second crystal in every cell (at 32×32 and 25 counts, 34 %). A
-pattern-centre error of 0.01 still gives a spurious second component in 22–44 %
-of pure cells, because the extra component absorbs model error. An archived
+more than noise alone explains. Going from a model with `lower_sse` to one with
+`added` more components (an order-3 model over order 1 adds two), the larger
+model must reach
+
+    sse < min(lower_sse * (1 - share)^added,  lower_sse - added * g * 5e-4 * initial_sse)
+    share = min(1, g * 64 * max(1/N, v_gate)),   v_gate = v * (1 + 2 sqrt(2/R))
+
+where `g` is the gate strength (`noise_gate`), `N` the masked pixel count, `v`
+the measured chance level of the residual round that found the larger model and
+`v_gate` its two-SD upper bound (`chance_bound`, 1.354 for R = 64). An archived
 support never holds two members of one phase within 5° disorientation
 (`min_separation_deg`): such a fit is one crystal split in two.
 
+**Chance level (`selection_version` 4).** Each residual round (order ≥ 2) scores
+`chance_draws` = 64 fixed random orientations `q_d` against the residual `r` of
+the support it searches, with the proposals' own level, frame, per-cell detector
+position and NCC (detector refinement with no iterations):
+
+    v_p = (1/R) * sum_d ncc(T_p(q_d), r)^2,   v = max over phases p of v_p
+
+The orientations are uniform (Shoemake), from a fixed-seed table compiled into
+the engine, so `v` does not depend on batching, cell order or the target. Draws
+with a non-finite NCC are left out; a phase with fewer than R/2 valid draws is
+skipped, and a round with no phase left uses the floor `1/N`. Every support
+fitted in that round (singles, joints, drop-one faces) carries its `v`. A model
+gated against the empty model (no order-1 model archived) uses the floor. The
+trace records the measured `chance_ncc` = √v on every event of the round (NaN at
+order 1); the gate uses `v_gate`. Each draw's squared NCC is about `v χ²(1)`, so
+the mean of R has relative SD `√(2/R)` (0.18 for R = 64; 0.17–0.20 measured
+between cells): without the bound a cell whose estimate falls low by chance
+loses the twofold margin (256 null cells at 60², σ = 0.5 px: max explained
+share 51 v against 64 required).
+
+For white noise `v ≈ 1/N` and `v_gate ≈ 1.35/N`, about 1.35 times the former
+`64/N` rule (never less: the floor). Fitting white noise, the best of the
+search's ~1e5 orientations explains about `2 ln(1e5) v = 23 v` of the residual
+and simulated Ni with Poisson noise at most `32 v` against the true `v`; the
+gate sits at twice that. Against each cell's own bound, null runs of 256 cells
+at 60² explained at most 27 `v_gate` (white), 38 (σ = 0.5 px), 33 (σ = 1),
+26 (σ = 2), and 27 at 120² (σ = 2, 96 cells): all rejected. Spatially correlated noise (smoothing,
+binning, NLPAR, a real detector) raises `v` (σ = 1 px at 60×60: `vN ≈ 3.8`;
+σ = 2 px at 120×120: `vN ≈ 14`), and the gate with it. The floor means nothing
+the former gate rejected can pass. R = 64 rather than 128: 128 draws cost more
+than 15 % of the K=2 run time at 120×120 (32 draws leaked in trials). The chance
+pass also runs at g = 0, to keep `chance_ncc` for diagnostics, at the same cost.
+
+**Reading the two thresholds.** For a proposal nearly orthogonal to the
+retained templates, the share it explains is about `residual_ncc²`, so the gate
+asks `z = residual_ncc / chance_ncc ≥ 8 √(g · 1.354) ≈ 9.3 √g`: the proposal's
+residual NCC in units of what a random template scores against the same residual. `min_residual_ncc`
+(the screen, GUI default 0.15) is a different kind of limit: a minimum effect
+size, independent of the noise. The chance level only measures what random
+templates explain; a pattern-centre, blur or gain error is absorbed by templates
+near the true crystal and is not in `v`. The screen is the guard against that
+model error.
+
+Before/after (fixed seeds, spherical BW64, 16 refinement iterations, K=2,
+gate 1; second crystal counts out of n; nickel = 96 cells of the
+`testdata/nickel` scan, 60×60):
+
+| Case | n | Before (64/N) | After (chance, bound) |
+| --- | ---: | ---: | ---: |
+| White null 60×60 (NCC 0.7) | 32 | 0 | 0 |
+| White null 120×120 | 16 | 0 | 0 |
+| Smoothed null σ = 1 px, 60×60 | 32 | 16 | 0 |
+| Smoothed null σ = 2 px, 120×120 | 16 | 16 | 0 |
+| Pair 0.8/0.6, white / σ = 1 (2nd within 2°) | 16 | 16 / 16 | 16 / 16 |
+| Pair 0.95/0.3, white / σ = 1 (2nd within 2°) | 16 | 16 / 16 | 16 / 16 |
+| PC z + 0.01, NCC 0.99 (model error, not fixed) | 24 | 5 | 1 |
+| PC x or y + 0.01, NCC 0.99 / 0.9 | 24 | 0–1 | 0 |
+| Nickel, plain | 96 | 46 | 0 |
+| Nickel, plain + screen 0.15 | 96 | 23 | 0 |
+| Nickel, blur/gain | 96 | 48 | 37 |
+| Nickel, blur/gain + screen 0.15 | 96 | 12 | 7 |
+| K=2 ms/cell 60² / 120² / 240², M4 Pro (min of 60) | 32 | 3.4 / 3.5 / 6.7 | 3.4 / 3.6 / 7.4 |
+
+Threshold sensitivity: one crystal plus a second of relative amplitude b, white
+noise of the same norm as the first (primary NCC about 0.7), 32 cells; second
+crystals published (all within 2° of the truth):
+
+| b | 0.05 | 0.07 | 0.10 | 0.15 | 0.20 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 60², before (64/N) | 0 | 0 | 2 | 26 | 32 |
+| 60², chance with bound | 0 | 0 | 0 | 12 | 31 |
+| 120², before | 0 | 14 | 30 | 32 | 32 |
+| 120², chance with bound | 0 | 4 | 26 | 32 | 32 |
+
+The bound costs this sensitivity near the threshold; without it (raw `v`) the
+counts were 0/0/1/23/32 and 0/14/30/32/32. `v` is measured on the residual
+before the addition, which still holds the candidate's signal, so a real second
+crystal raises its own `v` slightly.
+
+Timings ran beside other jobs; in a quieter interleaved run the chance round
+added 11 % at 120×120 (R = 128: 17–24 %). Ungated (g = 0) every null cell takes
+a second crystal, and g = 0 payloads are
+bit-identical to the former gate apart from `chance_ncc`. Published K2 cells in
+the pair runs explain at least 822/N (white) and 764/N (σ = 1) of the best single's SSE.
+On nickel the plain model's ungated second components explain at most 89/N
+with `vN ≈ 1.6–2.1`, a narrow spread that points to model error rather than
+second crystals (the scan has no known answer); all are now rejected. With blur/gain the second component
+explains 700–1250/N; the per-candidate envelope (open question below) lets it
+absorb mismatch that plain random templates do not measure, so most remain.
+
 `noise_gate` / `noiseGate` (GUI **Noise gate strength**, default 1, finite in
-[0, 10]) scales both terms: the share becomes `min(1, noise_gate * 64 /
-masked_pixels)` and the energy term `noise_gate * 5e-4`. At 0 any larger model
-that fits better is published; at 2 each component must explain twice as much.
-On simulated nickel at 48×48 (spherical, K=4), a single crystal with 5 % noise
-grows to 4 components at 0 and keeps 1 at 1; a 0.8/0.6 pair with 3 % noise
-grows to 4 at 0 and keeps 2 at 1. Results record the value as `noise_gate`.
+[0, 10]) scales both terms. At 0 any larger model that fits better is
+published; at 2 each component must explain twice as much. Results record the
+value as `noise_gate`, the rule as `selection_version` (4: chance level; 3: the
+former `64/N`) and `chance_draws`. `trajectory_selection`
+(`profiled_achieved_supports_v2`) names the search trajectory, which this rule
+does not change; it is versioned separately from `selection_version`.
 
 Open method questions (Dec 2026, left unchanged on purpose):
 - **Primary replacement margin.** A replacement round may swap the primary for
@@ -209,10 +300,12 @@ conditioning and NaN condition ratios. Nonfinite prepared targets fail closed.
 Component arrays are `[cell, slot]`, with a trailing
 quaternion axis `(w,x,y,z)` in the engine's native sample-to-crystal convention.
 Browser arrays are flat cell-major typed arrays. `discovery_id` is the fixed slot
-index, or -1 for an absent record. Refitting can set an earlier distinct template's
-amplitude to zero; that record retains its phase/quaternion/slot, participates in
-later full-design fits and can reactivate. Zero amplitudes do not create a zero
-Gram column. `fitted_count` counts amplitudes above `1e-6` for display only; that
+index, or -1 for an absent record. A fit that gives a template zero amplitude
+is not kept at its order: archived and published supports hold only strictly
+positive components. Its positive face (the support without the zero-weight
+members) is refitted and competes as a smaller model, and a dropped crystal can
+return only as a new proposal of a later residual round. Zero amplitudes do not
+create a zero Gram column. `fitted_count` counts amplitudes above `1e-6` for display only; that
 threshold never modifies coefficients or SSE. A new zero-weight or non-improving
 proposal is a boundary trial: all phases are compared before stopping that cell.
 A failed addition never creates a hole followed by a later component. Flat-residual
@@ -221,8 +314,10 @@ is compared, even after a provisional near-perfect match.
 
 Cells stop independently within a batch. `retained_order` counts retained proposal
 records, `fitted_count` counts displayed positive contributors, and
-`proposed_count` counts attempted component additions. Discovery is bounded to
-`max_components` passes. `previous_sse` and `incremental_improvement` describe the
+`proposed_count` counts attempted component additions, replacement rounds
+included. Discovery stops at `max_components` retained components; each order
+allows at most two replacement rounds (`max_replacements`), so `proposed_count`
+can exceed `max_components`. `previous_sse` and `incremental_improvement` describe the
 last attempted order; `best_single_sse` and `improvement_over_best_single` compare
 against the better independent single-template fit. These are numerical
 candidate diagnostics, not statistical or physical component acceptance.
@@ -250,8 +345,8 @@ Stop codes (`OVERLAP_STOP_REASONS` / browser `overlapStopReasons`) are:
 Code 14 replaces the search's stop reason (except 4) when the noise gate
 rejects a larger archived model that lowers the SSE of the published one. When
 no order-1 model was archived, a larger model is gated against the empty model
-(SSE = initial SSE) with every component counted as added; if none passes, no
-component is published.
+(SSE = initial SSE) at the floor share with every component counted as added; if
+none passes, no component is published.
 
 `primary="stored"` reuses the exact ordinary stored winner (`res.quat`/`phase`),
 without reindexing, chance calibration or primary refinement. A computed valid
@@ -320,11 +415,11 @@ copies use one lane. No production-scale throughput claim is made. Cancellation
 is checked between passes/readbacks and throws without returning a partial batch.
 
 `ze_overlap_cells` uses the 32-byte Component, 64-byte State and 32-byte per-cell
-Progress layouts, with the profile options and event trace above. A separate
+Progress layouts and the 68-byte trace Event, with the profile options above. A separate
 UI result map can own batch commits/cancellation without persisting an overlap
 map in the engine. Tests cover float64 NNLS/eigvalsh oracles, permutations,
 collective conditioning, rank failure, native spherical three/four-pose cases,
-heterogeneous stopped orders, zero-weight reactivation, stored-context coverage,
+heterogeneous stopped orders, zero-weight faces, stored-context coverage,
 primary preservation, native IPF parity and inspection identities.
 
 The app's Overlap workflow uses the existing normal Index settings and can reuse

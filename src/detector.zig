@@ -118,6 +118,8 @@ pub const RefineOptions = struct {
     /// the number `collect` writes into each record's last slot: the batch's, which the host
     /// checks (records without it are an earlier batch's; 0 where nobody checks)
     stamp: u32 = 0,
+    /// false leaves each record's NMI unset (a caller that reads only the NCC)
+    nmi: bool = true,
 };
 
 pub const Detector = struct {
@@ -289,7 +291,7 @@ pub const Detector = struct {
             // (a workgroup an item: its sums added up, then its step)
             self.run("refine_rot_step", ps, n, &.{ self.part.at(6), self.state.at(9), self.poses.at(10) });
         }
-        self.run("nmi", p, n, &.{ m.buf.at(1), self.poses.at(2), pats.at(3), self.score.at(11) });
+        if (o.nmi) self.run("nmi", p, n, &.{ m.buf.at(1), self.poses.at(2), pats.at(3), self.score.at(11) });
         var pc = p;
         pc.flags = o.stamp;
         self.run("collect", pc, (n + 63) / 64, &.{ self.state.at(14), self.score.at(15), records.at(16) });

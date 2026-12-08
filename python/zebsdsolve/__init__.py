@@ -42,6 +42,8 @@ MAPS = {"ipf_x": 0, "ipf_y": 1, "ipf_z": 2, "ncc": 3, "nmi": 4, "phase": 5, "z":
 
 
 OVERLAP_STOP_REASONS = ("running", "component_limit", "flat_residual", "no_proposal", "unresolved_addition", "boundary", "missing_primary", "flat_target", "reserved", "invalid_target", "stale_primary", "residual_screen", "replacement_limit", "stage_improvement", "noise_gate")
+# Random orientations per residual round in the noise gate's chance level (overlap_profile.chance_draws).
+OVERLAP_CHANCE_DRAWS = 64
 
 
 class Error(RuntimeError):
@@ -863,9 +865,11 @@ class Solver:
         in profile_events. Both controls are off by default.
 
         noise_gate scales the share of the residual each added component must
-        explain to be published (64 / masked pixels, and 0.05 % of the pattern
-        energy, at 1). 0 publishes any larger model that fits better; it must be
-        finite in [0, 10].
+        explain to be published (at 1: 64 times the larger of 1 / masked pixels and
+        the two-SD upper bound of the round's chance level, the mean squared NCC of
+        random templates against the residual, whose estimate is recorded as
+        chance_ncc = sqrt; and 0.05 % of the pattern energy). 0 publishes any larger model that fits better; it must be finite
+        in [0, 10].
 
         Weights are refitted at the final orientations. To refit shared blur/gain
         against the isolated component targets, enable refit_blur_gain_after_polish
@@ -1016,7 +1020,7 @@ class Solver:
         provenance = np.array([m._pad for m in progress],np.uint32)
         if np.any(~np.isin(provenance,[0,1,0xffffffff])):
             raise Error("invalid overlap trajectory provenance")
-        diagnostics.update(profile_version=3, selection_version=3, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
+        diagnostics.update(profile_version=3, selection_version=4, chance_draws=OVERLAP_CHANCE_DRAWS, orientation_polish=bool(polish), refit_blur_gain_after_polish=bool(refit_blur_gain_after_polish),
             polish_radius_deg=float(polish_radius_deg), min_residual_ncc=min_residual_ncc, noise_gate=noise_gate,
             requested_min_residual_ncc=requested_min_residual_ncc, profile_precision="f32",
             source_quaternions=source_q, profile_events=profile_events,

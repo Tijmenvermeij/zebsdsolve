@@ -3125,6 +3125,72 @@ pub const Engine = struct {
         }
     }
 
+    /// Overlap-private chance level of the residuals in pats (one per cell, lane = index):
+    /// the mean squared NCC of each phase's template at the fixed `draws` orientations
+    /// against the residual, with the residual proposals' level, frame, detector position
+    /// and NCC (refinement with no iterations; the NMI is not computed), the largest over
+    /// the phases. Draws whose NCC is not finite in [-1, 1] are left out; a phase with
+    /// fewer than half its draws valid is skipped. 0 means no phase had enough.
+    pub fn residualChance(self: *Engine, cells: []const u64, draws: []const [4]f32, out: []f32) !void {
+        const g = &self.g;
+        const n = cells.len;
+        if (out.len != n) return error.BadLength;
+        @memset(out, 0);
+        if (n == 0 or draws.len == 0) return;
+        const lv = self.levelOf(.search);
+        const fr = try self.frame(lv);
+        const total = try std.math.mul(usize, n, draws.len);
+        // The same per-pose scratch bound as the residual proposals' refinement.
+        const scratch_per_pose = @as(u64, detector.NS) * 1024 * @sizeOf(f32);
+        const limit = @min(g.lim.max_storage_binding, g.lim.max_buffer, @as(u64, self.set.tile_mb) << 20);
+        const capacity: usize = @intCast(@max(1, @min(@as(u64, total), limit / scratch_per_pose)));
+        const t = try self.gpa.alloc([3]f32, n);
+        defer self.gpa.free(t);
+        for (cells, t) |cell, *at| at.* = try self.positionOf(&self.geo, cell, lv);
+        const poses = try self.gpa.alloc(detector.Pose, capacity);
+        defer self.gpa.free(poses);
+        const scored = try self.gpa.alloc(Record, capacity);
+        defer self.gpa.free(scored);
+        const sums = try self.gpa.alloc(f64, n);
+        defer self.gpa.free(sums);
+        const valid = try self.gpa.alloc(u32, n);
+        defer self.gpa.free(valid);
+        var records = g.storage(@as(u64, capacity) * @sizeOf(Record));
+        defer g.release(&records);
+        errdefer g.wait() catch {};
+        for (self.phases.items) |*phase| {
+            @memset(sums, 0);
+            @memset(valid, 0);
+            // Pose i is cell i / draws at draw i % draws: each cell's sum runs in draw order.
+            var first: usize = 0;
+            while (first < total) {
+                if (self.cancel.get()) return error.Cancelled;
+                const count = @min(capacity, total - first);
+                for (poses[0..count], first..) |*pose, i| {
+                    const b = i / draws.len;
+                    pose.* = .{ .t = t[b], .pat = @floatFromInt(b), .q = draws[i % draws.len] };
+                }
+                const options: detector.RefineOptions = .{ .iters = 0, .max_step = @floatCast(std.math.degreesToRadians(self.set.refine_step)), .nmi_bins = self.set.nmi_bins, .stamp = self.nextBatchStamp(), .nmi = false };
+                self.det.setPoses(poses[0..count]);
+                self.det.refine(phase.det[@intFromEnum(lv)], fr, self.pats[@intFromEnum(lv)], @intCast(count), options, records, 0);
+                g.read(records, 0, std.mem.sliceAsBytes(scored[0..count]));
+                try self.waitForRecords(.{ .ticket = g.readTicket(), .stamp = options.stamp }, scored[0..count]);
+                for (scored[0..count], first..) |record, i| {
+                    const ncc = record.ncc;
+                    if (!std.math.isFinite(ncc) or ncc < -1 or ncc > 1.00001) continue;
+                    const b = i / draws.len;
+                    sums[b] += @as(f64, ncc) * ncc;
+                    valid[b] += 1;
+                }
+                first += count;
+            }
+            for (out, sums, valid) |*v, sum, used| {
+                if (2 * used < draws.len) continue;
+                v.* = @max(v.*, @as(f32, @floatCast(sum / @as(f64, @floatFromInt(used)))));
+            }
+        }
+    }
+
     /// Snapshot and clear the staged residual settings before validating an overlap call.
     pub fn takeOverlapSearch(self: *Engine) Search {
         var search = self.searchOf();

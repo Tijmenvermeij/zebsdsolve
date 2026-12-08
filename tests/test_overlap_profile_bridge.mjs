@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import {decodeOverlapProfileEvents,Zebsdsolve} from '../web/zebsdsolve.js';
-const bytes=new Uint8Array(128),v=new DataView(bytes.buffer);
+import {decodeOverlapProfileEvents,OVERLAP_CHANCE_DRAWS,OVERLAP_EVENT_BYTES,Zebsdsolve} from '../web/zebsdsolve.js';
+const bytes=new Uint8Array(2*OVERLAP_EVENT_BYTES),v=new DataView(bytes.buffer);
+assert.equal(OVERLAP_EVENT_BYTES,68);
 for(let i=0;i<2;i++){
- const o=i*64;v.setUint32(o,i,true);v.setUint32(o+4,i,true);v.setUint32(o+8,2,true);
+ const o=i*OVERLAP_EVENT_BYTES;v.setUint32(o,i,true);v.setUint32(o+4,i,true);v.setUint32(o+8,2,true);
  v.setUint32(o+12,1,true);v.setInt32(o+16,1,true);v.setInt32(o+20,3,true);
  v.setUint32(o+24,i?163:3,true);v.setUint32(o+28,1,true);v.setFloat32(o+32,1,true);
- v.setFloat32(o+48,.125,true);v.setFloat32(o+52,.8,true);v.setFloat32(o+56,.7,true);v.setFloat32(o+60,.6,true);
+ v.setFloat32(o+48,.125,true);v.setFloat32(o+52,.8,true);v.setFloat32(o+56,.7,true);v.setFloat32(o+60,.6,true);v.setFloat32(o+64,i?.25:NaN,true);
 }
 const events=decodeOverlapProfileEvents(bytes,[500,900]);
 assert.deepEqual(events.map(e=>e.cell),[500,900]);assert.equal(events[1].branch,1);
 assert.equal(events[1].rank,3);assert.equal(events[1].residual_ncc,.125);
+assert.equal(events[1].chance_ncc,.25);assert.ok(Number.isNaN(events[0].chance_ncc));
 assert.deepEqual(events[0].source_q,[1,0,0,0]);
 assert.throws(()=>decodeOverlapProfileEvents(bytes.subarray(1),[1,2]),/complete/);
 v.setUint32(0,2,true);assert.throws(()=>decodeOverlapProfileEvents(bytes,[1,2]),/invalid/);v.setUint32(0,0,true);
@@ -31,7 +33,7 @@ const x={ze_create:()=>1,ze_overlap_profile_trace_capacity:()=>4,ze_seed_source_
   const pv=new DataView(memory.buffer,mp,32);pv.setUint32(0,1,true);pv.setUint32(8,1,true);pv.setUint32(12,11,true);
   new Float32Array(memory.buffer,tp,7).set([0,0,1,1,1,0,0]);new Float32Array(memory.buffer,np,2).set([2,NaN]);
   new Float32Array(memory.buffer,qp,8).set([1,0,0,0,0,0,0,0]);new Int32Array(memory.buffer,wp,2).set([0,-1]);
-  const ev=new DataView(memory.buffer,ep,64);ev.setUint32(8,2,true);ev.setInt32(16,0,true);ev.setInt32(20,1,true);ev.setUint32(24,128|256|512|1|4,true);ev.setUint32(28,1,true);ev.setFloat32(32,1,true);ev.setFloat32(48,.1,true);
+  const ev=new DataView(memory.buffer,ep,OVERLAP_EVENT_BYTES);ev.setUint32(8,2,true);ev.setInt32(16,0,true);ev.setInt32(20,1,true);ev.setUint32(24,128|256|512|1|4,true);ev.setUint32(28,1,true);ev.setFloat32(32,1,true);ev.setFloat32(48,.1,true);
   new DataView(memory.buffer,countp,4).setUint32(0,1,true);return 0;
  },ze_overlap_phase_moments(e,p,n){new Float64Array(memory.buffer,p,n).set([2,3,4,5]);return 0;}};
 const fit=x.ze_overlap_cells;
@@ -41,7 +43,7 @@ assert.throws(()=>solver.overlapCells([123],{polish:true,refitBlurGainAfterPolis
 const result=await solver.overlapCells([123],{polish:true,minResidualNcc:1});
 assert.equal(called,1);assert.equal(result.profile_version,3);assert.equal(result.stop_reason_name[0],'residual_screen');
 assert.equal(result.profile_events[0].cell,123);assert.equal(result.source_quaternions[0],1);assert.equal(result.residual_screen.confidence_calibrated,false);
-assert.equal(result.selection_version,3);assert.equal(result.trajectory_selection,'profiled_achieved_supports_v2');
+assert.equal(result.selection_version,4);assert.equal(result.chance_draws,OVERLAP_CHANCE_DRAWS);assert.equal(result.trajectory_selection,'profiled_achieved_supports_v2');
 assert.equal(result.profile_events[0].flags&768,768);assert.deepEqual([...result.winner_rank],[0,-1]);
 console.log('Exact call layout, independent controls, source poses, trace, stops and frozen metadata passed');
 
@@ -56,7 +58,7 @@ x.ze_overlap_cells=(...args)=>{
   assert.equal(options.getFloat32(24,true),0);
   options.setUint32(0,20,true);
   const rc=fit(...args);
-  new DataView(memory.buffer,ev,64).setUint32(24,128|1024,true);
+  new DataView(memory.buffer,ev,OVERLAP_EVENT_BYTES).setUint32(24,128|1024,true);
   return rc;
 };
 const gated=await solver.overlapCells([123],{polish:true,minResidualNcc:1,minStageImprovement:[.01,null,null]});

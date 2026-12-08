@@ -358,13 +358,13 @@ fn checkProfileSupersededJointEvidence() !void {
     var next: profile.Competition = .{ .lower = pair.support, .archive = &out.archive };
     if (!next.offerJoint(pair.support.state.sse, triple, 13) or next.selection().?.support.k != 3)
         return error.ProfileThirdOrderUnassessed;
-    const winner = out.archive.best(null, 0, profile.min_added_energy).?;
+    const winner = out.archive.best(null, 0, 0, profile.min_added_energy).?;
     if (winner.event != 8 or winner.support.k != 2 or winner.support.state.sse != first_pair.state.sse or
         winner.support.state.amplitude[1] != first_pair.state.amplitude[1]) return error.ProfileDiscardedBetterPair;
 
     triple.state.sse = 0.007;
     if (!next.offerJoint(pair.support.state.sse, triple, 14)) return error.ProfileBetterTripleUnassessed;
-    const best = out.archive.best(null, 0, profile.min_added_energy).?;
+    const best = out.archive.best(null, 0, 0, profile.min_added_energy).?;
     if (best.event != 14 or best.support.k != 3) return error.ProfileDiscardedBetterTriple;
     out.support = best.support;
     out.updateEvidence();
@@ -377,7 +377,7 @@ fn checkProfileSupersededJointEvidence() !void {
     var pooled_trial: profile.Competition = .{ .lower = single, .archive = &pooled };
     if (!exact_trial.offerJoint(1, first_pair, 20) or !pooled_trial.offerJoint(1, first_pair, 21) or
         !pooled_trial.offerJoint(1, triple, 22)) return error.ProfileTiedSupportUnassessed;
-    if (exact.best(pooled, 0, profile.min_added_energy).?.event != 20) return error.ProfileArchiveTieBreakFailed;
+    if (exact.best(pooled, 0, 0, profile.min_added_energy).?.event != 20) return error.ProfileArchiveTieBreakFailed;
     exact = .{};
     pooled = .{};
     var tied_single = single;
@@ -390,15 +390,15 @@ fn checkProfileSupersededJointEvidence() !void {
     if (!pooled_trial.offerJoint(1, tied_pair, 25)) return error.ProfileTiedSupportUnassessed;
     // A chain of ties within the SSE tolerance never adds a component: the pair must explain
     // min_added_energy more than the single.
-    if (exact.best(pooled, 0, profile.min_added_energy).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
+    if (exact.best(pooled, 0, 0, profile.min_added_energy).?.event != 23) return error.ProfileToleranceChainAdmittedWorseSupport;
     // Without an order-1 model a pair is gated against the empty model, both components added.
     var orphan: profile.Archive = .{};
     var orphan_trial: profile.Competition = .{ .lower = single, .archive = &orphan };
     var weak_pair = first_pair;
     weak_pair.state.sse = 1 - profile.min_added_energy;
     if (!orphan_trial.offerJoint(1, weak_pair, 26)) return error.ProfileTiedSupportUnassessed;
-    if (orphan.best(null, 0, profile.min_added_energy) != null) return error.ProfileMissingSingleBypassedGate;
-    if (!orphan_trial.offerJoint(1, first_pair, 27) or orphan.best(null, 0, profile.min_added_energy).?.event != 27)
+    if (orphan.best(null, 0, 0, profile.min_added_energy) != null) return error.ProfileMissingSingleBypassedGate;
+    if (!orphan_trial.offerJoint(1, first_pair, 27) or orphan.best(null, 0, 0, profile.min_added_energy).?.event != 27)
         return error.ProfileMissingSingleRejectedStrongPair;
     std.debug.print("Overlap restarts independently, publishes the best archived payload, and compares against the best lower order\n", .{});
 }
@@ -415,7 +415,7 @@ fn checkOverlapStageComparison() !void {
     var events = [_]profile.Event{event};
     if (!battle.offerJoint(single.state.sse, pair, 0)) return error.StagePairInvalid;
     battle.offerLower(other_single, 0);
-    if (!battle.gateJoint(0.25, &events) or denied.best(null, 0, profile.min_added_energy).?.support.k != 1 or
+    if (!battle.gateJoint(0.25, &events) or denied.best(null, 0, 0, profile.min_added_energy).?.support.k != 1 or
         events[0].lower_sse != 0.75 or events[0].joint_sse != 0.5 or events[0].flags != profile.flag.stage_checked)
         return error.StageThresholdUsesIncorrectReferenceOrUnits;
     var allowed: profile.Archive = .{};
@@ -423,7 +423,7 @@ fn checkOverlapStageComparison() !void {
     events[0] = event;
     if (!equality.offerJoint(single.state.sse, pair, 0)) return error.StagePairInvalid;
     equality.offerLower(other_single, 0);
-    if (equality.gateJoint(0.125, &events) or allowed.best(null, 0, profile.min_added_energy).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
+    if (equality.gateJoint(0.125, &events) or allowed.best(null, 0, 0, profile.min_added_energy).?.support.k != 2 or events[0].flags & profile.flag.stage_passed == 0)
         return error.StageThresholdEqualityNotAccepted;
     std.debug.print("Overlap gate uses normalized original energy and the stronger lower comparator; equality passes\n", .{});
 }
@@ -442,10 +442,12 @@ fn checkProfileGateAndDistinctMembers() !void {
     var round: profile.Competition = .{ .lower = single, .archive = &archive };
     if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileGateSupportUnassessed;
     // share 0.2: the pair must reach 0.5 * 0.8 = 0.4.
-    if (archive.best(null, 0.2, profile.min_added_energy).?.event != 1) return error.ProfileGateAdmittedSmallImprovement;
-    if (archive.best(null, 0, profile.min_added_energy).?.event != 2) return error.ProfileGateWithoutShareLostPair;
+    if (archive.best(null, 1, 0.2 / 64.0, profile.min_added_energy).?.event != 1) return error.ProfileGateAdmittedSmallImprovement;
+    if (archive.best(null, 0, 0, profile.min_added_energy).?.event != 2) return error.ProfileGateWithoutShareLostPair;
     pair.state.sse = 0.35;
-    if (!round.offerJoint(1, pair, 3) or archive.best(null, 0.2, profile.min_added_energy).?.event != 3) return error.ProfileGateRejectedLargeImprovement;
+    if (!round.offerJoint(1, pair, 3) or archive.best(null, 1, 0.2 / 64.0, profile.min_added_energy).?.event != 3) return error.ProfileGateRejectedLargeImprovement;
+
+    try checkChanceCalibratedGate(Support);
 
     // Two members of one phase at one pose are one crystal: the joint fit is a
     // boundary that neither enters the archive nor steers the search.
@@ -455,8 +457,85 @@ fn checkProfileGateAndDistinctMembers() !void {
     var fresh: profile.Archive = .{};
     var guarded: profile.Competition = .{ .lower = single, .archive = &fresh };
     if (guarded.offerJoint(1, twin, 4) or guarded.selection() != null) return error.ProfileRepeatedCrystalSteeredSearch;
-    if (fresh.best(null, 0, profile.min_added_energy) != null) return error.ProfileRepeatedCrystalArchived;
+    if (fresh.best(null, 0, 0, profile.min_added_energy) != null) return error.ProfileRepeatedCrystalArchived;
     std.debug.print("Overlap gate needs a noise-sized share per component; a repeated crystal never enters a model\n", .{});
+}
+
+/// The chance-calibrated gate: share = min(1, gate * 64 * max(1/N, chanceUpper(v_hat))) per added
+/// component, limit = min(lower * (1 - share)^added, lower - added * gate * 5e-4 * initial).
+fn checkChanceCalibratedGate(comptime Support: type) !void {
+    const profile = ze.engine.overlap_profile;
+    const pixels: f32 = 3600;
+    const floor = 1 / pixels;
+    // chance = 0 reproduces the former min(1, gate * 64 / N) bit for bit.
+    for ([_]f32{ 0, 0.5, 1, 2, 10 }) |gate| {
+        if (profile.addedShare(gate, floor, 0) != @min(1, gate * (64 / pixels))) return error.ProfileChanceFloorChangedShare;
+        if (profile.addedShare(gate, floor, floor / 2) != profile.addedShare(gate, floor, 0)) return error.ProfileChanceBelowFloorLowered;
+    }
+    if (profile.addedShare(1, floor, 4 * floor) != 4 * profile.addedShare(1, floor, 0)) return error.ProfileChanceNotProportional;
+    if (profile.addedShare(1, floor, 1) != 1 or profile.addedShare(0, floor, 1) != 0) return error.ProfileChanceShareBounds;
+
+    // The gate passes the two-SD upper bound of the measured estimate: R = 64 gives 1 + 2 sqrt(1/32).
+    if (@abs(profile.chance_bound - (1 + 2 * @sqrt(2.0 / @as(f32, profile.chance_draws)))) > 1e-6 or
+        @abs(profile.chance_bound - 1.3535534) > 1e-5 or profile.chanceUpper(0) != 0) return error.ProfileChanceBound;
+
+    const lower: f32 = 0.5;
+    const single: Support = .{ .k = 1, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = lower, .amplitude = .{ 1, 0, 0, 0 } } };
+    // A pair just above / just below lower * (1 - share), found in a round with estimate v_hat.
+    const big = 4 * floor;
+    for ([_]f32{ 0, big }) |v_hat| {
+        const share = profile.addedShare(1, floor, profile.chanceUpper(v_hat));
+        for ([_]f32{ 1.0001, 0.9999 }, [_]u32{ 1, 2 }) |scale, expected| {
+            const pair: Support = .{ .k = 2, .members = apart(Support), .chance = v_hat, .state = .{ .initial_sse = 1, .sse = lower * (1 - share) * scale, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+            var archive: profile.Archive = .{};
+            var round: profile.Competition = .{ .lower = single, .archive = &archive };
+            if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileChanceSupportUnassessed;
+            if (archive.best(null, 1, floor, 0).?.support.k != expected) return error.ProfileChanceShareMisplaced;
+        }
+    }
+    // A pair that passes the floor share (v_hat = 0) and even 4/N unbounded, but not the
+    // bounded share of a v_hat = 4/N round (4 * 1.35 = 5.4 floors).
+    {
+        const sse = lower * (1 - 5 * 64 * floor);
+        for ([_]f32{ 0, big }, [_]u32{ 2, 1 }) |v_hat, expected| {
+            const pair: Support = .{ .k = 2, .members = apart(Support), .chance = v_hat, .state = .{ .initial_sse = 1, .sse = sse, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+            var archive: profile.Archive = .{};
+            var round: profile.Competition = .{ .lower = single, .archive = &archive };
+            if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileChanceSupportUnassessed;
+            if (archive.best(null, 1, floor, 0).?.support.k != expected) return error.ProfileChanceShareNotPerCandidate;
+        }
+    }
+    // Two added components (order 3 over order 1) need (1 - share)^2 of the lower SSE.
+    const share = profile.addedShare(1, floor, profile.chanceUpper(big));
+    const bound = lower * (1 - share) * (1 - share);
+    for ([_]f32{ 1.0001, 0.9999 }, [_]u32{ 1, 3 }) |scale, expected| {
+        const triple: Support = .{ .k = 3, .members = apart(Support), .chance = big, .state = .{ .initial_sse = 1, .sse = bound * scale, .amplitude = .{ 0.6, 0.3, 0.1, 0 } } };
+        var archive: profile.Archive = .{};
+        var round: profile.Competition = .{ .lower = single, .archive = &archive };
+        if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, triple, 2)) return error.ProfileChanceSupportUnassessed;
+        if (archive.best(null, 1, floor, 0).?.support.k != expected) return error.ProfileChanceAddedExponent;
+        // The ungated selection always takes the better triple.
+        if (archive.best(null, 0, floor, 0).?.support.k != 3) return error.ProfileChanceUngatedChanged;
+    }
+    // The energy term stays: lower - added * gate * 5e-4 * initial, even at a tiny share.
+    {
+        const pair: Support = .{ .k = 2, .members = apart(Support), .state = .{ .initial_sse = 1, .sse = lower - 0.9 * profile.min_added_energy, .amplitude = .{ 0.8, 0.2, 0, 0 } } };
+        var archive: profile.Archive = .{};
+        var round: profile.Competition = .{ .lower = single, .archive = &archive };
+        if (!round.offerJoint(1, single, 1) or !round.offerJoint(1, pair, 2)) return error.ProfileChanceSupportUnassessed;
+        if (archive.best(null, 1, 1e-9, profile.min_added_energy).?.support.k != 1) return error.ProfileChanceEnergyTermLost;
+    }
+    // A fixed, unit, deterministic draw table.
+    for (profile.chance_orientations) |q| {
+        const norm = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        if (@abs(norm - 1) > 1e-5 or q[0] < 0) return error.ProfileChanceDrawsNotUnit;
+    }
+    var mean_w2: f64 = 0;
+    for (profile.chance_orientations) |q| mean_w2 += q[0] * q[0];
+    mean_w2 /= profile.chance_draws;
+    // Uniform rotations: w^2 ~ Beta(1/2, 3/2), mean 1/4, sd 1/4 (0.03 for the mean of 64).
+    if (@abs(mean_w2 - 0.25) > 0.06) return error.ProfileChanceDrawsNotUniform;
+    std.debug.print("Overlap chance gate: floor reproduces 64/N, share follows the 2-SD bound of v_hat per candidate, added=2 squares (1-share)\n", .{});
 }
 
 /// Members of different phases: an archived support never repeats a crystal.

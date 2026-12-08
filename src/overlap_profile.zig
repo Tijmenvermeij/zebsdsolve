@@ -88,6 +88,10 @@ pub const Event = extern struct {
     baseline_sse: f32,
     lower_sse: f32 = nan,
     joint_sse: f32 = nan,
+    /// RMS NCC of random templates against this round's residual (sqrt of the
+    /// measured chance level v_hat; the gate uses chanceUpper(v_hat)); NaN for
+    /// order 1 or an uncalibrated round.
+    chance_ncc: f32 = nan,
 };
 pub const flag = struct {
     pub const native: u32 = 1;
@@ -104,20 +108,65 @@ pub const flag = struct {
     pub const stage_passed: u32 = 2048;
 };
 comptime {
-    if (@sizeOf(WireOptions) != 20 or @sizeOf(WireStageOptions) != 32 or @sizeOf(Event) != 64 or @offsetOf(Event, "source_q") != 32 or @offsetOf(Event, "residual_ncc") != 48)
+    if (@sizeOf(WireOptions) != 20 or @sizeOf(WireStageOptions) != 32 or @sizeOf(Event) != 68 or @offsetOf(Event, "source_q") != 32 or @offsetOf(Event, "residual_ncc") != 48 or @offsetOf(Event, "chance_ncc") != 64)
         @compileError("overlap ABI layout mismatch");
 }
 
 const max_replacements = 2;
 
 /// The share of the smaller model's residual each added component must
-/// explain to be published (audit O-1: SSE alone always falls). Fitting pure
-/// noise, the best of the search's ~1e5 orientations explains about
-/// 2 ln(1e5) / pixels = 23 / pixels; simulated nickel with Poisson noise gave
-/// at most 32 / pixels at 32 x 32 and 60 x 60. Twice that is required.
-pub fn addedShare(pixels: usize) f32 {
-    return @min(1, 64 / @as(f32, @floatFromInt(@max(pixels, 1))));
+/// explain to be published (audit O-1: SSE alone always falls), scaled by the
+/// gate strength. `chance` is v, the mean squared NCC of random templates
+/// against the residual the component was found in (residualChance); `floor`
+/// is 1 / masked pixels, v for white noise. Fitting white noise, the best of
+/// the search's ~1e5 orientations explains about 2 ln(1e5) v = 23 v; simulated
+/// nickel with Poisson noise gave at most 32 v. Twice that is required.
+/// Correlated noise raises v, and the gate with it (audit O-N1); the floor
+/// keeps it from falling below the white-noise gate. The gate passes the upper
+/// bound chanceUpper(v_hat) of the measured estimate, not v_hat itself.
+pub fn addedShare(gate: f32, floor: f32, chance: f32) f32 {
+    return @min(1, gate * (64 * @max(floor, chance)));
 }
+
+/// Each draw's squared NCC is about v * chi^2(1), so the mean of chance_draws of
+/// them has relative SD sqrt(2 / R). The gate uses the two-SD upper bound, so a
+/// cell whose estimate falls low by chance keeps the twofold margin (review of
+/// the chance gate: R = 64 estimates scatter 16-19 % between cells).
+pub const chance_bound: f32 = 1 + 2 * @sqrt(2.0 / @as(f32, chance_draws));
+
+/// The chance level the gate uses for a measured estimate v_hat (0 stays 0: floor).
+pub fn chanceUpper(v_hat: f32) f32 {
+    return v_hat * chance_bound;
+}
+
+/// Random orientations per residual round for the chance level, and the
+/// fixed table of them: uniform (Shoemake 1992) from a SplitMix64 stream with a
+/// fixed seed, so every cell, batch and target sees the same draws.
+pub const chance_draws = 64;
+pub const chance_orientations: [chance_draws]Quat = blk: {
+    @setEvalBranchQuota(100_000);
+    var state: u64 = 0x5EED_2026_1207_0001;
+    var out: [chance_draws]Quat = undefined;
+    for (&out) |*q| {
+        var u: [3]f64 = undefined;
+        for (&u) |*x| {
+            state +%= 0x9E3779B97F4A7C15;
+            var z = state;
+            z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+            z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+            z ^= z >> 31;
+            x.* = @as(f64, @floatFromInt(z >> 11)) / 9007199254740992.0;
+        }
+        const a = @sqrt(1 - u[0]);
+        const b = @sqrt(u[0]);
+        const t1 = 2 * std.math.pi * u[1];
+        const t2 = 2 * std.math.pi * u[2];
+        const w = b * @cos(t2);
+        const s: f64 = if (w < 0) -1 else 1;
+        q.* = .{ @floatCast(s * w), @floatCast(s * a * @sin(t1)), @floatCast(s * a * @cos(t1)), @floatCast(s * b * @sin(t2)) };
+    }
+    break :blk out;
+};
 
 /// The share of the pattern's energy each added component must explain as
 /// well, so that a near-perfect fit does not grow on its last 0.1 %: a
@@ -223,6 +272,10 @@ const Support = struct {
     members: [4]Member = @splat(.{}),
     state: overlap.State = .{ .sse = nan },
     theta: Theta = nuisance.identity,
+    /// The measured chance level v_hat of the residual round that fitted this
+    /// support (addedShare, chanceUpper); 0 for order 1 or an uncalibrated round
+    /// (floor applies).
+    chance: f32 = 0,
 
     fn append(self: Support, member: Member) Support {
         var s = self;
@@ -233,7 +286,7 @@ const Support = struct {
     }
 
     fn subset(self: Support, mask: u32) Support {
-        var s: Support = .{ .theta = self.theta };
+        var s: Support = .{ .theta = self.theta, .chance = self.chance };
         for (0..self.k) |j| if (mask & (@as(u32, 1) << @intCast(j)) != 0) {
             s = s.append(self.members[j]);
         };
@@ -284,12 +337,13 @@ pub const Archive = struct {
     }
 
     /// The published model: the fewest components that no larger model beats
-    /// by min_share of the residual and min_energy of the pattern per added
-    /// component (addedShare and min_added_energy, scaled by the noise gate).
+    /// by a share of the residual and min_energy of the pattern per added
+    /// component. The share is addedShare(gate, floor, chanceUpper(candidate's chance)), with
+    /// floor = 1 / masked pixels; min_energy is the gate times min_added_energy.
     /// Without an order-1 model, a larger one is gated against the empty model
-    /// (SSE = initial SSE), with every component counted as added.
+    /// (SSE = initial SSE) at the floor, with every component counted as added.
     /// Ties go to the exact N=1 branch.
-    pub fn best(self: Archive, pooled: ?Archive, min_share: f32, min_energy: f32) ?Achieved {
+    pub fn best(self: Archive, pooled: ?Archive, gate: f32, floor: f32, min_energy: f32) ?Achieved {
         var combined = self;
         if (pooled) |archive| combined.include(archive);
         var chosen: ?Achieved = null;
@@ -299,6 +353,7 @@ pub const Archive = struct {
             if (chosen != null or order > 1) {
                 const lower_sse = if (chosen) |lower| lower.support.state.sse else s.initial_sse;
                 const added: f32 = @floatFromInt(order - lower_k);
+                const min_share = addedShare(gate, floor, if (chosen != null) chanceUpper(candidate.support.chance) else 0);
                 const limit = @min(lower_sse * std.math.pow(f32, 1 - min_share, added), lower_sse - added * min_energy * s.initial_sse);
                 if (limit <= 0 or !improves(s.sse, limit, s.initial_sse)) continue;
             }
@@ -741,7 +796,7 @@ const Row = struct {
         for (events) |*event| event.branch = 1;
     }
 
-    fn select(self: *Row, compare_pooled: bool, min_share: f32, min_energy: f32) struct { outcome: Outcome, events: []Event } {
+    fn select(self: *Row, compare_pooled: bool, gate: f32, floor: f32, min_energy: f32) struct { outcome: Outcome, events: []Event } {
         const exact = &self.histories[0];
         const pooled = &self.histories[1];
         const exact_used = exact.used;
@@ -756,7 +811,7 @@ const Row = struct {
         const archive = if (compare_pooled) pooled.outcome.archive else null;
         var selected = exact.outcome;
         var source: i32 = -1;
-        if (exact.outcome.archive.best(archive, min_share, min_energy)) |achieved| {
+        if (exact.outcome.archive.best(archive, gate, floor, min_energy)) |achieved| {
             const event = &events[achieved.event];
             source = @intCast(event.branch);
             if (source == 1) selected = pooled.outcome;
@@ -765,11 +820,11 @@ const Row = struct {
                 selected.archive.include(other);
             }
             selected.useAchieved(achieved);
-            const ungated = exact.outcome.archive.best(archive, 0, 0).?;
+            const ungated = exact.outcome.archive.best(archive, 0, floor, 0).?;
             if (achieved.support.k < ungated.support.k and selected.progress.stop_reason != 4) selected.progress.stop_reason = noise_gate_stop;
             event.flags |= flag.published;
             if (achieved.from_lower) event.flags |= flag.published_lower;
-        } else if (exact.outcome.archive.best(archive, 0, 0) != null) {
+        } else if (exact.outcome.archive.best(archive, 0, floor, 0) != null) {
             // Every archived model failed the gate (possible only without an
             // order-1 model): publish none rather than the ungated search model.
             const s = exact.outcome.support.state;
@@ -898,6 +953,8 @@ const Proposal = struct {
 const Round = struct {
     row: usize,
     battle: Competition,
+    /// The chance level v of the residual this round searches (addedShare).
+    chance: f32 = 0,
 };
 
 const Controller = struct {
@@ -912,6 +969,7 @@ const Controller = struct {
     search: core.Search,
     rounds: []Round,
     ids: []u64,
+    chance: []f32,
     records: []core.Record,
     proposals: []Proposal,
     wave: Wave,
@@ -979,6 +1037,8 @@ const Controller = struct {
             const records = self.records[0 .. n * e.phases.items.len * ranks];
             if (order > 1) {
                 batch.residual(self.wave.jobs[0..n], e.pats[@intFromEnum(batch.lv)]);
+                try e.residualChance(self.ids[0..n], &chance_orientations, self.chance[0..n]);
+                for (self.rounds[0..n], self.chance[0..n]) |*round, v| round.chance = v;
                 try e.indexPreparedCandidates(self.ids[0..n], self.search, self.band, ranks, records);
             }
             try self.scoreRound(self.rounds[0..n], order, branch, ranks, records);
@@ -1010,6 +1070,7 @@ const Controller = struct {
                     .residual_ncc = if (order == 1 or !valid) nan else record.ncc,
                     .baseline_sse = baseline.state.sse,
                     .result_order = baseline.k,
+                    .chance_ncc = if (order > 1 and round.chance > 0) @sqrt(round.chance) else nan,
                 });
                 if (!valid) continue;
                 history.events[event].flags |= flag.native;
@@ -1020,7 +1081,7 @@ const Controller = struct {
                     continue;
                 }
                 const proposal = &self.proposals[used];
-                proposal.* = .{ .lane = lane, .event = event, .single = (Support{}).append(member) };
+                proposal.* = .{ .lane = lane, .event = event, .single = (Support{ .chance = round.chance }).append(member) };
                 self.wave.add(round.row, row.t, &proposal.single, .both);
                 used += 1;
             };
@@ -1052,6 +1113,7 @@ const Controller = struct {
             const single = proposal.single;
             proposal.lower = if (single.positive() and improves(single.state.sse, baseline.state.sse, single.state.initial_sse)) single else baseline;
             proposal.joint = baseline.append(single.members[0]);
+            proposal.joint.chance = rounds[proposal.lane].chance;
             self.wave.add(i, row.t, &proposal.joint, .both);
         }
         try self.wave.fit(self.batch);
@@ -1177,6 +1239,7 @@ fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record
             .search = prm,
             .rounds = try temp.alloc(Round, row_lanes),
             .ids = try temp.alloc(u64, row_lanes),
+            .chance = try temp.alloc(f32, row_lanes),
             .records = try temp.alloc(core.Record, capacity),
             .proposals = try temp.alloc(Proposal, capacity),
             .wave = .{
@@ -1209,7 +1272,7 @@ fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record
     g.submit();
 
     errdefer g.wait() catch {};
-    const min_share = @min(1, req.options.noise_gate * addedShare(maskedPixels(hw, frame.mask)));
+    const floor = 1 / @as(f32, @floatFromInt(@max(maskedPixels(hw, frame.mask), 1)));
     const min_energy = req.options.noise_gate * min_added_energy;
     var fit = overlap.Fit.init(g, 1, px, hw[1], frame.mask, frozen);
     defer fit.deinit();
@@ -1224,7 +1287,7 @@ fn run(e: *core.Engine, cells: []const u64, k: u32, primary: []const core.Record
     for (rows, missing, 0..) |*row, absent, i| {
         if (e.cancel.get()) return error.Cancelled;
         if (absent != 0) continue;
-        const result = row.select(compare_pooled, min_share, min_energy);
+        const result = row.select(compare_pooled, req.options.noise_gate, floor, min_energy);
         std.mem.copyForwards(Event, req.events[req.used..][0..result.events.len], result.events);
         req.used += result.events.len;
         var selected = result.outcome;

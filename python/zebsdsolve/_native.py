@@ -115,7 +115,8 @@ class OverlapProfileEvent(ctypes.Structure):
     _fields_ = [("cell_index", U32), ("branch", U32), ("order", U32), ("attempt", U32),
                 ("phase", I32), ("rank", I32), ("flags", U32), ("result_order", U32),
                 ("source_q", ctypes.c_float * 4), ("residual_ncc", ctypes.c_float),
-                ("baseline_sse", ctypes.c_float), ("lower_sse", ctypes.c_float), ("joint_sse", ctypes.c_float)]
+                ("baseline_sse", ctypes.c_float), ("lower_sse", ctypes.c_float), ("joint_sse", ctypes.c_float),
+                ("chance_ncc", ctypes.c_float)]
 
 
 class OverlapState(ctypes.Structure):

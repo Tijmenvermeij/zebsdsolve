@@ -528,17 +528,22 @@ function ioImports(state) {
 }
 
 
+/** Bytes of one overlap trace event (src/overlap_profile.zig Event). */
+export const OVERLAP_EVENT_BYTES=68;
+/** Random orientations per residual round in the noise gate's chance level (overlap_profile.chance_draws). */
+export const OVERLAP_CHANCE_DRAWS=64;
+
 /** The request-local overlap trace; cells map local indices back to immutable scan IDs. */
 export function decodeOverlapProfileEvents(bytes, cells) {
-  if(bytes.byteLength%64)throw new RangeError("overlap trace must contain complete 64-byte events");
+  if(bytes.byteLength%OVERLAP_EVENT_BYTES)throw new RangeError(`overlap trace must contain complete ${OVERLAP_EVENT_BYTES}-byte events`);
   const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),events=[];
-  for(let o=0;o<bytes.byteLength;o+=64){
+  for(let o=0;o<bytes.byteLength;o+=OVERLAP_EVENT_BYTES){
     const cell_index=v.getUint32(o,true),branch=v.getUint32(o+4,true),flags=v.getUint32(o+24,true);
     if(cell_index>=cells.length||branch>1||(flags&~4095))throw new Error("invalid overlap event");
     events.push({cell_index,cell:Number(cells[cell_index]),branch,order:v.getUint32(o+8,true),attempt:v.getUint32(o+12,true),
       phase:v.getInt32(o+16,true),rank:v.getInt32(o+20,true),flags,result_order:v.getUint32(o+28,true),
       source_q:Array.from({length:4},(_,j)=>v.getFloat32(o+32+j*4,true)),residual_ncc:v.getFloat32(o+48,true),
-      baseline_sse:v.getFloat32(o+52,true),lower_sse:v.getFloat32(o+56,true),joint_sse:v.getFloat32(o+60,true)});
+      baseline_sse:v.getFloat32(o+52,true),lower_sse:v.getFloat32(o+56,true),joint_sse:v.getFloat32(o+60,true),chance_ncc:v.getFloat32(o+64,true)});
   }
   return events;
 }
@@ -1616,12 +1621,12 @@ export class Zebsdsolve {
         ov.setUint32(0,optionsSize,true);ov.setUint32(4,(polish?1:0)|(minResidualNcc!==null?2:0)|(refitBlurGainAfterPolish?8:0),true);
         ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);ov.setFloat32(16,noiseGate,true);
         if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(20+4*i,v??0,true));
-        const qp=f.alloc(n*k*16),ep=f.alloc(capacity*64),countp=f.alloc(4);
+        const qp=f.alloc(n*k*16),ep=f.alloc(capacity*OVERLAP_EVENT_BYTES),countp=f.alloc(4);
         this._check(await this.x.ze_overlap_cells(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k,options,qp,n*k,ep,capacity,countp),"overlap_cells");
         const count=new DataView(this.mem,countp,4).getUint32(0,true);
         if(count>capacity)throw new Error("overlap trace exceeds allocated capacity");
         sourceQ=new Float32Array(this.mem,qp,n*k*4).slice();
-        profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*64),cells);
+        profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*OVERLAP_EVENT_BYTES),cells);
       } finally {
         // Also clear on an ABI validation failure before the engine consumes it.
         this.x.ze_overlap_set_next_bandwidth(this.e,0);
@@ -1632,7 +1637,7 @@ export class Zebsdsolve {
       Object.assign(out,{keep_n:keepN,candidate_method:method,requested_residual_method:residualMethod,
         candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
       const pv=new DataView(this.mem,mp,n*32);
-      Object.assign(out,{profile_version:3,selection_version:3,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,noise_gate:noiseGate,
+      Object.assign(out,{profile_version:3,selection_version:4,chance_draws:OVERLAP_CHANCE_DRAWS,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,noise_gate:noiseGate,
         source_quaternions:sourceQ,profile_events:profileEvents,requested_min_residual_ncc:requestedMinResidualNcc,profile_precision:"f32",
         component_axis:"selected support order; source poses and events retain proposal provenance",
         trajectory_selection:"profiled_achieved_supports_v2",

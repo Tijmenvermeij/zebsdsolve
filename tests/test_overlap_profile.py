@@ -1,5 +1,6 @@
 """Overlap profile contract and GPU integration against once-prepared native fixtures."""
 import ctypes
+import struct
 import unittest
 from types import SimpleNamespace
 import numpy as np
@@ -9,9 +10,26 @@ import test_overlap as fixtures
 class ProfileContract(unittest.TestCase):
     def test_layout(self):
         self.assertEqual(ctypes.sizeof(nt.OverlapProfileOptions),20)
-        self.assertEqual(ctypes.sizeof(nt.OverlapProfileEvent),64)
+        self.assertEqual(ctypes.sizeof(nt.OverlapProfileEvent),68)
         self.assertEqual(nt.OverlapProfileEvent.source_q.offset,32)
         self.assertEqual(nt.OverlapProfileEvent.joint_sse.offset,60)
+        self.assertEqual(nt.OverlapProfileEvent.chance_ncc.offset,64)
+
+    def test_event_bytes_match_browser_fixture(self):
+        # The same two events tests/test_overlap_profile_bridge.mjs decodes.
+        raw=bytearray(2*68)
+        for i in range(2):
+            o=i*68
+            for at,fmt,value in ((0,'<I',i),(4,'<I',i),(8,'<I',2),(12,'<I',1),(16,'<i',1),(20,'<i',3),(24,'<I',163 if i else 3),(28,'<I',1),
+                                 (32,'<f',1),(48,'<f',.125),(52,'<f',.8),(56,'<f',.7),(60,'<f',.6),(64,'<f',.25 if i else float('nan'))):
+                struct.pack_into(fmt,raw,o+at,value)
+        events=(nt.OverlapProfileEvent*2).from_buffer_copy(bytes(raw))
+        self.assertEqual([e.cell_index for e in events],[0,1])
+        self.assertEqual((events[1].branch,events[1].rank,events[1].flags),(1,3,163))
+        self.assertEqual(list(events[0].source_q),[1,0,0,0])
+        self.assertEqual(events[1].residual_ncc,.125)
+        self.assertEqual(events[1].chance_ncc,.25)
+        self.assertTrue(np.isnan(events[0].chance_ncc))
 
     def test_options_fail_before_native_work(self):
         old=SimpleNamespace(_lib=object())

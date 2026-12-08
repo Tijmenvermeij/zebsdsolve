@@ -1241,7 +1241,7 @@ export fn ze_overlap_profile_trace_capacity(e: *Engine, n: usize, k: u32, keep_n
 
 /// Overlap components of `cells` (overlap_profile.fitCells). All sizes are element counts,
 /// including source_q (one four-float quaternion per output component) and events (one
-/// 64-byte Event per slot). A failing call publishes zero events.
+/// 68-byte Event per slot). A failing call publishes zero events.
 export fn ze_overlap_cells(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize, options: *const engine.overlap_profile.WireOptions, source_q: [*][4]f32, source_len: usize, events: [*]engine.overlap_profile.Event, event_capacity: usize, event_count: *usize) i32 {
     const residual = e.takeOverlapSearch();
     event_count.* = 0;
