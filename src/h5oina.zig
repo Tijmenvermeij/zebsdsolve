@@ -274,11 +274,13 @@ pub fn write(e: *Engine) ![]u8 {
     for (e.res.phase, latest, 0..) |ph, *value, i| value.* = if (region.contains(i)) ph else -1;
     // the convention: found from the acquisition's own orientations unless one is set (what the
     // file's angles mean is the acquisition's, and nothing else says it)
-    if (e.convention.isEngine()) {
-        const got = try e.identifyFrameUsing(null, latest);
-        if (!got.installed) return error.FrameNotFound;
+    // (resolved here, not installed: writing this file leaves the frame of the next export alone)
+    var frame = e.convention;
+    if (frame.isEngine()) {
+        const got = try e.identifyFrameUsing(null, latest, false);
+        if (!got.clear) return error.FrameNotFound;
+        frame = got.found.frame;
     }
-    const frame = e.convention;
     const h = &s.h5.?;
     // (a file this writer made: its orientations are an earlier run's, not the acquisition's)
     if ((try h.child(h.root, "zebsdsolve")) != null) return error.AlreadyAZebsdsolveExport;

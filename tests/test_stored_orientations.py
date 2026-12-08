@@ -276,10 +276,16 @@ class StoredOrientations(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "replace an open source file"):
                 s.export(src)
             self.assertEqual(src.read_bytes(), original)
+            before = s.frame
             native_oxford_export(s, out)
+            # the writer resolves the Oxford frame for its own file only: the next export's
+            # frame is the one set before it
+            self.assertEqual(s.frame, before)
+            self.assertEqual(s.frame["axes"], [1, 2, 3])
             r = s.results()
             q = r["quaternions"].reshape(-1, 4).astype(np.float64)
             ph = r["phase"].reshape(-1)
+            s.identify_frame()
             frame = s.frame
         finally:
             s.close()
