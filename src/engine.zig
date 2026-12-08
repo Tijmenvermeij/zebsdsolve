@@ -948,13 +948,15 @@ pub const Engine = struct {
     /// found against this engine's results (convention.identify). The exports take it when it
     /// was told clearly: its median under 5°, and the best other convention's at least twice
     /// that and 5° more. The misorientation left is reported, never applied.
-    const FrameIdentification = struct { found: convention_mod.Found, installed: bool };
+    const FrameIdentification = struct { found: convention_mod.Found, clear: bool, installed: bool };
 
     pub fn identifyFrame(self: *Engine, ref: ?convention_mod.Reference) !FrameIdentification {
-        return self.identifyFrameUsing(ref, self.res.phase);
+        return self.identifyFrameUsing(ref, self.res.phase, true);
     }
 
-    pub fn identifyFrameUsing(self: *Engine, ref: ?convention_mod.Reference, phases: []const i32) !FrameIdentification {
+    /// With `install` false the frame is only found and logged; the exports keep theirs (a writer
+    /// that needs the frame for its own file resolves it so, and the next export is unchanged).
+    pub fn identifyFrameUsing(self: *Engine, ref: ?convention_mod.Reference, phases: []const i32, install: bool) !FrameIdentification {
         if (self.phases.items.len == 0) return error.NoPhases;
         var stored: ?scan_mod.Stored = null;
         defer if (stored) |*st| st.deinit(self.gpa);
@@ -972,7 +974,7 @@ pub const Engine = struct {
         const cols: usize = if (self.info()) |i| i.cols else |_| 0;
         const found = try convention_mod.identify(self.gpa, self.res.quat, phases, cols, r, views[0..n_ph]);
         const holds = found.median_deg < 5 and found.runner_up_deg >= 2 * found.median_deg + 5;
-        if (holds) self.convention = found.frame;
+        if (holds and install) self.convention = found.frame;
         var line: [256]u8 = undefined;
         var w = std.Io.Writer.fixed(&line);
         found.frame.describe(&w) catch {};
@@ -980,8 +982,8 @@ pub const Engine = struct {
         const m = found.misorientation;
         const th = rot.norm(m);
         const u = if (th > 0) rot.scale(m, 1 / th) else rot.Vec3{ 0, 0, 0 };
-        self.events.log("frame of the stored orientations: {s}; {d} cells, median {d:.2}°, {d:.0} % within 2°, {d:.1}° under the next convention{s}; misorientation left {d:.2}° about ({d:.3}, {d:.3}, {d:.3}) (x, y, z: toward the detector, the tilt axis, out of the surface), changing {d:.2}° from the first row to the last and {d:.2}° from the first column to the last", .{ w.buffered(), found.cells, found.median_deg, 100 * found.within, found.runner_up_deg, if (holds) "; the exports take it" else "; not told clearly, the exports keep theirs", deg(th), u[0], u[1], u[2], deg(rot.norm(found.misorientation_rows)), deg(rot.norm(found.misorientation_cols)) });
-        return .{ .found = found, .installed = holds };
+        self.events.log("frame of the stored orientations: {s}; {d} cells, median {d:.2}°, {d:.0} % within 2°, {d:.1}° under the next convention{s}; misorientation left {d:.2}° about ({d:.3}, {d:.3}, {d:.3}) (x, y, z: toward the detector, the tilt axis, out of the surface), changing {d:.2}° from the first row to the last and {d:.2}° from the first column to the last", .{ w.buffered(), found.cells, found.median_deg, 100 * found.within, found.runner_up_deg, if (!holds) "; not told clearly, the exports keep theirs" else if (install) "; the exports take it" else "; used for this export only", deg(th), u[0], u[1], u[2], deg(rot.norm(found.misorientation_rows)), deg(rot.norm(found.misorientation_cols)) });
+        return .{ .found = found, .clear = holds, .installed = holds and install };
     }
 
     fn clearFit(self: *Engine) void {
