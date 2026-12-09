@@ -3,7 +3,7 @@ import { drawGray, drawSigned, quantiles, viridis, download } from "./draw.js";
 
 const $ = id => document.getElementById(id);
 const COLORS = ["#3b82f6", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#14b8a6"];
-const STOP = ["Running", "Component limit", "Residual exhausted", "No proposal", "Unresolved addition", "Boundary fit", "Missing primary", "Flat pattern", "Attempt limit", "Invalid target", "Stale primary", "Residual screened", "Replacement limit", "Insufficient ΔSSE"];
+const STOP = ["Running", "Component limit", "Residual exhausted", "No proposal", "Unresolved addition", "Boundary fit", "Missing primary", "Flat pattern", "—", "Invalid target", "Stale primary", "Residual screened", "Replacement limit", "Insufficient ΔSSE", "Noise gate"];
 const IGNORE = new Set(["batch", "tile_mb", "refine_pixels", "wg_fft", "wg_refine", "ipf_colors", "ipf_lightness", "ipf_gray", "roi_x", "roi_y", "roi_w", "roi_h"]);
 const PRIMARY_MAP_DESCRIPTION = "Original indexed primary with a current stored seed and NCC at or above the primary minimum.";
 const RESIDUAL_MAP_LABEL = "First accepted residual component";
@@ -250,7 +250,7 @@ export function createOverlap({ st, busy, runPrimary, selectTab, redraw, status,
     if(result.blur_gain_parameter_names)target.metadata.blur_gain_parameter_names=Array.from(result.blur_gain_parameter_names);
     if(result.model)target.metadata.model=result.model;
     if(result.fit_model !== undefined)target.metadata.model=result.fit_model;
-    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","target_noise_weighting","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","noise_gate","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
+    for(const key of ["oxford_detector_attitude_version","fit_model","gain_domain","weight_basis","contrast_basis_preparation","component_norm_definition","target_preparation","target_noise_weighting","contrast_nnls_solver","contrast_anchor","contrast_target_centering","keep_n","candidate_method","candidate_seed_policy","trajectory_selection","trajectory_version","trajectory_source_names","profile_optimizer","active_count_definition","fitted_count_definition","profile_version","selection_version","chance_draws","orientation_polish","refit_blur_gain_after_polish","polish_radius_deg","min_residual_ncc","requested_min_residual_ncc","noise_gate","profile_precision","residual_screen","stage_gate","component_axis"])if(result[key] !== undefined)target.metadata[key]=structuredClone(result[key]);
     // Prepare every copied field and color before changing the visible result map.
     const seedROI=result.seed_source_roi ? Array.from(result.seed_source_roi) : null;
     if(seedROI && target.metadata.seed_source_roi && JSON.stringify(seedROI)!==JSON.stringify(target.metadata.seed_source_roi))throw Error("Primary source context changed between tiles");

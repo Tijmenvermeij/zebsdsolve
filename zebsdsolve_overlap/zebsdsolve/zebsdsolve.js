@@ -36,7 +36,7 @@ const PROJECTIONS = ["globe", "lambert", "stereographic", "joint"];
 const WARM_KEY = "zebsdsolve.pipelines.v1";
 const WARM_MAX = 400;
 
-export const overlapStopReasons = Object.freeze(["running","component_limit","flat_residual","no_proposal","unresolved_addition","boundary","missing_primary","flat_target","attempt_limit","invalid_target","stale_primary","residual_screen","replacement_limit","stage_improvement"]);
+export const overlapStopReasons = Object.freeze(["running","component_limit","flat_residual","no_proposal","unresolved_addition","boundary","missing_primary","flat_target","reserved","invalid_target","stale_primary","residual_screen","replacement_limit","stage_improvement","noise_gate"]);
 
 export function overlapBlurGainMetadata(enabled, theta) {
   if(!enabled)return {blur_gain:false};
@@ -78,7 +78,7 @@ export function decodeOverlapArrays(records, state, progress, cells, k) {
     model:"fixed_prepared_projection_nnls",assessment:"unassessed_candidates",domain:"zero_mean_unit_norm_prepared_pattern",physical_fractions:false,blur_gain_parity:false};
   for(const key of ["sse","initial_sse","residual_norm","mixture_ncc","best_single_sse","improvement_over_best_single","component_correlation","relative_gram_condition","previous_sse","incremental_improvement"])out[key]=new Float32Array(n);
   for(const key of ["flags","candidate_count","fitted_count","retained_order","proposed_count","active_count","stop_reason","objective_order"])out[key]=new Uint32Array(n);
-  for(const key of ["conditioned","flat","conditioning_assessed","residual_flat","objective_valid","attribution_unresolved","unresolved_candidate_skipped","design_rank_reliable","addition_unresolved"])out[key]=new Uint8Array(n);
+  for(const key of ["conditioned","flat","conditioning_assessed","residual_flat","objective_valid","attribution_unresolved","design_rank_reliable","addition_unresolved"])out[key]=new Uint8Array(n);
   out.solve_status=[];out.stop_reason_name=[];
   for(let b=0;b<n;b++) {
     const offset=b*16, flags=Math.round(state[offset+3]), stop=pv.getUint32(b*32+12,true);
@@ -100,7 +100,7 @@ export function decodeOverlapArrays(records, state, progress, cells, k) {
     out.flags[b]=flags;out.conditioned[b]=!!(flags&1);out.flat[b]=!!(flags&2);
     out.conditioning_assessed[b]=!(flags&(2|4))&&Number.isFinite(condition);out.relative_gram_condition[b]=out.conditioning_assessed[b]?condition:NaN;
     out.component_correlation[b]=state[offset+12];out.residual_flat[b]=ss<=1e-8*Math.max(initial,1e-30);
-    out.objective_valid[b]=!(flags&8)&&stop!==6&&stop!==10;out.attribution_unresolved[b]=!!(flags&8);out.unresolved_candidate_skipped[b]=!!(flags&16);
+    out.objective_valid[b]=!(flags&8)&&stop!==6&&stop!==10;out.attribution_unresolved[b]=!!(flags&8);
     out.design_rank_reliable[b]=!(flags&(8|2));out.addition_unresolved[b]=stop===4;
     for(const [key,o]of [["retained_order",0],["proposed_count",4],["active_count",8],["stop_reason",12]])out[key][b]=pv.getUint32(b*32+o,true);
     out.objective_order[b]=out.retained_order[b];out.previous_sse[b]=pv.getFloat32(b*32+16,true);out.incremental_improvement[b]=pv.getFloat32(b*32+20,true);
@@ -115,7 +115,7 @@ export function decodeOverlapArrays(records, state, progress, cells, k) {
       out.conditioning_assessed[b]=0;out.design_rank_reliable[b]=0;
       for(const key of ["best_single_sse","improvement_over_best_single","component_correlation","relative_gram_condition","previous_sse","incremental_improvement"])out[key][b]=NaN;
     }
-    out.solve_status[b]=unavailable?out.stop_reason_name[b]:flags&8?"numerically_unresolved":flags&2?"flat_target":flags&16?"unresolved_candidate_skipped":flags&4?"conditioning_unassessed":flags&1?"ill_conditioned":"solved";
+    out.solve_status[b]=unavailable?out.stop_reason_name[b]:flags&8?"numerically_unresolved":flags&2?"flat_target":flags&4?"conditioning_unassessed":flags&1?"ill_conditioned":"solved";
   }
   return out;
 }
@@ -528,17 +528,22 @@ function ioImports(state) {
 }
 
 
+/** Bytes of one overlap trace event (src/overlap_profile.zig Event). */
+export const OVERLAP_EVENT_BYTES=68;
+/** Random orientations per residual round in the noise gate's chance level (overlap_profile.chance_draws). */
+export const OVERLAP_CHANCE_DRAWS=64;
+
 /** The request-local overlap trace; cells map local indices back to immutable scan IDs. */
 export function decodeOverlapProfileEvents(bytes, cells) {
-  if(bytes.byteLength%64)throw new RangeError("overlap trace must contain complete 64-byte events");
+  if(bytes.byteLength%OVERLAP_EVENT_BYTES)throw new RangeError(`overlap trace must contain complete ${OVERLAP_EVENT_BYTES}-byte events`);
   const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),events=[];
-  for(let o=0;o<bytes.byteLength;o+=64){
+  for(let o=0;o<bytes.byteLength;o+=OVERLAP_EVENT_BYTES){
     const cell_index=v.getUint32(o,true),branch=v.getUint32(o+4,true),flags=v.getUint32(o+24,true);
     if(cell_index>=cells.length||branch>1||(flags&~4095))throw new Error("invalid overlap event");
     events.push({cell_index,cell:Number(cells[cell_index]),branch,order:v.getUint32(o+8,true),attempt:v.getUint32(o+12,true),
       phase:v.getInt32(o+16,true),rank:v.getInt32(o+20,true),flags,result_order:v.getUint32(o+28,true),
       source_q:Array.from({length:4},(_,j)=>v.getFloat32(o+32+j*4,true)),residual_ncc:v.getFloat32(o+48,true),
-      baseline_sse:v.getFloat32(o+52,true),lower_sse:v.getFloat32(o+56,true),joint_sse:v.getFloat32(o+60,true)});
+      baseline_sse:v.getFloat32(o+52,true),lower_sse:v.getFloat32(o+56,true),joint_sse:v.getFloat32(o+60,true),chance_ncc:v.getFloat32(o+64,true)});
   }
   return events;
 }
@@ -1616,12 +1621,12 @@ export class Zebsdsolve {
         ov.setUint32(0,optionsSize,true);ov.setUint32(4,(polish?1:0)|(minResidualNcc!==null?2:0)|(refitBlurGainAfterPolish?8:0),true);
         ov.setFloat32(8,polishRadiusDeg,true);ov.setFloat32(12,minResidualNcc??0,true);ov.setFloat32(16,noiseGate,true);
         if (staged) stageMinimum.forEach((v, i) => ov.setFloat32(20+4*i,v??0,true));
-        const qp=f.alloc(n*k*16),ep=f.alloc(capacity*64),countp=f.alloc(4);
+        const qp=f.alloc(n*k*16),ep=f.alloc(capacity*OVERLAP_EVENT_BYTES),countp=f.alloc(4);
         this._check(await this.x.ze_overlap_cells(this.e,f.u64(cells),n,k,primary==="stored"?1:0,fitBlurGain?1:0,keepN,cp,n*k,sp,n,mp,n,tp,n,np,n*k,wp,n*k,options,qp,n*k,ep,capacity,countp),"overlap_cells");
         const count=new DataView(this.mem,countp,4).getUint32(0,true);
         if(count>capacity)throw new Error("overlap trace exceeds allocated capacity");
         sourceQ=new Float32Array(this.mem,qp,n*k*4).slice();
-        profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*64),cells);
+        profileEvents=decodeOverlapProfileEvents(new Uint8Array(this.mem,ep,count*OVERLAP_EVENT_BYTES),cells);
       } finally {
         // Also clear on an ABI validation failure before the engine consumes it.
         this.x.ze_overlap_set_next_bandwidth(this.e,0);
@@ -1632,7 +1637,7 @@ export class Zebsdsolve {
       Object.assign(out,{keep_n:keepN,candidate_method:method,requested_residual_method:residualMethod,
         candidate_seed_policy:k===1?"ordinary_primary_only_v1":keepN===1?"native_single_winner_v1":method==="spherical"?"spherical_localmax26_pole_quotient_2_grid_steps_v1":"dictionary_raw_top_n_v1"});
       const pv=new DataView(this.mem,mp,n*32);
-      Object.assign(out,{profile_version:3,selection_version:2,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,noise_gate:noiseGate,
+      Object.assign(out,{profile_version:3,selection_version:4,chance_draws:OVERLAP_CHANCE_DRAWS,orientation_polish:polish,refit_blur_gain_after_polish:refitBlurGainAfterPolish,polish_radius_deg:polishRadiusDeg,min_residual_ncc:minResidualNcc,noise_gate:noiseGate,
         source_quaternions:sourceQ,profile_events:profileEvents,requested_min_residual_ncc:requestedMinResidualNcc,profile_precision:"f32",
         component_axis:"selected support order; source poses and events retain proposal provenance",
         trajectory_selection:"profiled_achieved_supports_v2",
