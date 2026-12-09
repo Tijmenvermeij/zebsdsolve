@@ -210,7 +210,7 @@ pub const Settings = struct {
     /// Band pass: the difference of Gaussians of these sigmas, in pixels of the pattern as
     /// stored (so the band is the same on the detector at every binning).
     bandpass: bool = false,
-    bp_fine: f64 = 1,
+    bp_fine: f64 = 0.5,
     bp_coarse: f64 = 8,
     /// Circular mask; its radius is mask_radius × half the pattern's smaller side.
     /// Until explicitly configured, opening a scan uses its format's default.
