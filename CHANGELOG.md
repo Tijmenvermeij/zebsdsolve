@@ -8,6 +8,7 @@ notes.
 
 - Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
   128 frequencies, and refinement of 8 iterations with steps of at most 1°.
+- The band pass's fine sigma defaults to 0.5 px (was 1 px).
 
 ### Overlap indexing
 
