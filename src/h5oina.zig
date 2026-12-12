@@ -310,9 +310,11 @@ pub fn write(e: *Engine) ![]u8 {
         _ = try out.dataset(g, "Reference", .{ .dtype = W.Type.vstr, .dims = &one, .bytes = "zebsdsolve master pattern" });
         const sg: i32 = @intCast(m.space_group);
         _ = try out.dataset(g, "Space Group", .{ .dtype = W.Type.i32_, .dims = &one, .bytes = std.mem.asBytes(&sg) });
-        const laue: i32 = @intFromEnum(m.laue);
+        // (the Laue group of the crystal's own point group, not of what its master measured)
+        const export_laue = m.exportLaue();
+        const laue: i32 = @intFromEnum(export_laue);
         const lg = try out.dataset(g, "Laue Group", .{ .dtype = W.Type.i32_, .dims = &one, .bytes = std.mem.asBytes(&laue) });
-        const lname = m.laue.name();
+        const lname = export_laue.name();
         try out.attribute(lg, "Symbol", .{ .dtype = W.Type.vstr, .bytes = lname });
         const l = m.lattice.?;
         const dims13 = [_]u64{ 1, 3 };

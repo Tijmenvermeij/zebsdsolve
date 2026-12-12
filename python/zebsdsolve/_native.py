@@ -122,7 +122,6 @@ _SIGS = {
     "ze_configure": ([P, ctypes.c_char_p, SZ], I32),
     "ze_settings": ([P, ctypes.c_char_p, SZ], SZ),
     "ze_export_snapshot": ([P, f64p, P, SZ], I64),
-    "ze_export_oxford_snapshot": ([P, f64p, P, SZ], I64),
     "ze_scan_overview_kind": ([P], U32),
     "ze_scan_overview": ([P, f32p, SZ], I64),
     "ze_events": ([P, ctypes.c_char_p, SZ], SZ),

@@ -983,7 +983,8 @@ class Solver:
         self._check(self._lib.ze_set_frame(self._e, j, len(j)), "set_frame")
 
     def export_snapshot(self, engine_to_cs1=None):
-        """Stored results and alternate-phase candidates; optional active engine→CS1 wxyz rotation."""
+        """Stored results and alternate-phase candidates; optional active wxyz engine-to-output
+        sample rotation."""
         frame = None
         if engine_to_cs1 is not None:
             frame = np.ascontiguousarray(engine_to_cs1, dtype=np.float64).reshape(4)
@@ -993,28 +994,18 @@ class Solver:
         self._check(self._lib.ze_export_snapshot(self._e, ptr, buf, n), "export_snapshot")
         return _snapshot(buf.raw)
 
-    def export_oxford_snapshot(self, engine_to_cs1=None):
-        """Oxford CS1 results with native per-phase crystal-basis conversion.
-
-        The default inherits the frozen original Oxford calibration. An explicit
-        active wxyz engine-to-CS1 rotation supports legacy/manual inputs; it
-        cannot redefine the frozen frame of a calibrated Oxford acquisition.
-        """
-        frame = None if engine_to_cs1 is None else np.ascontiguousarray(engine_to_cs1, dtype=np.float64).reshape(4)
-        ptr = _ptr(frame, _n.f64p) if frame is not None else None
-        n = self._check(self._lib.ze_export_oxford_snapshot(self._e, ptr, None, 0), "export_oxford_snapshot")
-        buf = ctypes.create_string_buffer(n)
-        self._check(self._lib.ze_export_oxford_snapshot(self._e, ptr, buf, n), "export_oxford_snapshot")
-        return _snapshot(buf.raw)
-
     def export(self, path, *, reference=None, engine_to_cs1=None, frame_provenance=None, phase_id_map=None):
-        """Write ANG, CTF, EMSphInx-compatible H5, or a baseline-preserving Oxford H5OINA.
+        """Write ANG, CTF, EMSphInx-compatible H5, Oxford H5OINA or kikuchipy h5ebsd.
 
-        H5OINA omits diffraction patterns and inherits the original Oxford
-        calibration and native crystal-basis conversion automatically. Explicit
-        engine_to_cs1 overrides require frame_provenance.
-        Use .h5ebsd for a kikuchipy scan with patterns and an orix crystal map.
-        EMSphInx H5 and Oxford H5OINA require the optional h5py dependency.
+        .h5oina, for a scan opened from an Oxford .h5oina: an .h5oina made from it by the
+        native writer, its header, maps and images copied (not its patterns, nor anything
+        else of more than 64 values a map cell), its indexing replaced by these results,
+        their orientations in the convention found from its own (`identify_frame`, done
+        here when none is set) or in `frame`, each cell's pattern centre, and this engine's
+        scores under /zebsdsolve. `reference` may only name the open scan;
+        `engine_to_cs1` and `phase_id_map` are no longer taken (set `frame` instead).
+        .h5ebsd: a kikuchipy scan with patterns and an orix crystal map.
+        The EMSphInx .h5 requires the optional h5py dependency.
         """
         target = os.path.abspath(path)
         if os.path.exists(target) and any(os.path.exists(source) and os.path.samefile(target, source)
@@ -1025,18 +1016,26 @@ class Solver:
             from .hdf5_export import write_emsphinx
             return write_emsphinx(path, self.export_snapshot())
         if suffix == "h5oina":
-            from .hdf5_export import write_oxford
-            if engine_to_cs1 is not None and (not isinstance(frame_provenance, str) or not frame_provenance.strip()):
-                raise Error("OxfordFrameUnresolved: explicit engine_to_cs1 requires frame_provenance")
-            reference = reference or getattr(self, "_source_path", None)
-            if not reference:
-                raise Error("H5OINA export requires the original Oxford file")
-            snapshot = self.export_oxford_snapshot(engine_to_cs1)
-            frame = snapshot["oxford_frame"]
-            if engine_to_cs1 is not None:
-                frame["provenance"] = frame_provenance.strip()
-            return write_oxford(path, reference, snapshot, frame["engine_to_cs1"],
-                                frame["provenance"], phase_id_map=phase_id_map)
+            if engine_to_cs1 is not None or phase_id_map is not None:
+                raise Error("export: engine_to_cs1 and phase_id_map are no longer taken; set solver.frame "
+                            "for the .h5oina's convention (phases are written 1..N in master order)")
+            source = getattr(self, "_source_path", None)
+            if reference is not None and not (source and os.path.exists(str(reference))
+                                              and os.path.samefile(str(reference), source)):
+                raise Error("export: the .h5oina is made from the open scan; reference must be None or that file")
+            from .hdf5_export import _temporary
+            n = self._check(self._lib.ze_export_h5oina(self._e, None, 0), "export")
+            buf = ctypes.create_string_buffer(n)
+            self._check(self._lib.ze_export_h5oina(self._e, buf, n), "export")
+            temp = _temporary(path)
+            try:
+                with open(temp, "wb") as f:
+                    f.write(buf.raw[:n])
+                os.replace(temp, path)
+            finally:
+                if os.path.exists(temp):
+                    os.remove(temp)
+            return
         if suffix == "h5ebsd":
             from .hdf5_export import _temporary
 

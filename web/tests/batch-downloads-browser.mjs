@@ -84,10 +84,14 @@ try {
     const reference=await evaluate(`
       await waitFor(()=>ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');
       ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:165,roi_y:284,roi_w:1,roi_h:1,static_background:'none',dynamic_background:'subtract'});
-      await ze.index();const snapshot=ze.exportOxfordSnapshot(),cell=284*293+165;
+      ze.frame={axes:[2,-1,3],active:false,crystal:'x_astar_z_c'};
+      await ze.index();const bytes=await ze.exportH5oina(),cell=284*293+165;
+      const h=await import('/web/app/js/vendor/h5wasm/hdf5_hl.js');await h.ready;h.FS.writeFile('/p6-reference.h5oina',bytes);const out=new h.File('/p6-reference.h5oina','r');
+      const group=out.keys().find(key=>out.get(key) instanceof h.Group && out.get(key).keys().includes('EBSD'));
+      const euler=Array.from(out.get(group+'/EBSD/Data/Euler').value.slice(cell*3,cell*3+3)),phase=out.get(group+'/EBSD/Data/Phase').value[cell],convention=out.get('zebsdsolve/Convention').value;out.close();h.FS.unlink('/p6-reference.h5oina');
       document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===4);
       document.getElementById('btn-batch-run').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr[data-status=complete]').length===4&&document.getElementById('app').dataset.batchRunning==='0');
-      return {cell,euler:snapshot.results.euler.slice(cell*3,cell*3+3),phase:snapshot.results.phase[cell],frame:snapshot.oxford_frame};
+      return {cell,euler,phase,convention};
     `);
     writeFileSync(join(downloads,'p6-reference.json'),JSON.stringify(reference));
     const readyScreen=await send('Page.captureScreenshot',{format:'png'},sessionId);writeFileSync('/tmp/zebsdsolve-downloads-ready.png',Buffer.from(readyScreen.data,'base64'));

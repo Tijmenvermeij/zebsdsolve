@@ -1,4 +1,4 @@
-"""Stored-candidate export, baseline preservation and native snapshot serialization.
+"""Stored-candidate export, native .h5oina routing and native snapshot serialization.
 
 Run with NumPy and h5py, against a rebuilt native library and GPU.
 Independent scientific frame/importer validation is private development work.
@@ -11,7 +11,6 @@ import os
 import sys
 import tempfile
 import shutil
-import warnings
 import unittest
 
 import h5py
@@ -20,7 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'python'))
 from zebsdsolve import Solver, Error
-from zebsdsolve.hdf5_export import write_emsphinx, write_oxford
+from zebsdsolve.hdf5_export import write_emsphinx
 
 class Exports(unittest.TestCase):
     @classmethod
@@ -125,20 +124,6 @@ class Exports(unittest.TestCase):
             f['1/Data Processing/RelativeEuler']=h5py.SoftLink('Data/Euler')
             f['Unknown/Old processed Euler']=h5py.SoftLink('/1/Data Processing/Data/Euler')
 
-    def assert_oxford_serialization(self, path, snapshot):
-        """Check container serialization against native output, without a frame oracle."""
-        valid = np.asarray(snapshot['results']['phase']) >= 0
-        with h5py.File(path) as f:
-            np.testing.assert_allclose(f['1/EBSD/Data/Euler'][()][valid],
-                                      np.asarray(snapshot['results']['euler']).reshape(-1, 3)[valid],
-                                      atol=1e-6, rtol=0)
-            for key in ['quaternions', 'euler']:
-                width = 4 if key == 'quaternions' else 3
-                np.testing.assert_array_equal(f['zebsdsolve/Selected/'+key][()],
-                                              np.asarray(snapshot['results'][key]).reshape(-1, width))
-                np.testing.assert_array_equal(f['zebsdsolve/Candidates/'+key][()],
-                                              np.asarray(snapshot['candidates'][key]).reshape(snapshot['candidates']['phase_count'], -1, width))
-
     def oxford_solver(self, source=None, masters=None):
         s = Solver()
         self.addCleanup(s.close)
@@ -149,54 +134,47 @@ class Exports(unittest.TestCase):
         s.configure(roi_x=1, roi_y=0, roi_w=1, roi_h=2)
         return s
 
-    def test_automatic_oxford_frame_metadata_calibration_and_serialization(self):
+    def test_h5oina_is_the_native_writer_s(self):
         s = self.oxford_solver()
-        self.assertEqual(s.geometry['rot'], [0,0,0])
-        self.assertEqual(s.geometry['detector_tilt_deg'], 0)
-        self.assertEqual(s.geometry['px_um'], 0)
-        # A nonzero residual exercises effective header serialization once only.
-        s.set_geometry(rot=[.002,-.003,.001])
+        # The acquisition's detector pose and pixel size, read as upstream reads them.
+        self.assertEqual(s.geometry['px_um'], 1000*s.settings['detector_width_mm']/40)
+        self.assertNotEqual(s.geometry['rot'], [0, 0, 0])
+        self.assertFalse(s.has_acquisition_calibration)
+        s.frame = {'axes': [2, -1, 3], 'active': False, 'crystal': 'x_astar_z_c'}
         s.index()
-        native = s.export_oxford_snapshot()
-        frame = native['oxford_frame']
-        b = np.array([.7071067811865476, 0, 0, .7071067811865476])
-        with self.assertRaisesRegex(Error, 'OxfordFrameOverrideConflictsWithAcquisition'):
-            s.export_oxford_snapshot([1,0,0,0])
-        for override in [b, -b]:
-            equivalent = s.export_oxford_snapshot(override)
-            self.assertTrue(np.allclose(equivalent['results']['quaternions'], native['results']['quaternions']))
-        self.assertEqual(frame['convention_version'], 2)
-        self.assertEqual(frame['detector_pose_convention'], 'oxford-cs3-to-microscope-v2')
-        self.assertFalse(frame['preserve_source_pattern_centres'])
-        self.assertEqual(frame['warnings'], [])
-        np.testing.assert_allclose(frame['engine_to_cs1'], b, atol=1e-6, rtol=0)
-        np.testing.assert_allclose(frame['phase_crystal_to_master'],
-                                   [[1,0,0,0], [.9659258262890683,0,0,.25881904510252074]],
-                                   atol=1e-6, rtol=0)
-        target = self.out/'automatic.h5oina'
-        s.export(target)
-        self.assert_oxford_serialization(target, native)
+        target = self.out/'native.h5oina'
+        s.export(target, reference=self.baseline)
+        self.assertEqual(self.original_hash, hashlib.sha256(self.baseline.read_bytes()).hexdigest())
+        r = s.results()
+        valid = r['phase'].reshape(-1) >= 0
         with h5py.File(target) as f, h5py.File(self.baseline) as original:
-            provenance = json.loads(f['zebsdsolve/ProvenanceJSON'][()])
-            self.assertEqual(provenance['oxford_frame'], frame)
-            self.assertEqual(provenance['calibration'], native['calibration'])
-            for key, field in [('Detector Orientation Euler','effective_detector_euler_radians'), ('Tilt Angle','effective_tilt_radians')]:
-                self.assertTrue(np.allclose(f['1/EBSD/Header/'+key][()].reshape(-1), np.asarray(native['calibration'][field]).reshape(-1)))
-                backup = f['zebsdsolve/OriginalCalibration/'+key]
-                self.assertTrue(np.array_equal(backup[()], original['1/EBSD/Header/'+key][()]))
-                self.assertEqual(dict(backup.attrs), dict(original['1/EBSD/Header/'+key].attrs))
-            for key in ['Specimen Orientation Euler','Tilt Axis','Scanning Rotation Angle']:
-                self.assertTrue(np.array_equal(f['1/EBSD/Header/'+key][()], original['1/EBSD/Header/'+key][()]))
-        # Export captures the indexed pose, even after controls change.
-        s.set_geometry(rot=[.1,.2,.3], sample_tilt_deg=60)
-        self.assertEqual(s.export_oxford_snapshot(), native)
-        # Replacing the source must discard both old results and Oxford metadata.
-        s.set_patterns(np.arange(6*32*40, dtype=np.uint8).reshape(2,3,32,40))
-        s.index()
-        blocked = self.out/'replaced-source.h5oina'
-        with self.assertRaisesRegex(Error, 'OxfordFrameRequiresOriginalAcquisition'):
-            s.export(blocked, reference=self.baseline)
-        self.assertFalse(blocked.exists())
+            z = f['zebsdsolve']
+            self.assertIn('X +y Y -x Z +z, passive, X||a* Z||c', z['Convention'].asstr()[()])
+            # Upstream's /zebsdsolve: scores, convention and the acquisition's calibration;
+            # the fork's snapshot extras stay in the batch .h5.
+            for key in ['Candidates', 'Selected', 'SettingsJSON', 'GeometryJSON', 'ProvenanceJSON', 'PatternCentres', 'PhaseIDMap']:
+                self.assertNotIn(key, z)
+            for key in ['NCC', 'NMI', 'Z', 'Sweep', 'OriginalCalibration/Detector Orientation Euler', 'OriginalCalibration/Tilt Angle']:
+                self.assertIn(key, z)
+            np.testing.assert_array_equal(z['OriginalCalibration/Detector Orientation Euler'][()],
+                                          original['1/EBSD/Header/Detector Orientation Euler'][()])
+            for key in ['Specimen Orientation Euler', 'Tilt Axis', 'Scanning Rotation Angle']:
+                np.testing.assert_array_equal(f['1/EBSD/Header/'+key][()], original['1/EBSD/Header/'+key][()])
+            self.assertEqual(set(f['1/EBSD/Header/Phases']), {'1', '2'})
+            np.testing.assert_array_equal(f['1/EBSD/Data/Phase'][()], np.where(valid, r['phase'].reshape(-1)+1, 0))
+            np.testing.assert_array_equal(f['1/EBSD/Data/Error'][()], valid.astype('u1'))
+            self.assertNotIn('Processed Patterns', f['1/EBSD/Data'])
+            self.assertNotIn('1/Data Processing', f)
+            self.assertLess(target.stat().st_size, self.baseline.stat().st_size)
+        # Keywords of the former fork writer are refused, as is another file to copy.
+        for kw in [{'engine_to_cs1': [1, 0, 0, 0], 'frame_provenance': 'x'}, {'phase_id_map': [1, 2]}]:
+            with self.assertRaisesRegex(Error, 'solver.frame'):
+                s.export(self.out/'refused.h5oina', **kw)
+        other = self.out/'other-acquisition.h5oina'
+        shutil.copyfile(self.baseline, other)
+        with self.assertRaisesRegex(Error, 'reference'):
+            s.export(self.out/'refused.h5oina', reference=other)
+        self.assertFalse((self.out/'refused.h5oina').exists())
 
     def test_declared_monoclinic_export_header_survives_native_c1_measurement(self):
         # An asymmetric scalar sphere isolates the writer contract. Its nominal SG3
@@ -233,41 +211,13 @@ class Exports(unittest.TestCase):
             # Writers preserve metadata without changing the engine's C1 setting.
             self.assertEqual(s.phases[0]['laue'], '-1')
 
-    def test_automatic_oxford_rejects_unverified_inputs_before_output(self):
-        import shutil
-        for key, error in [('Tilt Axis','UnsupportedOxfordTiltAxis'), ('Scanning Rotation Angle','UnsupportedOxfordScanRotation')]:
-            with self.subTest(header=key):
-                source = self.out/(key.replace(' ','-')+'.h5oina')
-                target = self.out/(key.replace(' ','-')+'-blocked.h5oina')
-                shutil.copyfile(self.baseline, source)
-                with h5py.File(source,'r+') as f: f['1/EBSD/Header/'+key][...] = .1
-                s = self.oxford_solver(source); s.index()
-                with self.assertRaisesRegex(Error, error): s.export(target)
-                with self.assertRaisesRegex(Error, error): s.export(target,engine_to_cs1=[1,0,0,0],frame_provenance='Cannot bypass acquisition support')
-                self.assertFalse(target.exists())
-        unknown = self.oxford_solver(masters=[ROOT/'testdata/nickel/Ni_master_20kV.npz'])
-        unknown.index()
-        target = self.out/'unknown-master-blocked.h5oina'
-        with self.assertRaisesRegex(Error,'UnknownMasterCrystalConvention'): unknown.export(target)
-        self.assertFalse(target.exists())
-        spatial = self.oxford_solver()
-        spatial.set_geometry(px_um=100)
-        spatial.index()
-        target = self.out/'unverified-scan-translation.h5oina'
-        with self.assertRaisesRegex(Error,'OxfordScanTranslationNotValidated'): spatial.export(target)
-        self.assertFalse(target.exists())
-
     def test_ebsdsim_v3_crystal_frame_is_supported(self):
         s = self.oxford_solver(masters=[ROOT/'testdata/gan/GaN_master_20kV.npz'])
         s.index()
-        native = s.export_oxford_snapshot()
+        native = s.export_snapshot()
         self.assertEqual(native['phases'][0]['master_source'], 'ebsdsim')
         self.assertEqual(native['phases'][0]['master_source_format_version'], 3)
         self.assertEqual(native['phases'][0]['master_crystal_convention'], 'X||a,Z||c*')
-        np.testing.assert_allclose(native['oxford_frame']['phase_crystal_to_master'][0],
-                                   [.9659258262890683,0,0,.25881904510252074], atol=1e-6, rtol=0)
-        target=self.out/'ebsdsim-v3.h5oina';s.export(target)
-        self.assert_oxford_serialization(target, native)
 
     def test_emsphinx_serialized_angles_and_phases_match_ang(self):
         ang=self.out/'results.ang'; h5=self.out/'results.h5'
@@ -301,47 +251,6 @@ class Exports(unittest.TestCase):
                 self.assertTrue(np.array_equal(expected,actual))
                 self.assertEqual(float(f['Scan 2/EBSD/Data/CI'][cell]),c['ncc'][i])
 
-    def test_oxford_preserves_baseline_and_explicit_frame(self):
-        target=self.out/'reindexed.h5oina'
-        t=[.7071067811865476,0,0,.7071067811865476]
-        self.s.export(target,reference=self.baseline,engine_to_cs1=t,
-                      frame_provenance='Known-axis controlled test: engine→CS1 +90deg z')
-        self.assertEqual(self.original_hash,hashlib.sha256(self.baseline.read_bytes()).hexdigest())
-        valid=np.asarray(self.snapshot['results']['phase'])>=0
-        manual = self.s.export_oxford_snapshot(t)
-        self.assertEqual(manual['calibration']['kind'], 'legacy')
-        self.assertEqual(manual['oxford_frame']['convention_version'], 2)
-        self.assertEqual(manual['oxford_frame']['detector_pose_convention'], 'manual-generic')
-        self.assert_oxford_serialization(target, manual)
-        with h5py.File(target) as f,h5py.File(self.baseline) as original:
-            self.assertNotIn('1/Data Processing',f)
-            self.assertNotIn('zebsdsolve/OriginalDataProcessing',f)
-            self.assertNotIn('zebsdsolve/OriginalIndexing',f)
-            self.assertNotIn('Unknown/Old processed Euler',f)
-            for key in ['1/EBSD/Header/Specimen Orientation Euler','1/EBSD/Header/Detector Orientation Euler','Unknown/Values','1/EBSD/Header/Processed Static Background']:
-                self.assertTrue(np.array_equal(f[key][()],original[key][()]))
-                self.assertEqual(dict(f[key].attrs),dict(original[key].attrs))
-            self.assertEqual(f['Hard link'].id,f['Unknown/Values'].id)
-            for key in ['1/EBSD/Data/Processed Patterns','Unknown/Pattern alias','Unknown/Pattern soft link','1/EDS/Data/Spectrum','0 EDS data alias/Spectrum','Unknown/Spectrum soft link','1/EDS2/Data/Spectrum','1/EDS3/Data/Spectrum','0 External EDS alias/Spectrum']:
-                self.assertNotIn(key,f)
-            np.testing.assert_array_equal(f['1/EDS/Data/Window Integral'][()],np.arange(6))
-            self.assertEqual(f.get('Unknown/Soft link',getlink=True).path,'/Unknown/Values')
-            self.assertEqual(f.get('Unknown/External link',getlink=True).filename,'other.h5')
-            self.assertLess(target.stat().st_size,self.baseline.stat().st_size+100000)
-            # The masters alone, 1..N; the exactly matching acquisition phase is not reused.
-            self.assertEqual(set(f['1/EBSD/Header/Phases']),{'1','2'})
-            self.assertTrue(f['1/EBSD/Header/Phases/1/Reference'].asstr()[()].startswith('zebsdsolve master pattern'))
-            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[1,2])
-            for key in ['Euler','Phase','Mean Angular Deviation','Bands']:
-                empty = f['1/EBSD/Data/'+key][()][~valid]
-                self.assertTrue(np.isnan(empty).all() if key == 'Mean Angular Deviation' else np.all(empty == 0))
-            self.assertTrue(np.isnan(f['1/EBSD/Data/Mean Angular Deviation'][()][valid]).all())
-            pc=np.asarray(self.snapshot['pattern_centres']).reshape(6,3)
-            self.assertTrue(np.allclose(f['1/EBSD/Data/Pattern Center X'][()][valid],pc[valid,0]))
-            np.testing.assert_allclose(f['1/EBSD/Data/Pattern Center X'][()][~valid], .4)
-            np.testing.assert_array_equal(f['1/EBSD/Data/Error'][()], valid.astype('u1'))
-            self.assertAlmostEqual(float(f['1/EBSD/Header/Hit Rate'][0]), 100 * valid.mean(), places=4)
-
     def test_computed_solutions_survive_missing_quality_and_unaccepted_sweep(self):
         s = deepcopy(self.snapshot)
         cell = 1
@@ -360,15 +269,6 @@ class Exports(unittest.TestCase):
             self.assertEqual(f['Scan 2/EBSD/Data/Phase'][cell], other)
             self.assertTrue(np.isnan(f['zebsdsolve/Selected/ncc'][cell]))
             self.assertTrue(np.isnan(f['zebsdsolve/Candidates/ncc'][other,cell]))
-        oxford = self.out/'missing-quality.h5oina'
-        write_oxford(oxford, self.baseline, s, [1,0,0,0], 'Serialization-only identity fixture')
-        with h5py.File(oxford) as f:
-            self.assertGreater(f['1/EBSD/Data/Phase'][cell], 0)
-            self.assertTrue(np.isnan(f['zebsdsolve/NCC'][cell]))
-            self.assertEqual(f['zebsdsolve/SWEEP'][cell], -1)
-            self.assertNotIn('zebsdsolve/OriginalIndexing', f)
-            self.assertTrue(np.all(f['1/EBSD/Data/Phase'][()][[0,2,3,5]] == 0))
-            self.assertTrue(np.all(f['1/EBSD/Data/Euler'][()][[0,2,3,5]] == 0))
 
     def test_all_attempted_candidates_export_without_selected_phase(self):
         s = deepcopy(self.snapshot)
@@ -386,11 +286,14 @@ class Exports(unittest.TestCase):
         with h5py.File(target) as f: self.assertEqual(f['Scan 2/EBSD/Data/Phase'][1], 0)
 
     def test_unresolved_frame_and_source_overwrite_fail_before_write(self):
+        # Patterns made in memory are no Oxford acquisition to copy.
         target=self.out/'blocked.h5oina'
-        with self.assertRaises(Error): self.s.export(target,reference=self.baseline)
+        with self.assertRaisesRegex(Error, 'NotAnOxfordAcquisition'): self.s.export(target)
         self.assertFalse(target.exists())
-        with self.assertRaises(ValueError):
-            self.s.export(self.baseline,reference=self.baseline,engine_to_cs1=[1,0,0,0],frame_provenance='test')
+        s = self.oxford_solver()
+        s.index()
+        with self.assertRaisesRegex(Error, 'replace an open source file'):
+            s.export(self.baseline)
         self.assertEqual(self.original_hash,hashlib.sha256(self.baseline.read_bytes()).hexdigest())
 
     def test_acquisition_phases_are_replaced_by_masters(self):
@@ -410,76 +313,19 @@ class Exports(unittest.TestCase):
             g.create_dataset('Space Group',data=[gan['space_group']]); g.create_dataset('Laue Group',data=[gan['laue']])
             g.create_dataset('Lattice Dimensions',data=[gan['lattice'][:3]]).attrs['Unit']='angstrom'
             g.create_dataset('Lattice Angles',data=[np.deg2rad(gan['lattice'][3:])]).attrs['Unit']='rad'
-        valid=np.asarray(self.snapshot['results']['phase'])>=0
-        self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame')
+        s = self.oxford_solver(source)
+        s.frame = {'axes': [2, -1, 3], 'active': False, 'crystal': 'x_astar_z_c'}
+        s.index()
+        phase = s.results()['phase'].reshape(-1)
+        valid = phase >= 0
+        s.export(target)
         with h5py.File(target) as f:
             self.assertEqual(set(f['1/EBSD/Header/Phases']),{'1','2'})
-            for pid,phase in enumerate(self.snapshot['phases'],1):
-                self.assertEqual(f[f'1/EBSD/Header/Phases/{pid}/Phase Name'].asstr()[()],phase['name'])
+            for pid,p in enumerate(self.snapshot['phases'],1):
+                self.assertEqual(f[f'1/EBSD/Header/Phases/{pid}/Phase Name'].asstr()[0],p['name'])
             values=f['1/EBSD/Data/Phase'][()]
             self.assertTrue(np.all(values[~valid]==0))
-            np.testing.assert_array_equal(values[valid],np.asarray(self.snapshot['results']['phase'])[valid]+1)
-            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[1,2])
-        # An explicit map keeps the named acquisition phases, and only those.
-        self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame',phase_id_map=[7,9])
-        with h5py.File(target) as f:
-            self.assertEqual(set(f['1/EBSD/Header/Phases']),{'7','9'})
-            self.assertNotIn('Reference',f['1/EBSD/Header/Phases/7'])
-            values=f['1/EBSD/Data/Phase'][()]
-            self.assertTrue(np.all(values[~valid]==0))
-            np.testing.assert_array_equal(values[valid],np.asarray([7,9])[np.asarray(self.snapshot['results']['phase'])[valid]])
-            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[7,9])
-        with self.assertRaises(ValueError):
-            self.s.export(self.out/'bad-map.h5oina',reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame',phase_id_map=[7,3])
-
-    def test_metadata_reference_rejected_without_output(self):
-        import shutil
-        source=self.out/'references.h5oina';target=self.out/'references-output.h5oina'
-        shutil.copyfile(self.baseline,source)
-        with h5py.File(source,'r+') as f:
-            f.create_dataset('Unknown/Reference',data=f['Unknown/Values'].ref,dtype=h5py.ref_dtype)
-        with self.assertRaisesRegex(ValueError,'reference datasets'):
-            self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity')
-        self.assertFalse(target.exists())
-
-    def test_soft_pattern_dataset_omits_target_payload(self):
-        import shutil
-        source=self.out/'soft-pattern.h5oina';target=self.out/'soft-pattern-output.h5oina'
-        shutil.copyfile(self.baseline,source)
-        with h5py.File(source,'r+') as f:
-            del f['1/EBSD/Data/Processed Patterns']
-            f['1/EBSD/Data/Processed Patterns']=h5py.SoftLink('/Unknown/Pattern alias')
-        self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity')
-        with h5py.File(target) as f:
-            self.assertNotIn('Unknown/Pattern alias',f)
-            self.assertNotIn('Unknown/Pattern soft link',f)
-            self.assertNotIn('1/EBSD/Data/Processed Patterns',f)
-
-    def test_processing_link_through_acquisition_alias(self):
-        import shutil
-        source=self.out/'alias-processing.h5oina';target=self.out/'alias-processing-output.h5oina'
-        shutil.copyfile(self.baseline,source)
-        with h5py.File(source,'r+') as f:
-            f['2']=f['1']
-            f['Unknown/Processing through alias']=h5py.SoftLink('/2/Data Processing/Data/Euler')
-        self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity')
-        with h5py.File(target) as f:
-            self.assertNotIn('1/Data Processing',f)
-            self.assertNotIn('2/Data Processing',f)
-            self.assertNotIn('Unknown/Processing through alias',f)
-            self.assertNotIn('zebsdsolve/OriginalDataProcessing',f)
-
-    def test_large_origin_reordered_pixels_rejected(self):
-        import shutil
-        source=self.out/'reordered.h5oina';target=self.out/'reordered-output.h5oina'
-        shutil.copyfile(self.baseline,source)
-        with h5py.File(source,'r+') as f:
-            x=100000+np.tile(np.arange(3)*.2,2)
-            x[[1,2]]=x[[2,1]]
-            f['1/EBSD/Data/X'][...]=x
-        with self.assertRaisesRegex(ValueError,'positions'):
-            self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity')
-        self.assertFalse(target.exists())
+            np.testing.assert_array_equal(values[valid],phase[valid]+1)
 
     def test_z_frozen_context_and_latest_roi_export(self):
         old=self.s.export_snapshot()
@@ -500,14 +346,14 @@ class Exports(unittest.TestCase):
         self.s.index()
         self.assertEqual(self.s.export_snapshot()['geometry']['pc'],moved)
 
-    def test_plane_snapshot_uses_frozen_calibrated_pc_and_resets_on_source_change(self):
+    def test_plane_snapshot_uses_frozen_pc_and_resets_on_source_change(self):
         from zebsdsolve._native import Geometry
         import ctypes
         self.assertEqual((ctypes.sizeof(Geometry), Geometry.plane_kind.offset, Geometry.plane.offset), (192, 88, 96))
         s = self.oxford_solver()
-        # Unrelated field edits/replay must not invent an Oxford detector pixel size.
+        px = s.geometry['px_um']
         s.set_geometry(rot=[.002, -.003, .001])
-        self.assertEqual(s.geometry['px_um'], 0)
+        self.assertEqual(s.geometry['px_um'], px)
         P = np.array([[.001,.002,.4],[.003,.004,.2],[.005,.006,.5],[0,0,1.]])
         s.set_geometry(plane_kind='affine', plane=P)
         self.assertTrue(np.array_equal(s.geometry['plane'], P))
@@ -523,9 +369,6 @@ class Exports(unittest.TestCase):
             self.assertIn('Bruker', f['zebsdsolve/PatternCentres'].attrs['Convention'])
         expected = np.array([P @ [c,r,1.] for r in range(2) for c in range(3)])[:,:3]
         self.assertTrue(np.allclose(np.asarray(frozen['pattern_centres']).reshape(-1,3), expected, atol=1e-12))
-        oxford = s.export_oxford_snapshot()
-        self.assertTrue(oxford['oxford_frame']['preserve_source_pattern_centres'])
-        self.assertEqual(len(oxford['oxford_frame']['warnings']), 1)
         s.set_geometry(plane_kind='none', pc=[.2,.3,.4])
         self.assertEqual(s.export_snapshot(), frozen)
         s.set_geometry(plane_kind='affine', plane=P)
@@ -534,138 +377,7 @@ class Exports(unittest.TestCase):
         s.set_geometry(plane_kind='affine', plane=P)
         s.open(self.baseline)
         self.assertEqual(s.geometry['plane_kind'], 'none')
-        self.assertEqual(s.geometry['px_um'], 0)
-
-    def test_oxford_plane_preserves_acquisition_pc_and_native_serialization(self):
-        pc_keys = ['Pattern Center X', 'Pattern Center Y', 'Detector Distance']
-        message = ('Orientations were indexed with a fitted source plane. Standard Oxford '
-                   'pattern-centre fields retain acquisition values. Fitted values are stored '
-                   'in /zebsdsolve/PatternCentres.')
-        source = self.out/'plane-acquisition.h5oina'
-        shutil.copyfile(self.baseline, source)
-        with h5py.File(source, 'r+') as f:
-            data = f['1/EBSD/Data']
-            for k, key in enumerate(pc_keys):
-                del data[key]
-                dtype = '<f8' if k == 1 else '<f4'
-                d = data.create_dataset(key, data=np.array([.11+k*.05, .2, np.nan, .4, .5, .6], dtype=dtype))
-                d.attrs['Unit'] = 'fraction'
-                d.attrs['Acquisition metadata'] = np.array([7, 13], dtype='i2')
-        for kind in ['affine', 'projective']:
-            for frame_mode in ['nominal', 'follow']:
-                with self.subTest(kind=kind, frame=frame_mode):
-                    s = self.oxford_solver(source)
-                    s.configure(plane_frame=frame_mode)
-                    # These are final indexed poses: a retained nominal residual and a
-                    # nonzero follow-equivalent residual. Export adds no plane-dependent
-                    # frame rotation to either one.
-                    residual = [.002,-.003,.001] if frame_mode == 'nominal' else [.015,-.02,.01]
-                    P = np.array([[.001,.002,.4],[.003,.004,.2],[.005,.006,.5],[0,0,1.]])
-                    if kind == 'projective': P[3,:2] = [.001, -.002]
-                    s.set_geometry(rot=residual, plane_kind=kind, plane=P, px_um=350)
-                    s.index()
-                    native = s.export_oxford_snapshot()
-                    policy = native['oxford_frame']
-                    self.assertTrue(policy['preserve_source_pattern_centres'])
-                    self.assertEqual(policy['warnings'], [message])
-                    # The indexed frozen context controls policy and effective calibration,
-                    # including after current controls drop the plane and change the pose.
-                    s.set_geometry(plane_kind='none', rot=[.2,.3,.1], sample_tilt_deg=60, px_um=0)
-                    self.assertEqual(s.export_oxford_snapshot(), native)
-                    target = self.out/f'plane-{kind}-{frame_mode}.h5oina'
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter('always')
-                        s.export(target)
-                    self.assertEqual([str(w.message) for w in caught], [message])
-                    self.assert_oxford_serialization(target, native)
-                    with h5py.File(target) as f, h5py.File(source) as original:
-                        for key in pc_keys:
-                            a, b0 = f['1/EBSD/Data/'+key], original['1/EBSD/Data/'+key]
-                            self.assertEqual(a.dtype, b0.dtype)
-                            self.assertEqual(a.shape, b0.shape)
-                            self.assertEqual(a[()].tobytes(), b0[()].tobytes())
-                            self.assertEqual(set(a.attrs), set(b0.attrs))
-                            for attr in a.attrs: np.testing.assert_equal(a.attrs[attr], b0.attrs[attr])
-                        self.assertTrue(np.array_equal(f['zebsdsolve/PatternCentres'][()], np.asarray(native['pattern_centres']).reshape(6,3)))
-                        self.assertEqual(json.loads(f['zebsdsolve/ProvenanceJSON'][()])['oxford_frame'], policy)
-                        for key, field in [('Detector Orientation Euler','effective_detector_euler_radians'), ('Tilt Angle','effective_tilt_radians')]:
-                            self.assertTrue(np.allclose(f['1/EBSD/Header/'+key][()].reshape(-1), np.asarray(native['calibration'][field]).reshape(-1)))
-
-    def test_oxford_plane_requires_native_pattern_centres_before_warning(self):
-        for flag in [False, True]:
-            with self.subTest(native_flag=flag):
-                snapshot = deepcopy(self.snapshot)
-                del snapshot['pattern_centres']
-                snapshot['geometry']['plane_kind'] = 0 if flag else 1
-                snapshot['oxford_frame'] = {'preserve_source_pattern_centres': flag}
-                target = self.out/f'missing-plane-pc-{flag}.h5oina'
-                original = b'Existing output must survive an incomplete snapshot'
-                target.write_bytes(original)
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter('always')
-                    with self.assertRaisesRegex(ValueError, 'requires pattern_centres'):
-                        write_oxford(target, self.baseline, snapshot, [1,0,0,0], 'Controlled identity')
-                self.assertEqual(caught, [])
-                self.assertEqual(target.read_bytes(), original)
-                self.assertEqual(list(self.out.glob('.'+target.name+'.*.h5')), [])
-
-    def test_oxford_plane_warning_as_error_keeps_existing_output(self):
-        snapshot = deepcopy(self.snapshot)
-        snapshot['geometry']['plane_kind'] = 1
-        snapshot['oxford_frame'] = {'preserve_source_pattern_centres': True}
-        target = self.out/'warning-error-existing.h5oina'
-        original_bytes = b'Existing output must survive a warning promoted to an error'
-        target.write_bytes(original_bytes)
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', UserWarning)
-            with self.assertRaisesRegex(UserWarning, 'Standard Oxford pattern-centre fields retain acquisition values'):
-                write_oxford(target, self.baseline, snapshot, [1,0,0,0], 'Controlled identity')
-        self.assertEqual(target.read_bytes(), original_bytes)
-        self.assertEqual(list(self.out.glob('.'+target.name+'.*.h5')), [])
-
-    def test_direct_flagless_plane_snapshot_preserves_pc_and_normalizes_policy(self):
-        from zebsdsolve.hdf5_export import OXFORD_PLANE_PC_WARNING
-        for native_flag in [None, False]:
-            with self.subTest(native_flag=native_flag):
-                snapshot = deepcopy(self.snapshot)
-                snapshot['geometry']['plane_kind'] = 1
-                if native_flag is not None:
-                    snapshot['oxford_frame'] = {'preserve_source_pattern_centres': native_flag, 'warnings': []}
-                original = deepcopy(snapshot)
-                target = self.out/f'direct-flagless-plane-{native_flag}.h5oina'
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter('always')
-                    write_oxford(target, self.baseline, snapshot, [1,0,0,0], 'Controlled identity')
-                self.assertEqual([str(w.message) for w in caught], [OXFORD_PLANE_PC_WARNING])
-                self.assertEqual(snapshot, original)
-                with h5py.File(target) as f, h5py.File(self.baseline) as acquisition:
-                    for key in ['Pattern Center X', 'Pattern Center Y', 'Detector Distance']:
-                        a, b = f['1/EBSD/Data/'+key], acquisition['1/EBSD/Data/'+key]
-                        self.assertEqual(a.dtype, b.dtype)
-                        self.assertEqual(a[()].tobytes(), b[()].tobytes())
-                        for attr in b.attrs: np.testing.assert_equal(a.attrs[attr], b.attrs[attr])
-                    policy = json.loads(f['zebsdsolve/ProvenanceJSON'][()])['oxford_frame']
-                    self.assertTrue(policy['preserve_source_pattern_centres'])
-                    self.assertEqual(policy['warnings'], [OXFORD_PLANE_PC_WARNING])
-
-    def test_oxford_plane_keeps_absent_acquisition_pc_fields_absent(self):
-        source = self.out/'plane-no-acquisition-pc.h5oina'
-        shutil.copyfile(self.baseline, source)
-        keys = ['Pattern Center X', 'Pattern Center Y', 'Detector Distance']
-        with h5py.File(source, 'r+') as f:
-            for key in keys: del f['1/EBSD/Data/'+key]
-        s = self.oxford_solver(source)
-        P = np.array([[.001,.002,.4],[.003,.004,.2],[.005,.006,.5],[0,0,1.]])
-        s.set_geometry(plane_kind='affine', plane=P, px_um=350)
-        s.index()
-        target = self.out/'plane-no-acquisition-pc-export.h5oina'
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            s.export(target)
-        self.assertEqual(len(caught), 1)
-        with h5py.File(target) as f:
-            for key in keys: self.assertNotIn('1/EBSD/Data/'+key, f)
-            self.assertIn('zebsdsolve/PatternCentres', f)
+        self.assertEqual(s.geometry['px_um'], px)
 
     def test_native_pattern_centres_are_stored_and_validated(self):
         target = self.out/'ordinary-native-pcs.h5'
@@ -697,7 +409,7 @@ class Exports(unittest.TestCase):
         self.assertEqual(geometry.geometry['plane_kind'], 'projective')
         self.assertTrue(np.array_equal(geometry.geometry['plane'], P))
 
-    def test_synthesis_preserves_effective_geometry_and_calibration(self):
+    def test_synthesis_preserves_effective_geometry(self):
         P = np.array([[.001,.002,.4],[.003,.004,.2],[.005,.006,.5],[0,0,1.]])
         for oxford, plane in [(False, False), (False, True), (True, False), (True, True)]:
             with self.subTest(oxford=oxford, plane=plane), Solver() as s:
@@ -710,13 +422,11 @@ class Exports(unittest.TestCase):
                 s.add_phase(self.master_paths[0])
                 s.set_geometry(rot=[.002,-.003,.001], plane_kind='affine' if plane else 'none', plane=P)
                 before = s.geometry
-                self.assertEqual(before['px_um'], 0)
-                self.assertEqual(s.has_acquisition_calibration, oxford)
+                # (an Oxford scan gives its pixel size; patterns in memory take the detector width's)
+                self.assertEqual(before['px_um'], 1000*s.settings['detector_width_mm']/40 if oxford else 0)
                 truth = s.synthesize()
-                self.assertEqual(s.has_acquisition_calibration, oxford)
                 expected = deepcopy(before)
-                if not oxford:
-                    expected['px_um'] = 1000*s.settings['detector_width_mm']/40
+                expected['px_um'] = 1000*s.settings['detector_width_mm']/40
                 if plane:
                     expected['pc'] = (P @ [1., .5, 1.])[:3].tolist()
                 self.assertEqual(truth['geometry'], expected)
@@ -726,22 +436,19 @@ class Exports(unittest.TestCase):
                 raw = np.array([s.pattern(c, processed=False, full=True) for c in range(6)])
                 expected_raw = (sim-sim.min())/(np.mean(sim, dtype=np.float64)-sim.min())
                 self.assertTrue(np.allclose(raw, expected_raw, rtol=2e-6, atol=2e-6))
-                # Both internal pattern replacements must retain the calibration and plane,
+                # Both internal pattern replacements must retain the pose and plane,
                 # so replay with the same seed reproduces the same quaternions and pixels.
                 again = s.synthesize()
-                self.assertEqual(s.has_acquisition_calibration, oxford)
                 self.assertTrue(np.array_equal(again['quaternions'], truth['quaternions']))
                 self.assertTrue(np.array_equal(raw, [s.pattern(c, processed=False, full=True) for c in range(6)]))
                 s.index()
                 snapshot = s.export_snapshot()
                 wire_geometry = dict(expected, plane_kind=int(plane), plane=P.ravel().tolist(), _pad=0)
                 self.assertEqual(snapshot['geometry'], wire_geometry)
-                self.assertEqual(snapshot['calibration']['kind'], 'oxford' if oxford else 'legacy')
+                self.assertNotIn('calibration', snapshot)
                 from zebsdsolve._native import PlaneResult
                 report = s._plane_result(PlaneResult())
-                self.assertEqual('sample_tilt_deg' in report['said'], not oxford)
-                if oxford:
-                    self.assertEqual(snapshot['calibration']['status'], 'supported')
+                self.assertIn('sample_tilt_deg', report['said'])
 
     def test_native_simulation_and_npz_reload_preserve_crystal_convention(self):
         with Solver() as s:

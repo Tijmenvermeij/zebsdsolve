@@ -1,4 +1,4 @@
-import { isOxfordH5, OXFORD_SOURCE_PC_WARNING, geometryConvention } from "./oxford-export-policy.js";
+import { isOxfordH5, geometryConvention } from "./oxford-export-policy.js";
 import { BatchDownloads } from "./batch-downloads.js";
 // Batch indexing owns its engine and GPU device. It never borrows the interactive engine.
 const HINTS = ["map_rows", "map_cols", "pattern_height", "pattern_width"];
@@ -72,7 +72,7 @@ function snapshot(spec) {
   const masterFiles = Object.freeze(Array.from(spec.masterFiles || []));
   if (!sourceFiles.length || !masterFiles.length) throw new Error("A batch job needs scan files and master patterns.");
   if (!spec.settings || !spec.geometry || !spec.scanInfo) throw new Error("A batch job needs settings, geometry and scan metadata.");
-  const warnings = isOxfordH5(spec.scanInfo.format) && spec.geometry.planeKind ? [OXFORD_SOURCE_PC_WARNING] : [];
+  const warnings = [];
   const openHints = Object.fromEntries(HINTS.map((key) => [key, spec.openHints?.[key] ?? spec.settings[key] ?? 0]));
   const patternSource = spec.openHints?.oxford_patterns;
   if (patternSource === "processed" || patternSource === "unprocessed") openHints.oxford_patterns = patternSource;
