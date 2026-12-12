@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { BatchQueue, outputStem, defaultOutputStem, savedFrame } from "../app/js/batch.js";
+import { BatchQueue, outputStem, defaultOutputStem } from "../app/js/batch.js";
 
 const missing = () => Object.assign(new Error("missing"), { name: "NotFoundError" });
 const mismatch = () => Object.assign(new Error("wrong kind"), { name: "TypeMismatchError" });
@@ -419,12 +419,5 @@ for (const foreignContent of [false, true]) {
   await queue.run(); assertLeaf(job, ".h5oina"); assert.equal(journal(job).warnings.length, 0);
   assert.equal(calls.find(x => x[0] === "open")[2].hints.oxford_patterns, "unprocessed");
   assert.equal(journal(job).opening_hints.oxford_patterns, "unprocessed");
-}
-{
-  // saved frames: as saved, but an older save of the engine's own (no explicit flag) is none set
-  const engine = { axes: [1, 2, 3], active: false, crystal: "x_a_z_cstar" }, cs1 = { axes: [2, -1, 3], active: false, crystal: "x_astar_z_c" };
-  assert.equal(savedFrame(null), null); assert.equal(savedFrame(engine), null);
-  assert.equal(savedFrame({ ...engine, explicit: true }).explicit, true); assert.deepEqual(savedFrame(cs1), cs1);
-  assert.equal(savedFrame({ ...cs1, explicit: false }).explicit, false);
 }
 console.log("Batch runtime: per-job destinations, five-file journals, frozen replay, concurrency, cancellation and guarded retries passed.");

@@ -958,12 +958,10 @@ export fn ze_export_h5ebsd_patterns(e: *Engine, first: u64, count: u64, buf: ?[*
     return @intCast(n);
 }
 
-fn frameJson(w: *std.Io.Writer, f: convention.Frame, explicit: ?bool) !void {
+fn frameJson(w: *std.Io.Writer, f: convention.Frame) !void {
     try w.writeAll("{\"axes\":");
     try std.json.Stringify.value(f.axes, .{}, w);
-    try w.print(",\"active\":{},\"crystal\":\"{s}\",", .{ f.active, @tagName(f.crystal) });
-    if (explicit) |x| try w.print("\"explicit\":{},", .{x});
-    try w.writeAll("\"text\":");
+    try w.print(",\"active\":{},\"crystal\":\"{s}\",\"text\":", .{ f.active, @tagName(f.crystal) });
     var line: [256]u8 = undefined;
     var lw = std.Io.Writer.fixed(&line);
     try f.describe(&lw);
@@ -988,7 +986,7 @@ export fn ze_identify_frame(e: *Engine, euler: ?[*]const f64, phase: ?[*]const i
     const w = &out.writer;
     (blk: {
         w.writeAll("{\"frame\":") catch |err| break :blk err;
-        frameJson(w, f.frame, null) catch |err| break :blk err;
+        frameJson(w, f.frame) catch |err| break :blk err;
         w.print(",\"cells\":{d},\"within\":{d},\"median_deg\":{d},\"runner_up_deg\":{d},\"installed\":{},\"misorientation_cells\":{d},\"misorientation\":", .{ f.cells, f.within, f.median_deg, f.runner_up_deg, got.installed, f.misorientation_cells }) catch |err| break :blk err;
         std.json.Stringify.value(f.misorientation, .{}, w) catch |err| break :blk err;
         w.writeAll(",\"misorientation_rows\":") catch |err| break :blk err;
@@ -1022,34 +1020,28 @@ export fn ze_stored_orientations(e: *Engine, euler: [*]f64, phase: [*]i32, n: u6
     return 1;
 }
 
-/// The convention the exports write orientations in, as JSON (axes, active, crystal, whether
-/// it was set rather than identified, and a line describing it); returns its length (copied
-/// when cap suffices).
+/// The convention the exports write orientations in, as JSON (axes, active, crystal and a
+/// line describing it); returns its length (copied when cap suffices).
 export fn ze_frame(e: *Engine, buf: [*]u8, cap: usize) usize {
     var line: [1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&line);
-    frameJson(&w, e.convention, e.convention_explicit) catch return 0;
+    frameJson(&w, e.convention) catch return 0;
     const text = w.buffered();
     @memcpy(buf[0..@min(cap, text.len)], text[0..@min(cap, text.len)]);
     return text.len;
 }
 
 /// Set the convention the exports write in: JSON as `ze_frame` gives it (axes, active,
-/// crystal, explicit; others ignored), or empty for none set (the engine's own, each export's
-/// default). `explicit` (default true) false restores an identified convention as one.
+/// crystal; others ignored), or empty for the engine's own.
 export fn ze_set_frame(e: *Engine, json: [*]const u8, len: usize) i32 {
     if (len == 0) {
         e.convention = .{};
-        e.convention_explicit = false;
         return 0;
     }
-    const Given = struct { axes: [3]i8 = .{ 1, 2, 3 }, active: bool = false, crystal: convention.CrystalAxes = .x_a_z_cstar, explicit: bool = true };
-    const parsed = std.json.parseFromSlice(Given, e.gpa, json[0..len], .{ .ignore_unknown_fields = true }) catch |err| return failed(e, "set_frame", err);
+    const parsed = std.json.parseFromSlice(convention.Frame, e.gpa, json[0..len], .{ .ignore_unknown_fields = true }) catch |err| return failed(e, "set_frame", err);
     defer parsed.deinit();
-    const f: convention.Frame = .{ .axes = parsed.value.axes, .active = parsed.value.active, .crystal = parsed.value.crystal };
-    if (!f.valid()) return failed(e, "set_frame", error.InvalidFrame);
-    e.convention = f;
-    e.convention_explicit = parsed.value.explicit;
+    if (!parsed.value.valid()) return failed(e, "set_frame", error.InvalidFrame);
+    e.convention = parsed.value;
     return 0;
 }
 
