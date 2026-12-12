@@ -18,14 +18,11 @@ const x = {
     return BigInt(bytes.length);
   },
 };
-x.ze_export_oxford_snapshot = x.ze_export_snapshot;
 const z = new Zebsdsolve(x, { memory });
 assert.deepEqual(z.exportSnapshot(), expected);
 assert.deepEqual(z.exportSnapshot([1, 0, 0, 0]), expected);
-assert.deepEqual(z.exportOxfordSnapshot(), expected);
-assert.deepEqual(z.exportOxfordSnapshot([1, 0, 0, 0]), expected);
-assert.deepEqual(calls, [null, null, [1, 0, 0, 0], [1, 0, 0, 0], null, null, [1, 0, 0, 0], [1, 0, 0, 0]]);
-assert.throws(() => z.exportOxfordSnapshot([1, 0, 0]), /quaternion/);
+assert.deepEqual(calls, [null, null, [1, 0, 0, 0], [1, 0, 0, 0]]);
+assert.equal(z.exportOxfordSnapshot, undefined);
 assert.throws(() => z.exportSnapshot([1, 0, 0]), /quaternion/);
 console.log("Browser export snapshot ABI checks passed.");
 

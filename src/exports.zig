@@ -953,26 +953,13 @@ export fn ze_restore_result_checkpoint(e: *Engine, bytes: [*]const u8, len: usiz
     return 0;
 }
 
-/// Shared HDF5 export snapshot; optional active engine→Oxford-CS1 wxyz frame.
+/// The EMSphInx HDF5 export snapshot; optional active wxyz engine-to-output sample frame.
 export fn ze_export_snapshot(e: *Engine, frame: ?[*]const f64, buf: ?[*]u8, cap: usize) i64 {
     const transform: ?rot.Quat = if (frame) |p| p[0..4].* else null;
     const bytes = @import("export_snapshot.zig").snapshot(e, transform) catch |err| return failed(e, "export_snapshot", err);
     defer e.gpa.free(bytes);
     if (buf) |p| {
         if (cap < bytes.len) return failed(e, "export_snapshot", error.BufferTooSmall);
-        @memcpy(p[0..bytes.len], bytes);
-    }
-    return @intCast(bytes.len);
-}
-
-/// Oxford CS1 snapshot, including native per-phase master -> Oxford crystal
-/// conversion. Null frame inherits the frozen original acquisition calibration.
-export fn ze_export_oxford_snapshot(e: *Engine, frame: ?[*]const f64, buf: ?[*]u8, cap: usize) i64 {
-    const transform: ?rot.Quat = if (frame) |p| p[0..4].* else null;
-    const bytes = @import("export_snapshot.zig").snapshotOxford(e, transform) catch |err| return failed(e, "export_oxford_snapshot", err);
-    defer e.gpa.free(bytes);
-    if (buf) |p| {
-        if (cap < bytes.len) return failed(e, "export_oxford_snapshot", error.BufferTooSmall);
         @memcpy(p[0..bytes.len], bytes);
     }
     return @intCast(bytes.len);

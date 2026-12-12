@@ -2,14 +2,9 @@
 const std = @import("std");
 const engine = @import("engine.zig");
 const rot = @import("rot.zig");
-const oxford = @import("oxford.zig");
 
 fn value(w: *std.Io.Writer, v: anytype) !void {
     try std.json.Stringify.value(v, .{}, w);
-}
-
-fn finite(w: *std.Io.Writer, v: f64) !void {
-    if (std.math.isFinite(v)) try value(w, v) else try w.writeAll("null");
 }
 
 fn numbers(w: *std.Io.Writer, data: anytype) !void {
@@ -52,15 +47,7 @@ fn quat(q: anytype, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
     return if (transform) |t| rot.qstd(rot.qmul(rot.qconj(crystal), rot.qmul(raw, rot.qconj(t)))) else raw;
 }
 
-pub fn snapshot(e: *engine.Engine, transform: ?rot.Quat) ![]u8 {
-    return snapshotImpl(e, transform, false);
-}
-
-pub fn snapshotOxford(e: *engine.Engine, transform: ?rot.Quat) ![]u8 {
-    return snapshotImpl(e, transform, true);
-}
-
-fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 {
+pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const info = try e.info();
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     const context = e.res.context orelse return error.NoIndexedResults;
@@ -69,19 +56,10 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     const region = engine.IndexRegion.init(info.cols, info.rows, context.settings);
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
-    var transform = requested;
+    const transform = requested;
     const crystal = try e.gpa.alloc(rot.Quat, e.phases.items.len);
     defer e.gpa.free(crystal);
     @memset(crystal, rot.quat_identity);
-    if (is_oxford) {
-        for (geometry.pc) |x| if (!std.math.isFinite(x)) return error.InvalidOxfordGeometry;
-        for (geometry.rot) |x| if (!std.math.isFinite(x)) return error.InvalidOxfordGeometry;
-        if (!std.math.isFinite(geometry.sample_tilt_deg) or !std.math.isFinite(geometry.detector_tilt_deg)) return error.InvalidOxfordGeometry;
-        if (transform == null) {
-            transform = oxford.sampleBasis();
-        }
-        for (e.phases.items, crystal) |p, *c| c.* = try oxford.crystalBasis(p.master.crystal_frame, p.master.lattice.?);
-    }
     if (transform) |q| {
         var norm: f64 = 0;
         for (q) |x| {
@@ -104,29 +82,6 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     } });
     try w.writeAll(",\"geometry\":");
     try value(w, geometry);
-    if (is_oxford) {
-        try w.writeAll(",\"oxford_frame\":{\"convention_version\":2,\"detector_pose_convention\":");
-        try value(w, "manual-generic");
-        try w.writeAll(",\"engine_to_cs1\":");
-        try numbers(w, transform.?);
-        try w.writeAll(",\"provenance\":");
-        try value(w, if (requested == null) "Inherited Oxford acquisition: fixed engine-to-CS1 basis, full detector calibration, phase-specific master crystal conversion" else "Explicit engine-to-CS1 override; phase-specific master crystal conversion");
-        try w.writeAll(",\"automatic\":");
-        try value(w, requested == null);
-        try w.writeAll(",\"phase_generation\":");
-        try value(w, context.phase_generation);
-        const preserve_source_pc = geometry.plane_kind != 0;
-        try w.writeAll(",\"preserve_source_pattern_centres\":");
-        try value(w, preserve_source_pc);
-        try w.writeAll(",\"warnings\":[");
-        if (preserve_source_pc) try value(w, "Orientations were indexed with a fitted source plane. Standard Oxford pattern-centre fields retain acquisition values. Fitted values are stored in /zebsdsolve/PatternCentres.");
-        try w.writeAll("],\"phase_crystal_to_master\":[");
-        for (crystal, 0..) |c, i| {
-            if (i != 0) try w.writeByte(',');
-            try numbers(w, c);
-        }
-        try w.writeAll("],\"master_crystal_convention\":\"X||a,Z||c*\",\"output_crystal_convention\":\"X||a*,Z||c\"}");
-    }
     const n = e.res.phase.len;
     const signs = context.scan_signs;
     const pcs = try e.gpa.alloc(f64, 3 * n);

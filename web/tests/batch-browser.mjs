@@ -181,11 +181,12 @@ try {
     ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:165,roi_y:284,roi_w:1,roi_h:1,static_background:'none',dynamic_background:'subtract'});
     const originalPC=ze.geometry.pc;
     ze.setGeometry({planeKind:1,plane:[1e-7,0,originalPC[0],0,1e-7,originalPC[1],0,0,originalPC[2],0,0,1]});
+    // (one indexed cell cannot identify the convention: Oxford's, set, travels with the job)
+    ze.frame={axes:[2,-1,3],active:false,crystal:'x_astar_z_c'};
     document.getElementById('btn-batch-current').click();await waitBatch(()=>document.querySelectorAll('#batch-jobs tr').length===1);
-    require(document.querySelector('.batch-warning')?.textContent.includes('Oxford PCs retained'),'Plane warning not visible');
     await editOutputName(document.querySelector('#batch-jobs tr'),'Ti_P6_test');
     document.getElementById('btn-batch-folder').click();await waitBatch(()=>document.querySelector('#batch-jobs tr').children[1].textContent===testOutput.name);
-    await ze.index();window.expectedOxford=ze.exportOxfordSnapshot();window.expectedP6=ze.exportSnapshot();
+    await ze.index();window.expectedOxford=await ze.exportH5oina();window.expectedP6=ze.exportSnapshot();
     document.getElementById('btn-batch-run').click();await waitBatch(()=>document.querySelector('#batch-jobs tr').dataset.status==='complete' && document.getElementById('app').dataset.busy==='0');
   `);
   const oxford=await evaluate(`
@@ -196,16 +197,15 @@ try {
       const group=out.keys().find(key=>out.get(key) instanceof h.Group && out.get(key).keys().includes('EBSD'));
       const data=out.get(group+'/EBSD/Data'),header=out.get(group+'/EBSD/Header'),cell=284*293+165;
       require(!data.get('Processed Patterns')&&!data.get('Unprocessed Patterns'),'Oxford patterns must be absent');
-      const euler=data.get('Euler').value;
-      for(let j=0;j<3;j++)require(Math.abs(euler[cell*3+j]-expectedOxford.results.euler[cell*3+j])<1e-6,'Oxford frame differs from individual run');
-      const sourcePCs=[['Pattern Center X',[0.480416476726532,0.48041751980781555,0.4804185628890991]],['Pattern Center Y',[1.2126353979110718,1.2126353979110718,1.2126353979110718]],['Detector Distance',[0.5900739431381226,0.5900739431381226,0.5900739431381226]]];
-      for(const [field,values] of sourcePCs) for(let j=0;j<3;j++)require(data.get(field).value[j]===values[j],'Original Oxford PC changed: '+field);
-      const provenance=JSON.parse(out.get('zebsdsolve/ProvenanceJSON').value);
-      require(provenance.oxford_frame.preserve_source_pattern_centres===true,'Plane preservation policy missing');
-      const frame={...provenance.oxford_frame},reference={...expectedOxford.oxford_frame};delete frame.phase_generation;delete reference.phase_generation;
-      require(JSON.stringify(frame)===JSON.stringify(reference),'Oxford frame provenance changed');
-      const tilt=header.get('Tilt Angle').value[0];require(Math.abs(tilt-expectedOxford.calibration.effective_tilt_radians)<1e-6,'Oxford tilt changed');
-      const ids=out.get('zebsdsolve/PhaseIDMap').value;require(data.get('Phase').value[cell]===ids[expectedOxford.results.phase[cell]],'Oxford phase mapping wrong');
+      h.FS.writeFile('/p6-expected.h5oina',expectedOxford);const want=new h.File('/p6-expected.h5oina','r');
+      try{
+        const euler=data.get('Euler').value,expected=want.get(group+'/EBSD/Data/Euler').value;
+        for(let j=0;j<3;j++)require(Math.abs(euler[cell*3+j]-expected[cell*3+j])<1e-6,'Oxford frame differs from individual run');
+        require(out.get('zebsdsolve/Convention').value===want.get('zebsdsolve/Convention').value,'Oxford convention differs from individual run');
+        require(Math.abs(header.get('Tilt Angle').value[0]-want.get(group+'/EBSD/Header/Tilt Angle').value[0])<1e-6,'Oxford tilt changed');
+      }finally{want.close();h.FS.unlink('/p6-expected.h5oina');}
+      require(!out.get('zebsdsolve/ProvenanceJSON') && !out.get('zebsdsolve/PhaseIDMap'),'No fork snapshot extras');
+      require(data.get('Phase').value[cell]===expectedP6.results.phase[cell]+1,'Oxford phase numbering wrong');
       const flags=data.get('Error').value;
       require(flags[cell]===1 && flags[0]===0,'Batch Oxford success status differs from indexed pixels');
       require(Math.abs(header.get('Hit Rate').value[0]-100*flags.reduce((sum,v)=>sum+v,0)/flags.length)<1e-8,'Batch Oxford hit rate is stale');

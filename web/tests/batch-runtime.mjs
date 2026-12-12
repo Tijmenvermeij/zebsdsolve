@@ -460,8 +460,9 @@ for (const foreignContent of [false, true]) {
   const { queue, calls } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 0 } });
   const input = spec(); Object.assign(input.scanInfo, oxford); input.detectorAttitudeVersion = 0; input.geometry.planeKind = 2;
   input.openHints.oxford_patterns = "unprocessed";
-  const job = queue.add(input); assert.equal(job.warnings.length, 1); assert.ok(Object.isFrozen(job.warnings)); input.geometry.planeKind = 0;
-  await queue.run(); assertLeaf(job, ".h5oina"); assert.equal(journal(job).warnings.length, 1);
+  // (the native writer writes each cell's pattern centre from the plane: no warning to carry)
+  const job = queue.add(input); assert.equal(job.warnings.length, 0); assert.ok(Object.isFrozen(job.warnings)); input.geometry.planeKind = 0;
+  await queue.run(); assertLeaf(job, ".h5oina"); assert.equal(journal(job).warnings.length, 0);
   assert.equal(journal(job).geometry_convention, "generic-v1");
   assert.equal(journal(job).oxford_detector_attitude_version, 0);
   assert.equal(calls.find(x => x[0] === "open")[2].hints.oxford_patterns, "unprocessed");

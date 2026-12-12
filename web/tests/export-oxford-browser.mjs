@@ -1,90 +1,71 @@
 #!/usr/bin/env node
-// Real browser WORKERFS test, no npm dependencies. Optional acquisition path tests
-// large-file metadata roundtrip without reading any diffraction pattern values.
-// Node 22+: node web/tests/export-oxford-browser.mjs /path/to/source.h5oina
+// The .h5oina through the native writer in a real browser (WebGPU/WASM), no npm. A small
+// Oxford fixture is written with the vendored h5wasm, opened by the engine from a File (read in
+// place, never whole), indexed in a set frame and exported by ze_export_h5oina.
+// Node 22+: node web/tests/export-oxford-browser.mjs
 import assert from "node:assert/strict";
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
-import { openBrowser, root } from "./browser.mjs";
-const acquisition = process.argv[2] && resolve(process.argv[2]);
-const { base, sessionId, send, evaluate, navigate, close } = await openBrowser({ name: "Oxford export", seconds: 0, html: '<!doctype html><html style="background:white;color:black"><body style="background:white;color:black"><input id="source" type="file"></body></html>', webgpu: false });
+import { openBrowser } from "./browser.mjs";
+const { evaluate, navigate, close } = await openBrowser({ name: "Oxford export", seconds: 300, html: '<!doctype html><html style="background:white;color:black"><body style="background:white;color:black"></body></html>' });
 try {
   await navigate("/");
-  await evaluate('while (!document.getElementById("source")) await new Promise(r => setTimeout(r, 20));');
-  // First exercise the production export worker on a small complete fixture.
-  const production = await evaluate(`
+  const result = await evaluate(`
+    const require = (ok, message) => { if (!ok) throw new Error(message); };
     const h = await import('/web/app/js/vendor/h5wasm/hdf5_hl.js'); await h.ready;
-    const { exportOxford } = await import('/web/app/js/hdf5-export.js');
+    const { Zebsdsolve } = await import('/web/zebsdsolve.js');
     const put = (g, name, data, shape) => g.create_dataset({name, data, ...(shape ? {shape} : {})});
-    const f = new h.File('/fixture.h5oina','w'), root = f.create_group('1'), eb = root.create_group('EBSD'), hd = eb.create_group('Header'), d = eb.create_group('Data');
-    for (const [key,v] of [['X Cells',1],['Y Cells',1],['Pattern Width',10],['Pattern Height',8]]) put(hd,key,new Uint32Array([v]));
-    for (const key of ['X Step','Y Step']) put(hd,key,new Float64Array([1])).create_attribute('Unit','um');
-    const phases = hd.create_group('Phases'), pg = phases.create_group('1'), ti = phases.create_group('2');
-    put(ti,'Phase Name',['Ti-Hex']); put(ti,'Space Group',new Uint32Array([0])); put(ti,'Laue Group',new Uint32Array([9]));
-    put(pg,'Space Group',new Uint32Array([229])); put(pg,'Laue Group',new Uint32Array([11]));
-    put(pg,'Lattice Dimensions',new Float64Array([3,3,3]),[1,3]).create_attribute('Unit','angstrom');
-    put(pg,'Lattice Angles',new Float64Array(3).fill(Math.PI/2),[1,3]).create_attribute('Unit','rad');
-    put(d,'Euler',new Float64Array([.8,.8,.8]),[1,3]).create_attribute('Unit','rad'); put(d,'Phase',new Uint8Array([1]));
-    for (const key of ['X','Y']) put(d,key,new Float64Array([0])).create_attribute('Unit','um');
-    put(d,'Processed Patterns',new Uint8Array(80),[1,8,10]);
-    put(d,'Processed Static Background',new Uint8Array(80).fill(17),[8,10]); f.close();
-    const source = new File([h.FS.readFile('/fixture.h5oina')],'fixture.h5oina'); h.FS.unlink('/fixture.h5oina');
+    const rows = 2, cols = 3, n = rows * cols, ph = 32, pw = 40;
+    const f = new h.File('/fixture.h5oina', 'w', {libver: ['earliest', 'v108']});
+    put(f, 'Manufacturer', 'Oxford Instruments'); put(f, 'Format Version', '6.0');
+    const eb = f.create_group('1').create_group('EBSD'), hd = eb.create_group('Header'), d = eb.create_group('Data');
+    for (const [key, v, unit] of [['X Cells', cols, 'px'], ['Y Cells', rows, 'px'], ['Pattern Width', pw, 'px'], ['Pattern Height', ph, 'px']]) put(hd, key, new Int32Array([v])).create_attribute('Unit', unit);
+    for (const key of ['X Step', 'Y Step']) put(hd, key, new Float32Array([0.5])).create_attribute('Unit', 'um');
+    for (const [key, v] of [['Tilt Angle', [70 * Math.PI / 180]], ['Tilt Axis', [0]], ['Scanning Rotation Angle', [0]]]) put(hd, key, new Float32Array(v)).create_attribute('Unit', 'rad');
+    put(hd, 'Detector Orientation Euler', new Float32Array([0.01, 1.56, 0.02]), [1, 3]).create_attribute('Unit', 'rad');
+    put(hd, 'Specimen Orientation Euler', new Float32Array([0, 0, 0]), [1, 3]).create_attribute('Unit', 'rad');
+    put(hd, 'Hit Rate', new Float32Array([100]));
+    const ti = hd.create_group('Phases').create_group('1');
+    put(ti, 'Phase Name', ['Ti-Hex']); put(ti, 'Space Group', new Int32Array([0])); put(ti, 'Laue Group', new Int32Array([9]));
+    put(hd, 'Processed Static Background', new Uint8Array(ph * pw).fill(17), [ph, pw]);
+    put(d, 'Euler', new Float32Array(3 * n), [n, 3]).create_attribute('Unit', 'rad');
+    put(d, 'Phase', new Uint8Array(n).fill(1)); put(d, 'Error', new Uint8Array(n).fill(1));
+    put(d, 'X', Float32Array.from({length: n}, (_, i) => 0.5 * (i % cols))).create_attribute('Unit', 'um');
+    put(d, 'Y', Float32Array.from({length: n}, (_, i) => 0.5 * Math.floor(i / cols))).create_attribute('Unit', 'um');
+    for (const [key, v] of [['Pattern Center X', 0.5], ['Pattern Center Y', 0.6], ['Detector Distance', 0.6]]) put(d, key, new Float32Array(n).fill(v)).create_attribute('Unit', 'fraction');
+    put(d, 'Mean Angular Deviation', new Float32Array(n).fill(0.01)).create_attribute('Unit', 'rad');
+    let seed = 7; const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    put(d, 'Processed Patterns', Uint8Array.from({length: n * ph * pw}, () => 60 + Math.floor(120 * random())), [n, ph, pw]);
+    f.close();
+    const source = new File([h.FS.readFile('/fixture.h5oina')], 'fixture.h5oina'); h.FS.unlink('/fixture.h5oina');
     source.arrayBuffer = () => { throw new Error('Whole-source arrayBuffer is forbidden'); };
-    const snapshot = {schema_version:1,version:'browser-worker-test',scan:{rows:1,cols:1,pat_w:10,pat_h:8,format:'h5_oxford'},geometry:{step_x_um:1,step_y_um:1},settings:{phase_by:'nmi'},phases:[{name:'Fe',space_group:229,laue:11,lattice:[3,3,3,90,90,90]}],results:{euler:[.1,.2,.3],quaternions:[1,0,0,0],phase:[0],ncc:[.8],nmi:[.7],z:[8],sweep:[0]},candidates:{phase_count:1,euler:[.1,.2,.3],quaternions:[1,0,0,0],ncc:[.8],nmi:[.7],z:[8],sweep:[0]},pattern_centres:[.4,.5,.6]};
-    const result = await exportOxford(snapshot, source, {engine_to_cs1:[1,0,0,0],provenance:'serialization fixture'});
-    h.FS.writeFile('/result.h5oina',result); const output = new h.File('/result.h5oina','r');
-    const checked = {bytes:result.length,euler:output.get('1/EBSD/Data/Euler').value[0],phase:output.get('1/EBSD/Data/Phase').value[0],phases:output.get('1/EBSD/Header/Phases').keys().sort(),reference:output.get('1/EBSD/Header/Phases/1/Reference').value[0],patterns:!!output.get('1/EBSD/Data/Processed Patterns'),background:output.get('1/EBSD/Data/Processed Static Background').value[0]}; output.close();h.FS.unlink('/result.h5oina');return checked;
+    const master = new File([await (await fetch('/testdata/nickel/Ni_master_20kV.npz')).blob()], 'Ni_master_20kV.npz');
+    const ze = await Zebsdsolve.create({wasm: '/zig-out/web/zebsdsolve.wasm', warm: false});
+    let output;
+    try {
+      await ze.openScan([source]); await ze.addPhase(master);
+      require(ze.scan.format === 'Oxford h5oina' && !('geometryFrame' in ze.scan), 'Oxford scan info');
+      require(ze.geometry.pxUm > 0, 'An Oxford scan has the scan pixel size estimate');
+      ze.configure({bandwidth: 16, refine_iters: 1, static_background: 'none', dynamic_background: 'none', master_smooth: 0, accept_nmi: 0.0001});
+      ze.frame = {axes: [2, -1, 3], active: false, crystal: 'x_astar_z_c'};
+      await ze.index();
+      const phase = ze.results().phase;
+      const bytes = await ze.exportH5oina();
+      h.FS.writeFile('/out.h5oina', bytes); output = new h.File('/out.h5oina', 'r');
+      const data = output.get('1/EBSD/Data'), header = output.get('1/EBSD/Header'), z = output.get('zebsdsolve');
+      for (const name of ['Processed Patterns', 'Unprocessed Patterns']) require(!data.get(name), 'Patterns must be left out');
+      require(header.get('Processed Static Background').value[0] === 17, 'Header copied');
+      require(header.get('Phases').keys().sort().join() === '1' && header.get('Phases/1/Reference').value[0] === 'zebsdsolve master pattern', 'Master phases 1..N alone');
+      const values = Array.from(data.get('Phase').value), flags = Array.from(data.get('Error').value);
+      require(values.every((v, i) => v === (phase[i] >= 0 ? phase[i] + 1 : 0)), 'Phase numbering 1..N, 0 unindexed');
+      require(flags.every((v, i) => v === (phase[i] >= 0 ? 1 : 0)), 'Error flags follow the indexed cells');
+      require(/X \\+y Y -x Z \\+z, passive, X\\|\\|a\\* Z\\|\\|c/.test(z.get('Convention').value), 'Convention recorded');
+      for (const key of ['Candidates', 'Selected', 'ProvenanceJSON', 'PhaseIDMap']) require(!z.get(key), 'No fork snapshot extras: ' + key);
+      require(!!z.get('OriginalCalibration/Detector Orientation Euler') && !!z.get('NCC'), 'Upstream /zebsdsolve contents');
+      require(Array.from(z.get('OriginalCalibration/Detector Orientation Euler').value).every((v, i) => Math.abs(v - [0.01, 1.56, 0.02][i]) < 1e-6), 'Original calibration kept');
+      return {bytes: bytes.length, sourceBytes: source.size, indexed: phase.filter(p => p >= 0).length, convention: z.get('Convention').value, frame: ze.frame.text};
+    } finally { output?.close(); await ze.dispose(); }
   `);
-  assert.equal(production.euler, .1); assert.equal(production.phase, 1); assert.deepEqual(production.phases, ['1']); assert.equal(production.reference, 'zebsdsolve master pattern'); assert.equal(production.patterns, false); assert.equal(production.background, 17);
-  console.log(`Production Oxford worker passed: ${JSON.stringify(production)}`);
-  if (acquisition) {
-    const { root: documentRoot } = await send("DOM.getDocument", {}, sessionId);
-    const { nodeId } = await send("DOM.querySelector", { nodeId: documentRoot.nodeId, selector: "#source" }, sessionId);
-    await send("DOM.setFileInputFiles", { nodeId, files: [acquisition] }, sessionId);
-    const workerCode = `
-      import * as h from '${base}/web/app/js/vendor/h5wasm/hdf5_hl.js';
-      import {copyOxfordMetadata} from '${base}/web/app/js/hdf5-metadata-copy.js';
-      self.onmessage = async ({data:source}) => {
-        let input, output;
-        try {
-          await h.ready;
-          Blob.prototype.arrayBuffer = () => { throw new Error('Whole-source arrayBuffer is forbidden'); };
-          let readBytes = 0, maxRead = 0;
-          const read = FileReaderSync.prototype.readAsArrayBuffer;
-          FileReaderSync.prototype.readAsArrayBuffer = function(blob) { readBytes += blob.size; maxRead = Math.max(maxRead, blob.size); return read.call(this,blob); };
-          h.FS.mkdir('/source');h.FS.mount(h.FS.filesystems.WORKERFS,{blobs:[{name:'acquisition.h5oina',data:source}]},'/source');
-          input = new h.File('/source/acquisition.h5oina','r'); output = new h.File('/metadata.h5oina','w');
-          copyOxfordMetadata(input,output,h); output.flush();
-          const excluded = new Set(['Processed Patterns','Unprocessed Patterns','Raw Patterns']), visited = new Set();
-          let datasets = 0, attributes = 0, omitted = 0;
-          function same(a,b) { if (ArrayBuffer.isView(a)) return a.constructor.name===b?.constructor?.name && a.length===b.length && a.every((v,i)=>Object.is(v,b[i])); if (Array.isArray(a)) return Array.isArray(b) && a.length===b.length && a.every((v,i)=>same(v,b[i])); return Object.is(a,b); }
-          function require(ok,path) { if(!ok) throw new Error('Metadata mismatch: '+path); }
-          function visit(g,path) {
-            const id = Array.from(g.create_reference().ref_data).join(','); if (visited.has(id)) return; visited.add(id);
-            const target = output.get(path);
-            for (const [key,a] of Object.entries(g.attrs)) {const b=target.attrs[key];require(b && JSON.stringify(a.dtype)===JSON.stringify(b.dtype) && JSON.stringify(a.shape)===JSON.stringify(b.shape) && same(a.value,b.value),path+'@'+key);attributes++;}
-            for(const name of g.keys()) {
-              const p=(path==='/'?'':path)+'/'+name, d=g.get(name);
-              if(excluded.has(name) || /\\/EBSD\\/Header\\/Phases$/.test(path)) {require(!output.get(p),p+' omitted');omitted++;continue;}
-              if(d instanceof h.Group) visit(d,p);
-              else if(d instanceof h.Dataset) {const b=output.get(p);require(b && JSON.stringify(d.dtype)===JSON.stringify(b.dtype) && JSON.stringify(d.shape)===JSON.stringify(b.shape) && same(d.value,b.value),p);for(const [key,a] of Object.entries(d.attrs)){const c=b.attrs[key];require(c && JSON.stringify(a.dtype)===JSON.stringify(c.dtype) && JSON.stringify(a.shape)===JSON.stringify(c.shape) && same(a.value,c.value),p+'@'+key);attributes++;}datasets++;}
-            }
-          }
-          visit(input,'/');
-          self.postMessage({sourceBytes:source.size,outputBytes:h.FS.stat('/metadata.h5oina').size,datasets,attributes,omitted,readBytes,maxRead});
-        } catch(error) {self.postMessage({error:error.message});}
-        finally {input?.close();output?.close();self.close();}
-      };
-    `;
-    const result = await evaluate(`
-      const url = URL.createObjectURL(new Blob([${JSON.stringify(workerCode)}],{type:'text/javascript'}));
-      try { return await new Promise((resolve,reject)=>{const w=new Worker(url,{type:'module'});w.onmessage=({data})=>{w.terminate();data.error?reject(new Error(data.error)):resolve(data)};w.onerror=e=>{w.terminate();reject(new Error(e.message))};w.postMessage(document.getElementById('source').files[0]);}); }
-      finally {URL.revokeObjectURL(url);}
-    `);
-    assert.equal(result.sourceBytes, statSync(acquisition).size); assert.ok(result.datasets > 0); assert.ok(result.omitted > 0);
-    assert.ok(result.outputBytes < result.sourceBytes); assert.ok(result.maxRead < result.sourceBytes / 10, "must use bounded random reads");
-    console.log(`WORKERFS metadata roundtrip passed: ${JSON.stringify(result)}`);
-  }
+  assert.ok(result.bytes < result.sourceBytes);
+  console.log(`Native Oxford export in the browser passed: ${JSON.stringify(result)}`);
 } finally {
   await close();
 }
