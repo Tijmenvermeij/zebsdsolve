@@ -4,11 +4,11 @@ import { Zebsdsolve, PLANE_MODELS } from "../zebsdsolve/zebsdsolve.js";
 import { GEOMETRY, buildFields, groupOf } from "./fields.js";
 import { drawGray, drawSigned, drawHeat, fit, svg, download, quantiles, ticks } from "./draw.js";
 import { createVotes } from "./votes.js";
-import { exportH5, exportOxford } from "./hdf5-export.js";
+import { exportH5 } from "./hdf5-export.js";
 import { BatchQueue, batchMethodLabel, defaultOutputStem } from "./batch.js";
 import { createBatchLiveMap } from "./batch-live.js";
 import { batchArtifacts } from "./batch-artifacts.js";
-import { isOxfordH5, oxfordExportWarnings, geometryConvention, acceptsGeometryConvention } from "./oxford-export-policy.js";
+import { isOxfordH5, geometryConvention, acceptsGeometryConvention } from "./oxford-export-policy.js";
 import { createPlaneView } from "./planeview.js";
 import { MasterView, PROJECTIONS } from "./masterview.js";
 import { CellView } from "./cellview.js";
@@ -245,7 +245,7 @@ const factRows = (facts) => facts.flatMap(([k, v]) => { const dt = document.crea
 // ── the steps ──
 
 function showImportedGeometryNotice() {
-  $("imported-geometry-notice").hidden = !(st.scan?.hasPc && st.scan.geometryFrame !== 3 && st.sourceFiles.length && st.geoOpened?.pc?.every(Number.isFinite));
+  $("imported-geometry-notice").hidden = !(st.scan?.hasPc && st.sourceFiles.length && st.geoOpened?.pc?.every(Number.isFinite));
 }
 
 function selectTab(name) {
@@ -1160,7 +1160,7 @@ function showEnergy() {
 /** A CIF's text to the engine, which reads it (or says why not). */
 function loadCif(text, name) {
   try {
-    st.crystal = st.ze.readCif(text);
+    st.crystal = st.ze.readCif(text, name);
     st.crystalName = name.replace(/\.cif$/i, "");
     $("sim-name").value = st.crystalName;
     const c = st.crystal, r = c.reading;
@@ -1867,10 +1867,9 @@ function planeReadout(r, before = []) {
     more.push(["misfit", tried.map(([m, v]) => `${m === "affine" || m === "projective" ? "plane" : m} ${(v / best).toFixed(2)}`).join(" "), "wide"]);
   }
   if (model !== "centre") {
-    const calibrated = st.ze.hasAcquisitionCalibration;
-    shown.push([calibrated ? "residual tilt" : "tilt", pm(r.saidRot[1], r.saidRotSe[1]), "wide"]);
-    if (!calibrated) more.push(["sample", `${(g.sampleTiltDeg - deg(r.saidRot[1])).toFixed(2)}°`]);
-    more.push(["frame", r.frame ? "plane" : calibrated ? "acquisition" : "nominal"]);
+    shown.push(["tilt", pm(r.saidRot[1], r.saidRotSe[1]), "wide"]);
+    more.push(["sample", `${(g.sampleTiltDeg - deg(r.saidRot[1])).toFixed(2)}°`]);
+    more.push(["frame", r.frame ? "plane" : "nominal"]);
     if (model !== "line") more.push(["azimuthal", pm(r.saidRot[0], r.saidRotSe[0]), "wide"], ["scan rotation", pm(r.saidRot[2], r.saidRotSe[2]), "wide"], ["skew", pm(r.skew, r.skewSe), "wide"]);
     if (r.step[0] > 0) {
       more.push(["row step", `${r.step[0].toFixed(3)} ± ${r.stepSe[0].toFixed(3)}`, "wide"]);
@@ -2256,13 +2255,13 @@ function updateEnabled() {
   $("btn-kikuchipy").disabled = !canExport || !!st.gpuLost;
   const oxford = !!st.sourceFile && isOxfordH5(st.scan?.format);
   const oxfordReason = !oxford ? "Open the original Oxford H5OINA scan."
-    : !canExport ? "Index the scan first." : "";
+    : !canExport || st.gpuLost ? "Index the scan first." : "";
   $("btn-h5oina").disabled = !!oxfordReason;
   $("btn-roi").disabled = !st.scan || !!st.gpuLost;
   $("btn-key").disabled = !st.scan;
   const addAng = $("btn-add-ang");
   if (addAng) addAng.disabled = !!st.gpuLost;
-  $("btn-h5oina").title = oxfordReason || (JSON.parse(st.resultsGeo || "null")?.planeKind ? "Fitted-plane export retains the original Oxford PC fields." : "");
+  $("btn-h5oina").title = oxfordReason || "The Oxford acquisition with these results in place of its indexing; patterns left out";
   renderBatch();
   done("data", ready);
   done("patterns", ready);
@@ -2331,7 +2330,7 @@ async function takeFiles(files) {
   if (masters.length) await addPhases(masters);
   if (project && !st.gpuLost) {
     if (project.geometry && /Oxford h5oina/i.test(st.scan?.format || "") && !acceptsGeometryConvention(st.scan, project.geometry_convention)) {
-      const message = "This Oxford project uses the previous geometry convention. The original calibration is loaded; refit any fitted geometry, reindex and save a new project.";
+      const message = "This Oxford project was saved with the former Oxford geometry. Its settings and phases are loaded, not its geometry or frame. Fit, index and save it again.";
       log(message, true); status(message, true); updateEnabled(); return;
     }
     if (project.geometry) { beforeFit(); st.ze.setGeometry(project.geometry); geometryChanged(); }
@@ -2984,17 +2983,9 @@ function updateWiring() {
   $("btn-h5").addEventListener("click", () => busy("exporting HDF5…", async () => {
     download(st.scanName.replace(/\.[^.]+$/, "") + ".h5", await exportH5(st.ze.exportSnapshot()), "application/x-hdf5");
   }, { cpuExport: true }));
-  $("btn-h5oina").addEventListener("click", async () => {
-    let warnings = [], saved = false;
-    await busy("exporting Oxford HDF5…", async () => {
-      const snapshot = st.ze.exportOxfordSnapshot();
-      warnings = oxfordExportWarnings(snapshot);
-      for (const warning of warnings) log(`Warning: ${warning}`);
-      download(st.scanName.replace(/\.[^.]+$/, "") + ".h5oina", await exportOxford(snapshot, st.sourceFile, snapshot.oxford_frame), "application/x-hdf5");
-      saved = true;
-    }, { cpuExport: true });
-    if (saved && warnings.length) status(`H5OINA exported. Warning: ${warnings.join(" ")}`);
-  });
+  $("btn-h5oina").addEventListener("click", () => busy("exporting .h5oina…", async () => {
+    download(st.scanName.replace(/\.[^.]+$/, "") + ".h5oina", await st.ze.exportH5oina(), "application/x-hdf5");
+  }, { cpuExport: true }));
   $("btn-kikuchipy").addEventListener("click", () => busy("exporting kikuchipy HDF5…", async () => {
     const base = st.scanName.replace(/\.[^.]+$/, "");
     const blob = await st.ze.exportH5ebsd((done, total) => {
@@ -3332,7 +3323,6 @@ function renderBatch() {
     const s = job.settings, scan = job.scanInfo;
     cell(`${Math.min(s.roi_w || scan.cols, Math.max(0, scan.cols - s.roi_x))} × ${Math.min(s.roi_h || scan.rows, Math.max(0, scan.rows - s.roi_y))}\n@ ${s.roi_x}, ${s.roi_y}`);
     const state = cell(downloads && job.status === "complete" ? "Download ready" : labels[job.status] || job.status, "batch-status");
-    if (job.warnings?.length) { const warning = document.createElement("div"); warning.className = "batch-warning"; warning.textContent = "Original Oxford PCs retained"; warning.title = job.warnings.join(" "); state.append(warning); }
     if (job.error) { const error = document.createElement("div"); error.className = "batch-error"; error.textContent = job.error; state.append(error); }
     const actions = cell("", "batch-actions");
     const button = (text, fn, disabled = false) => { const b = document.createElement("button"); b.type = "button"; b.className = "mini"; b.textContent = text; b.dataset.unavailable = String(!!disabled); b.disabled = st.busy || st.batchRunning || st.scanPicking || disabled; b.addEventListener("click", () => { if (!st.busy && !st.batchRunning && !st.scanPicking) fn(); }); actions.append(b); };

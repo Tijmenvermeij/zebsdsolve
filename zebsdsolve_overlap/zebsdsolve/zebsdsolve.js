@@ -551,10 +551,10 @@ export function decodeOverlapProfileEvents(bytes, cells) {
 
 // Exports that never wait (plain calls); every other function export may suspend (on the GPU
 // or on a file read) and is called through WebAssembly.promising.
-const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
-  "ze_has_acquisition_calibration", "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
+const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
+  "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
   "ze_get_geometry", "ze_set_geometry", "ze_clear_phases", "ze_phase_count", "ze_phase_info", "ze_pattern_shape", "ze_nlpar_view",
-  "ze_seed_source_roi", "ze_stored_primary_validity", "ze_phase_generation", "ze_orientation_colors", "ze_pc_scores", "ze_fit_patterns", "ze_results", "ze_map", "ze_ipf_key", "ze_export", "ze_frame", "ze_set_frame", "ze_export_snapshot", "ze_export_oxford_snapshot", "ze_result_checkpoint", "ze_restore_result_checkpoint", "ze_result_chance", "ze_bunge", "ze_reduce", "ze_disorientation", "ze_shader",
+  "ze_seed_source_roi", "ze_stored_primary_validity", "ze_phase_generation", "ze_orientation_colors", "ze_pc_scores", "ze_fit_patterns", "ze_results", "ze_map", "ze_ipf_key", "ze_export", "ze_frame", "ze_set_frame", "ze_export_snapshot", "ze_result_checkpoint", "ze_restore_result_checkpoint", "ze_result_chance", "ze_bunge", "ze_reduce", "ze_disorientation", "ze_shader",
   "ze_index_status", "ze_tune_begin", "ze_tune_report", "ze_pixel_angle", "ze_lattice", "ze_sweep", "ze_pc_level_count", "ze_pc_level", "ze_pc_level_scores", "ze_pc_level_ballots",
   "ze_gpu_counts", "ze_profile", "ze_profile_report", "ze_compile_wgsl", "ze_plane_points",
   "ze_sim_read_cif", "ze_sim_set_crystal", "ze_sim_edit_crystal", "ze_sim_crystal", "ze_sim_sheets", "ze_sim_add_phase", "ze_sim_npz",
@@ -562,8 +562,8 @@ const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_s
 
 // Struct layouts (src/engine.zig, geometry.zig, pcfit.zig, planefit.zig): [name, type, byte offset].
 const SCAN = [["rows", "u32", 0], ["cols", "u32", 4], ["patH", "u32", 8], ["patW", "u32", 12], ["pixel", "u32", 16],
-  ["hasBackground", "bool", 20], ["hasPc", "bool", 24], ["formatId", "u32", 28], ["voltageKv", "f64", 32], ["bytes", "f64", 40], ["hasPx", "bool", 48], ["patternKinds", "u32", 52], ["geometryFrame", "u32", 56]];
-const SCAN_SIZE = 64;
+  ["hasBackground", "bool", 20], ["hasPc", "bool", 24], ["formatId", "u32", 28], ["voltageKv", "f64", 32], ["bytes", "f64", 40], ["hasPx", "bool", 48], ["patternKinds", "u32", 52]];
+const SCAN_SIZE = 56;
 const PHASE = [["side", "u32", 0], ["pointGroup", "u32", 4], ["spaceGroup", "u32", 8], ["laueId", "u32", 12],
   ["nFold", "u32", 16], ["mirror", "bool", 20], ["inversion", "bool", 24], ["voltageKv", "f64", 32]];
 const PHASE_SIZE = 104;
@@ -677,9 +677,9 @@ export class Zebsdsolve {
   /** Cheap native asset epoch, independent of warm-up/index scheduling. */
   get phaseGeneration() { return this._frame(()=>Number(this.x.ze_phase_generation(this.e))); }
   get overlapProfileBatchWidth() { return this.x.ze_overlap_profile_batch_width?.(this.e) ?? 0; }
-  get detectorAttitudeVersion() { return this.x.ze_oxford_detector_attitude_version?.(this.e) ?? null; }
 
-  get hasAcquisitionCalibration() { return !!this._frame(() => this.x.ze_has_acquisition_calibration(this.e)); }
+  /** Deprecated: Oxford scans are read as other formats are; always false. */
+  get hasAcquisitionCalibration() { return false; }
   get device() { return this.state.device; }
   get deviceLost() { return this.state.deviceLoss || null; }
   get adapterInfo() { return this.state.adapterInfo; }
@@ -1059,11 +1059,13 @@ export class Zebsdsolve {
   // ── master patterns simulated (src/simulate.zig) ──
 
   /** Set the crystal to simulate from a CIF's text, which the engine reads into its International Tables standard
-   *  setting (throwing, with the reason, on a file that disagrees with itself). Returns crystal(). */
-  readCif(text) {
+   *  setting (throwing, with the reason, on a file that disagrees with itself); `name`, the file's name, is written
+   *  as a saved master's "source". Returns crystal(). */
+  readCif(text, name = "") {
     return this._frame((f) => {
       const [p, n] = f.str(text);
-      this._check(this.x.ze_sim_read_cif(this.e, p, n), "sim_read_cif");
+      const [q, m] = f.str(name);
+      this._check(this.x.ze_sim_read_cif(this.e, p, n, q, m), "sim_read_cif");
       return this.crystal();
     });
   }
@@ -1679,7 +1681,7 @@ export class Zebsdsolve {
         Object.assign(optimizer,{evaluation_bound_scope:"one_inner_search_not_total_profile",best_single:"strongest_achieved_singleton_across_candidates_and_complete_histories",
           best_single_refinement:"discovery_pose_and_nuisance_fit",joint_singleton_seeds:{k1:"separate_coarse_and_polished_theta_tables",k_gt_1:"same_achieved_member_theta_in_both_seed_tables"}});
       }
-      return Object.assign(out,metadata,{primary,seed_source_roi,geometry:this.geometry,settings,phases:this.phases,oxford_detector_attitude_version:this.detectorAttitudeVersion,
+      return Object.assign(out,metadata,{primary,seed_source_roi,geometry:this.geometry,settings,phases:this.phases,
         residual_bandwidth:usedBandwidth,target_noise_weighting:"none"});
     }));
   }
@@ -1931,8 +1933,6 @@ export class Zebsdsolve {
     });
   }
 
-  /** Oxford CS1 results, converted natively using frozen source and crystal frames. */
-  exportOxfordSnapshot(engineToCs1 = null) { return this._snapshot("ze_export_oxford_snapshot", "Oxford export snapshot", engineToCs1); }
 
   /** Bunge angles (radians) of a pose, without crystal symmetry reduction. */
   bunge(q) {

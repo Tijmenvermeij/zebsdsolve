@@ -1,8 +1,8 @@
-import { isOxfordH5, OXFORD_SOURCE_PC_WARNING, geometryConvention } from "./oxford-export-policy.js";
+import { isOxfordH5, geometryConvention } from "./oxford-export-policy.js";
 import { BatchDownloads } from "./batch-downloads.js";
 // Batch indexing owns its engine and GPU device. It never borrows the interactive engine.
 const HINTS = ["map_rows", "map_cols", "pattern_height", "pattern_width"];
-const SCAN_FIELDS = ["rows", "cols", "patH", "patW", "dtype", "format", "geometryFrame"];
+const SCAN_FIELDS = ["rows", "cols", "patH", "patW", "dtype", "format"];
 const clone = (value) => structuredClone(value);
 const message = (error) => String(error?.message || error);
 const descriptor = (file) => ({ name: file.name, size: file.size, lastModified: file.lastModified ?? null });
@@ -72,7 +72,7 @@ function snapshot(spec) {
   const masterFiles = Object.freeze(Array.from(spec.masterFiles || []));
   if (!sourceFiles.length || !masterFiles.length) throw new Error("A batch job needs scan files and master patterns.");
   if (!spec.settings || !spec.geometry || !spec.scanInfo) throw new Error("A batch job needs settings, geometry and scan metadata.");
-  const warnings = isOxfordH5(spec.scanInfo.format) && spec.geometry.planeKind ? [OXFORD_SOURCE_PC_WARNING] : [];
+  const warnings = [];
   const openHints = Object.fromEntries(HINTS.map((key) => [key, spec.openHints?.[key] ?? spec.settings[key] ?? 0]));
   const patternSource = spec.openHints?.oxford_patterns;
   if (patternSource === "processed" || patternSource === "unprocessed") openHints.oxford_patterns = patternSource;
@@ -83,7 +83,7 @@ function snapshot(spec) {
     openGeometry: spec.openGeometry == null ? null : freeze(clone(spec.openGeometry)),
     openHints: freeze(openHints), scanInfo: freeze(clone(spec.scanInfo)),
     overlap: spec.overlap == null ? null : freeze(clone(spec.overlap)),
-    phases: freeze(clone(spec.phases || [])), version: clone(spec.version ?? null), detectorAttitudeVersion: spec.detectorAttitudeVersion ?? null,
+    phases: freeze(clone(spec.phases || [])), version: clone(spec.version ?? null),
     sources: freeze(sourceFiles.map(descriptor)), masters: freeze(masterFiles.map(descriptor)),
   };
 }
@@ -265,7 +265,6 @@ export class BatchQueue {
   _journalData(job, completing = false) {
     return { zebsdsolve: job.version, scan: job.sourceFiles[0].name,
       geometry_convention: geometryConvention(job.scanInfo),
-      oxford_detector_attitude_version: job.detectorAttitudeVersion,
       geometry: job.geometry, settings: job.settings, frame: job.frame, source_files: job.sources, master_files: job.masters,
       phases: job.phases, opening_hints: job.openHints, acquisition_geometry: job.openGeometry, scan_info: job.scanInfo,
       ...(job.overlap ? { overlap:job.overlap } : {}),

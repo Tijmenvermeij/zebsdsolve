@@ -1,6 +1,6 @@
 import { isOxfordH5 } from "./oxford-export-policy.js";
-// Uses native engine snapshots and map pixels; no orientation or frame calculations.
-import { exportH5, exportOxford } from "./hdf5-export.js";
+// Uses native engine snapshots, writers and map pixels; no orientation or frame calculations.
+import { exportH5 } from "./hdf5-export.js";
 // putImageData copies the native RGBA raster at scan resolution without filtering.
 async function mapPNG(engine, kind) {
   const { rows, cols } = engine.scan;
@@ -23,7 +23,7 @@ export async function* batchArtifacts(engine, job, completed = new Set()) {
   }
   name = prefix + (oxford ? ".h5oina" : ".ang");
   if (!completed.has(name)) {
-    if (oxford) { const snapshot = engine.exportOxfordSnapshot(); yield { name, data: await exportOxford(snapshot, job.sourceFiles[0], snapshot.oxford_frame) }; }
+    if (oxford) yield { name, data: await engine.exportH5oina() };
     else yield { name, data: engine.exportText("ang") };
   }
   name = prefix + "_overlap.json";
