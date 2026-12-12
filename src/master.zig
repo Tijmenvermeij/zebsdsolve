@@ -318,8 +318,12 @@ fn ebsdsimFrameInfo(gpa: Allocator, meta: []const u8) !FrameInfo {
     // ebsdsim v3 save.py writes Cartesian khat unchanged; crystal/build.py
     // defines the triangular direct structure matrix with X||a, Z||c*.
     // A producer name or an unverified archive version is insufficient.
+    // (zebsdsolve's own: "source" in 0.2.9 and before, "engine" with the version since, "source"
+    // then naming the CIF)
     const producer = parsed.value.object.get("source");
-    const native = if (producer) |v| v == .string and std.mem.eql(u8, v.string, "zebsdsolve") else false;
+    const engine_name = parsed.value.object.get("engine");
+    const native = (if (producer) |v| v == .string and std.mem.eql(u8, v.string, "zebsdsolve") else false) or
+        (if (engine_name) |v| v == .string and std.mem.startsWith(u8, v.string, "zebsdsolve") else false);
     return .{ .version = number, .frame = if (number == 3) .x_a_z_cstar else .unknown, .source = if (native and number == 3) "zebsdsolve" else "ebsdsim" };
 }
 

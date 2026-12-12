@@ -227,7 +227,7 @@ class KikuchipyH5ebsd(unittest.TestCase):
         s.close()
 
 
-    def test_export_uses_latest_indexing_region_and_pose(self):
+    def test_export_writes_every_region_on_the_map_and_its_pose(self):
         with Solver() as s, tempfile.TemporaryDirectory() as directory:
             s.open(SCAN)
             s.add_phase(NI)
@@ -246,12 +246,11 @@ class KikuchipyH5ebsd(unittest.TestCase):
             with h5py.File(path, "r") as f:
                 ebsd = f["Scan 1/EBSD"]
                 data = ebsd["CrystalMap/crystal_map/data"]
-                expected = np.full((ROWS, COLS), -1)
-                expected[6:10, 12:16] = latest[6:10, 12:16]
-                np.testing.assert_array_equal(data["phase_id"][()].reshape(ROWS, COLS), expected)
+                # (both regions, indexed under one geometry and one set of phases)
+                np.testing.assert_array_equal(data["phase_id"][()].reshape(ROWS, COLS), latest)
                 self.assertEqual(ebsd["Data/patterns"].shape, (ROWS * COLS, H, W))
-                for name in ("scores", "nmi", "z", "phi1", "Phi", "phi2"):
-                    self.assertTrue((data[name][()].reshape(ROWS, COLS)[6:10, 6:10] == 0).all(), name)
+                for name in ("scores", "nmi", "z"):
+                    self.assertTrue((data[name][()].reshape(ROWS, COLS)[6:10, 6:10] != 0).all(), name)
                 header = ebsd["Header"]
                 center = [header[key][ROWS // 2, COLS // 2] for key in ("pcx", "pcy", "pcz")]
                 np.testing.assert_allclose(center, pc, atol=1e-9)

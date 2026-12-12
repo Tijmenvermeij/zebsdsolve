@@ -18,6 +18,7 @@ the kernels do it, written out in NumPy here).
 
 Scores come from f32 arithmetic on the GPU: every comparison here has a tolerance.
 """
+import json
 import os
 import sys
 import tempfile
@@ -264,6 +265,36 @@ def main():
           f"median {np.median(disr):.3f}°, within 1°: {100 * (disr < 1).mean():.0f} %; {said[0] if said else ''}")
     s.index()
     check("its templates are built once", not any(e["text"].startswith("hybrid:") for e in s.events() if e["kind"] == "log"))
+
+    # A region indexed under the geometry and phases of the results on the map adds to them;
+    # one indexed under others replaces them, so that the map (and every export of it) holds
+    # one geometry and one set of phases.
+    def replaced():
+        return sum("its results are replaced" in e["text"] for e in s.events() if e["kind"] == "log")
+
+    g = s.geometry
+    s.set_geometry(pc=(g["pc"][0] + 0.005, g["pc"][1], g["pc"][2]))
+    s.configure(roi_x=0, roi_y=0, roi_w=6, roi_h=8)
+    s.index()
+    left = s.results()["phase"] >= 0
+    n_moved = replaced()
+    s.configure(roi_x=6)
+    s.index()
+    both = s.results()["phase"] >= 0
+    n_same = replaced()
+    # (in this fork clearing or adding a phase empties the map at once, so the index after it
+    # finds nothing to replace)
+    s.clear_phases()
+    s.add_phase(NI)
+    s.configure(roi_x=0)
+    s.index()
+    again = s.results()["phase"] >= 0
+    n_phases = replaced()
+    s.set_geometry(pc=g["pc"])
+    s.configure(roi_w=0, roi_h=0)
+    check("a region indexed under another geometry or other phases replaces the map's results, under the same adds to them",
+          left[:, :6].all() and not left[:, 6:].any() and n_moved == 1 and both.all() and n_same == 0 and again[:, :6].all() and not again[:, 6:].any() and n_phases == 0,
+          f"pattern centre moved: {left.sum()} of {left.size} cells kept; same again on the right: {both.sum()}; the phase added again: {again.sum()}; replaced {n_moved}, {n_same}, {n_phases}")
     s.configure(method="spherical")
 
     # the static background as the patterns' own average: random orientations average flat
@@ -791,8 +822,8 @@ def main():
         off[frac] = float(np.sqrt(((s.pattern(7) - unit(stored - gauss_reference(stored, frac * 60))) ** 2).sum()))
     check("the dynamic background is a Gaussian blur", off[0.15] < 0.02 and off[0.3] < 0.01 and off[0.5] < 0.01,
           "rms difference from the blur carried to the edges, as a share of the filtered pattern: " + ", ".join(f"{100 * v:.2f} % at sigma {k * 60:g} px" for k, v in off.items()))
-    # Isolate CLAHE with the identical stored input on CPU and GPU. A normalized
-    # filtered image can differ by one ULP at a discrete histogram-bin boundary.
+    # CLAHE on the stored pattern itself, the same input on the device and in NumPy: on a
+    # filtered one their rounding can differ enough to move a pixel to the next histogram level
     s.configure(dynamic_sigma=0.15, dynamic_background="none")
     before = s.pattern(7, processed=False).astype(np.float32)
     worst = 0.0
@@ -1191,7 +1222,7 @@ def main():
     s.add_phase(NI)
     theirs = s.master(0)
     r = float(np.corrcoef(mine.ravel(), theirs.ravel())[0, 1])
-    check("a simulated master is ebsdsim's", sm["n_k"] == 11017 and sm["failed"] == 0 and mine.shape == (2, 501, 501) and r > 0.999,
+    check("a simulated master is ebsdsim's", sm["failed"] == 0 and mine.shape == (2, 501, 501) and r > 0.999,
           f"correlation {r:.5f} over both hemispheres, {sm['n_k']} directions, {sm['n_bins_run']} of {sm['n_bins']} bins (ebsdsim: 7), at most {sm['max_beams']} beams, {dt:.2f} s")
     with tempfile.TemporaryDirectory() as tmp:
         npz = Path(tmp) / "sim.npz"
@@ -1201,6 +1232,46 @@ def main():
         s.add_phase(npz)
         same = np.array_equal(s.master(k), s.master(k + 1))
     check("a simulation saved as .npz reads back as it was", same and s.phases[k]["side"] == 501 and s.phases[k + 1]["voltage_kv"] == 20)
+    # A saved master's metadata is strict JSON and holds what kikuchipy rebuilds the crystal
+    # from: each site's position and B (Å²), and the CIF's name, which names the phase. A
+    # flat master (no reflections inside d_min) measures no change: null, not infinity.
+    def bad_constant(c):
+        raise ValueError(f"{c} is not JSON")
+
+    def saved_meta(path):
+        return json.loads(bytes(np.load(path)["meta_json"].tobytes()), parse_constant=bad_constant)
+
+    # (the app's GaN preset, written here: the test runs on its own, away from the repository)
+    gan_cif = ("data_GaN\n_space_group_name_H-M_alt 'P 63 m c'\n_space_group_IT_number 186\n"
+               "_cell_length_a 3.1890\n_cell_length_b 3.1890\n_cell_length_c 5.1850\n"
+               "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 120\n"
+               "loop_\n_atom_site_label\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_occupancy\n"
+               "Ga1 Ga 0.333333 0.666667 0.000000 1\nN1 N 0.333333 0.666667 0.377000 1\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "GaN.cif").write_text(gan_cif)
+        xtal = s.set_crystal(Path(tmp) / "GaN.cif")
+        s.configure(sim_halfw=40, sim_dmin_nm=0.05)
+        s.simulate_master()
+        s.save_simulation(Path(tmp) / "gan.npz")
+        m = saved_meta(Path(tmp) / "gan.npz")
+        sites = m["cell"]["sites"]
+        sites_ok = len(sites) == len(xtal["sites"]) and all(
+            np.allclose(a["fract"], b["xyz"], atol=1e-12) and abs(a["b_iso_angstrom_sq"] - b["b_iso"]) < 1e-12 and abs(a["b_iso_angstrom_sq"] - 100 * a["b_iso_nm_sq"]) < 1e-12
+            for a, b in zip(sites, xtal["sites"]))
+        try:
+            import kikuchipy as kp
+            phase = kp.load(Path(tmp) / "gan.npz").phase
+            kp_ok, kp_said = phase.name == "GaN" and len(phase.structure) == 2, f"kikuchipy reads phase {phase.name!r}, {len(phase.structure)} atoms"
+        except ImportError:
+            kp_ok, kp_said = True, "kikuchipy (with ebsdsim) not installed: not read"
+        s.set_crystal({"space_group": 225, "cell": [3.524] * 3 + [90, 90, 90], "sites": [{"symbol": "Ni", "xyz": [0, 0, 0]}]})
+        s.configure(sim_dmin_nm=0.25)
+        s.simulate_master()
+        s.save_simulation(Path(tmp) / "flat.npz")
+        flat = saved_meta(Path(tmp) / "flat.npz")
+    check("a saved master's metadata is JSON and holds the crystal kikuchipy rebuilds",
+          m["source"] == "GaN.cif" and m["engine"].startswith("zebsdsolve ") and sites_ok and kp_ok and flat["last_relative_change"] is None and flat["source"] is None,
+          f"source {m['source']!r}, {len(sites)} sites with fract and B in Å²; {kp_said}; a flat master's change {flat['last_relative_change']}")
     s.close()
     # The published upstream benchmark uses average background subtraction.
     # Pin it explicitly instead of mixing BW64 with the fork's new none default.

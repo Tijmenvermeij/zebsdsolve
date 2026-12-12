@@ -451,7 +451,7 @@ try {
     document.getElementById('btn-overlap-run').click();
     await waitFor(()=>document.getElementById('app').dataset.busy==='0' && document.getElementById('overlap-readout').textContent.startsWith('Complete · 1 / 1 cells'),'index first');
     require((await exportOverlap()).cells.length===1,'index-first replaced results incorrectly');
-    require(ze.results().phase[1]>=0 && JSON.stringify(Array.from(ze.storedPrimaryValidity(0,4)))==='[1,0,0,0]','partial indexing must mark only the new geometry’s cohort');
+    require(ze.results().phase[1]<0 && JSON.stringify(Array.from(ze.storedPrimaryValidity(0,4)))==='[1,0,0,0]','indexing under a new geometry must replace the old cohort and mark only the new one');
     const oldPixel=document.getElementById('map').getContext('2d').getImageData(1,0,1,1).data;
     require(oldPixel[0]===oldPixel[1] && oldPixel[1]===oldPixel[2],'stale outside-ROI primary must remain grayscale');
     await configureUI({roi_w:4,roi_h:2});

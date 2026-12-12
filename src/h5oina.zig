@@ -292,10 +292,6 @@ pub fn write(e: *Engine) ![]u8 {
     const n: usize = @as(usize, info.rows) * info.cols;
     if (e.res.phase.len != n) return error.NoResults;
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
-    const region = engine.IndexRegion.init(info.cols, info.rows, if (e.res.context) |context| context.settings else .{});
-    const latest = try gpa.alloc(i32, n);
-    defer gpa.free(latest);
-    for (e.res.phase, latest, 0..) |ph, *value, i| value.* = if (region.contains(i)) ph else -1;
     // the convention: found from the acquisition's own orientations unless one is set (what the
     // file's angles mean is the acquisition's, and nothing else says it)
     // (resolved here, not installed: writing this file leaves the frame of the next export alone)
@@ -306,7 +302,7 @@ pub fn write(e: *Engine) ![]u8 {
     var unclear: ?[]const u8 = null;
     var why: [256]u8 = undefined;
     if (frame.isEngine()) {
-        if (e.identifyFrameUsing(null, latest, false)) |got| {
+        if (e.identifyFrameUsing(null, e.res.phase, false)) |got| {
             if (got.clear) {
                 frame = got.found.frame;
             } else {
@@ -382,7 +378,7 @@ pub fn write(e: *Engine) ![]u8 {
     defer gpa.free(err);
     var indexed: usize = 0;
     for (0..n) |i| {
-        const ph = latest[i];
+        const ph = e.res.phase[i];
         if (ph < 0 or ph >= e.phases.items.len) {
             @memset(euler[3 * i ..][0..3], 0);
             phase[i] = 0;
@@ -464,16 +460,10 @@ pub fn write(e: *Engine) ![]u8 {
         var said: [512]u8 = undefined;
         _ = try out.text(z, "Convention Source", std.fmt.bufPrint(&said, "Oxford's (CS1): the acquisition's orientations did not tell theirs clearly ({s})", .{reason}) catch "Oxford's (CS1)");
     }
-    const values = try gpa.alloc(f32, n);
-    defer gpa.free(values);
-    for ([_][]const u8{ "NCC", "NMI", "Z" }, [_][]f32{ e.res.ncc, e.res.nmi, e.res.z }) |name, scores| {
-        for (scores, values, 0..) |v, *target, i| target.* = if (region.contains(i)) v else 0;
-        _ = try out.dataset(z, name, .{ .dtype = W.Type.f32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(values) });
-    }
-    const sweep = try gpa.alloc(i32, n);
-    defer gpa.free(sweep);
-    for (e.res.sweep, sweep, 0..) |v, *target, i| target.* = if (region.contains(i)) v else -1;
-    _ = try out.dataset(z, "Sweep", .{ .dtype = W.Type.i32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(sweep) });
+    _ = try out.dataset(z, "NCC", .{ .dtype = W.Type.f32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(e.res.ncc) });
+    _ = try out.dataset(z, "NMI", .{ .dtype = W.Type.f32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(e.res.nmi) });
+    _ = try out.dataset(z, "Z", .{ .dtype = W.Type.f32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(e.res.z) });
+    _ = try out.dataset(z, "Sweep", .{ .dtype = W.Type.i32_, .dims = &cells, .bytes = std.mem.sliceAsBytes(e.res.sweep) });
     const pc = [_]f64{ e.geo.pc[0], e.geo.pc[1], e.geo.pc[2] };
     const three = [_]u64{3};
     _ = try out.dataset(z, "Pattern Centre", .{ .dtype = W.Type.f64_, .dims = &three, .bytes = std.mem.sliceAsBytes(&pc) });

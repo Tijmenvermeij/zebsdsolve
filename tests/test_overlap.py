@@ -467,10 +467,10 @@ class NativeDiscovery(unittest.TestCase):
         after=self.s.results()
         for key,value in before.items():
             np.testing.assert_array_equal(after[key].reshape((6,)+after[key].shape[2:])[1:],value.reshape((6,)+value.shape[2:])[1:])
-        # Only the latest indexing region (cell 0 under the new mask) is exported.
+        # The map holds one geometry and one set of phases, so every region on it is exported.
         latest=self.s.export_snapshot()['results']['phase']
         self.assertGreaterEqual(latest[0],0)
-        self.assertEqual(latest[1:],[-1]*5)
+        self.assertEqual(list(latest),after['phase'].reshape(-1).tolist())
 
     def test_seed_proof_partial_cancel_later_sweep_and_checkpoint(self):
         self.s.configure(roi_x=0,roi_y=0,roi_w=1,roi_h=1,sweeps=2,sweep_bandwidth=64,accept_z=1e9,batch=1)

@@ -196,6 +196,7 @@ pub fn restore(e: *engine.Engine, input: []const u8) !void {
         if (sweep.* < -1 or (sweep.* >= 0 and sweep.* >= e.set.sweeps)) return error.InvalidResultCheckpoint;
     }
     replacement.context = e.exportContext();
+    replacement.key = e.resultsKey();
     // A verified homogeneous checkpoint is the one safe route to restore proof
     // without reindexing. Mixed-context checkpoints remain rejected above.
     replacement.seed_context = replacement.context;

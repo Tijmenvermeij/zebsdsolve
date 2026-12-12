@@ -88,8 +88,7 @@ notes.
 - Oxford H5OINA files are written by upstream's native writer everywhere (GUI,
   batch, Python). They no longer carry candidates, selected snapshots or
   settings/geometry/provenance JSON under `/zebsdsolve`; the EMSphInx `.h5`
-  keeps those. The masters are listed as phases 1..N, cells outside the indexed
-  area are unindexed. Where the acquisition's own orientations do not tell
+  keeps those. The masters are listed as phases 1..N. Where the acquisition's own orientations do not tell
   their convention clearly, Oxford's CS1 is written if it is the best found or
   none could be found, and `/zebsdsolve/Convention Source` says which; if the
   best is another convention the export is refused, naming it. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
@@ -102,11 +101,27 @@ notes.
   the map relation and the scan rotation. `.ang`, `.ctf` and `.h5` exported
   from calibrated Oxford scans before this change should be exported again.
 
+- Upstream's rule that a map holds one geometry and one set of phases replaces
+  the fork's latest-region export: every export (`.h5oina`, `.ang`, `.ctf`,
+  EMSphInx and kikuchipy HDF5) writes what the map shows. The fork's key also
+  includes the scan signs, which place each cell's pattern centre.
 - Batch labels and automatic filenames follow the chosen indexing method.
 - The browser keeps separate EMSphInx and kikuchipy HDF5 options. Python uses
   `.h5` for EMSphInx and accepts `.h5ebsd` for kikuchipy.
 - Browser noise weighting is opt-in so the first filtered preview does not
   prepare a scan-wide average by default.
+
+### Changed
+
+- **The simulator's tests need nothing outside the repository.** Those that held the scattering factors, the energy model's bins and the sectors' sizes to ebsdsim's numbers are replaced by checks against what each rests on. The elastic scattering factors are Doyle and Turner's relativistic Hartree–Fock table, which Weickenmeier and Kohl fitted (Acta Cryst. A24 (1968) 390): fourteen atoms, He to U, to sin θ / λ = 2 Å⁻¹, within 3 % and 0.5 % on average. Each energy bin's depth is the free flight from an electron's last elastic event, β = 0.982 / λ_el with the screened Rutherford path the Monte Carlo used (1.8 % on average); electrons lose less in heavier crystals, at steeper tilts and from slower beams; and wider bins keep the network's electrons and depths. Every point group's sector holds an equivalent of every direction and is 1/|G| of the sphere. The scattering factor's comments gave its lengths in nm; they are Å.
+
+### Fixed
+
+- **A map holds one geometry and one set of phases.** Regions indexed one after another add up on the map, and the exports write all of it under the geometry and phases of the moment, so a region indexed under an earlier pattern centre was written as if under the later one, and a result's phase index could name another phase after the phases were cleared and added again. A region indexed under another geometry or other phases now replaces what the map held (the log says so); under the same, regions still add up. #21 (by [Tijmenvermeij](https://github.com/Tijmenvermeij)) found this and exported only the latest region instead, which left the map showing more than the exports wrote.
+- **kikuchipy reads a saved simulation.** A simulated master saved as `.npz` lacked each site's position (`fract`) and B in Å² (`b_iso_angstrom_sq`), which kikuchipy's reader rebuilds the crystal from, so it refused every such file; they are written now, as ebsdsim writes them. The file's `source` is the name of the CIF the crystal was read from, which kikuchipy names the phase after (it was "zebsdsolve", now in `engine` with the version), or null for a crystal set otherwise. `ze_sim_read_cif` takes that name after the text: `Solver.set_crystal` passes a CIF path's file name (not its folders), the app the file's or preset's, and `set_crystal`'s JSON may carry `"source"`. A master whose pattern is flat, with no reflections inside `sim_dmin_nm`, wrote its last relative change as `inf`, which no JSON reader accepts; it is null.
+- **A compound's energy bins come from the mean atomic number and weight of its atoms.** The energy model takes the crystal's mean Z and A, which its Monte Carlo corpus took over the atoms of each cell; they were divided by the number of sites listed as well, as ebsdsim divides them. Every crystal with more than one site listed was simulated as a much lighter one: GaN as Z̄ 9.5 for 19, corundum 5 for 10, alexandrite (six sites) 1.48 for 8.86. At 20 kV and 70° GaN's top bin holds 0.223 of the electrons for 0.119, its depth 7.9 nm for 9.2; alexandrite's 0.113 for 0.048, 15.1 nm for 18.3. The means are now Σ Z·occupancy·multiplicity over Σ occupancy·multiplicity, so two half-occupied sites on the same positions count as one atom. Crystals with one site (nickel, silicon, iron) are unchanged, as is every density; masters of compounds simulated before, and the Z̄ and Ā they record, carry the old bins.
+- **A simulated cubic master is read between simulated pixels along its sector's edges.** Every pixel of a master is read from its equivalent inside the point group's sector, between the four pixels around it, so the directions simulated are the sector's and a band around it. The band was two pixels against the sector's planes as tabulated, and the cubic groups' planes have normals of length √2, which left it 1.4 pixels on those edges: m-3m at half-width 101 lacked one of the four pixels for 296 of its pixels, and those were read from the other three. The band is now √(π²/2 + 2) ≈ 2.63 pixels against unit normals, the farthest one of the four pixels can lie from a direction on the Lambert square, for every group and half-width. A cubic crystal simulates 3.9 % more directions at half-width 250 and 2.0 % at 500, other groups 1.6 % or fewer.
+- **A simulated master of an oblique cell has every reflection down to `sim_dmin_nm`.** The reflections were counted in a box that reached along h only as far as (h00) stays above d_min (and k, l likewise), as ebsdsim counts them; in a hexagonal or monoclinic cell that left out reflections inside d_min, and some of a reflection's symmetry equivalents but not others. GaN at 0.05 nm lost 68 of 1520, (6 −3 0) among them while (3 3 0) was kept. The box now reaches a / d_min (b, c likewise), which holds them all. GaN's master moves by a correlation of 0.9986 (half-width 300), a monoclinic cell with β 120° by 0.9990; cubic, tetragonal and orthorhombic cells are unchanged, and a simulation takes about 5 % longer. The test that held the potential's tables to ebsdsim's numbers is replaced by two that need nothing outside: the reflections are those a far larger box finds, and every reflection's equivalents are reflections with the same |U|. Found in #30 (by [Tijmenvermeij](https://github.com/Tijmenvermeij)).
 
 ## 0.2.9 — 2026-12-02
 
