@@ -119,6 +119,11 @@ pub const Info = struct {
     /// (`turn_note`)
     scan_turn: i32 = 1,
     turn_note: []const u8 = "",
+    /// the scan's rotation as the file stores it (Oxford's Scanning Rotation Angle, radians),
+    /// and the specimen's orientation it states (Oxford's Specimen Orientation Euler, Bunge,
+    /// radians), neither applied; NaN: not stored
+    scan_rotation_rad: f64 = std.math.nan(f64),
+    specimen_euler: [3]f64 = @splat(std.math.nan(f64)),
     /// the sample's tilt axis away from the scan's x, where the file says so (Oxford's Tilt
     /// Axis), which the geometry does not take (it tilts the sample about x); NaN: not said
     tilt_axis_deg: f64 = std.math.nan(f64),
@@ -821,6 +826,11 @@ pub const Scan = struct {
                 // centres move as the engine's do); unturned, the other way along both (as #13,
                 // by Tijmenvermeij, found on Oxford's files); any other angle is not read.
                 const turn = num.get(h, header, "Scanning Rotation Angle");
+                info.scan_rotation_rad = turn;
+                if (try h.child(header, "Specimen Orientation Euler")) |a| {
+                    var eu: [3]f64 = undefined;
+                    if ((h.numbers(a, &eu) catch 0) == 3) info.specimen_euler = eu;
+                }
                 if (std.math.isFinite(turn)) {
                     const w = @mod(turn, 2 * std.math.pi);
                     if (@abs(w - std.math.pi) <= 1e-4) {

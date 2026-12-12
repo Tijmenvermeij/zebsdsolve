@@ -44,6 +44,11 @@ def _current_snapshot(s):
     return {**s, 'results': {k: v.reshape(-1).tolist() for k, v in r.items()},
             'candidates': {'phase_count': count, **{k: v.reshape(-1).tolist() for k, v in c.items()}}}
 
+def _frame_label(s):
+    """The snapshot's sample frame and where the map lies in it, or that the caller chose it."""
+    frame = s.get('frame')
+    return f"{frame['text']}; {frame['map']}" if frame else 'Caller-requested sample frame'
+
 def _provenance(f, s, **extra):
     g = f.create_group('zebsdsolve')
     _string(g, 'Producer', 'zebsdsolve')
@@ -120,7 +125,7 @@ def write_emsphinx(path, s):
         with h5py.File(temporary, 'w') as f:
             _string(f, 'Manufacturer', 'EMSphInx')  # Native reader's format discriminator.
             f.attrs['Producer'] = 'zebsdsolve'
-            _provenance(f, s, Frame='Same stored Bunge/raster conventions as ANG; MTEX setting 2',
+            _provenance(f, s, Frame=_frame_label(s),
                         Ranking='Scan 1 selected; later scans alternate phases ranked by ' + s['settings']['phase_by'])
             for rank, r in enumerate(_maps(s), 1):
                 ebsd = f.create_group(f'Scan {rank}/EBSD')

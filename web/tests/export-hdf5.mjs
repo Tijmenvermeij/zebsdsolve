@@ -12,6 +12,7 @@ const s = {
   results: { quaternions: [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0], euler: [.1, .2, .3, 0, 0, 0, .2, .4, .6, 0, 0, 0], phase: [0, -1, 1, -1], ncc: [.8, 0, .9, 0], nmi: [.5, 0, .7, 0], z: [12, 0, 15, 0], sweep: [0, -1, 1, -1] },
   candidates: { phase_count: 2, quaternions: Array.from({ length: 8 }, () => [1, 0, 0, 0]).flat(), euler: new Array(24).fill(0), ncc: [.8, .6, .4, 0, .7, 0, .9, 0], nmi: [.5, .3, .2, 0, .4, 0, .7, 0], z: [12, 9, 8, 0, 10, 0, 15, 0], sweep: [0, 0, 0, -1, 0, -1, 1, -1] },
   pattern_centres: Array.from({ length: n }, () => [.4, .5, .6]).flat(),
+  frame: { text: "X -x Y -y Z +z, passive, X||a Z||c*", map: "columns -Y, rows -X (MTEX setting 2)", mtex_setting: 2 },
 };
 function put(g, name, data, shape) { return g.create_dataset({ name, data, ...(shape ? { shape } : {}) }); }
 function read(bytes, check) {
@@ -53,7 +54,9 @@ read(await exportH5(candidatesOnly), (f) => {
 });
 read(bytes, (f) => {
   // the snapshot's own frame, as the .ang; no Oxford provenance
-  assert.equal(f.get("zebsdsolve/Frame").value, "ANG setting 2 compatible");
+  assert.equal(f.get("zebsdsolve/Frame").value, "X -x Y -y Z +z, passive, X||a Z||c*; columns -Y, rows -X (MTEX setting 2)");
   assert.equal(JSON.parse(f.get("zebsdsolve/ProvenanceJSON").value).oxford_frame, undefined);
 });
+const requested = structuredClone(s); requested.frame = null;
+read(await exportH5(requested), (f) => assert.equal(f.get("zebsdsolve/Frame").value, "Caller-requested sample frame"));
 console.log("HDF5 browser export checks passed: EMSphInx selected/alternative phases, unaccepted and missing scores, candidates without a selected phase, frame label.");
