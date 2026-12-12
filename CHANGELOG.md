@@ -36,9 +36,13 @@ notes.
 
 - Use Hybrid as a residual search with one candidate per phase. The residual method can follow Index or be selected separately.
 
-- Correct the Oxford detector Euler-to-ray conversion and effective-camera
-  writeback. Version calibration provenance and checkpoints; reindex and refit
-  geometry for pre-fix Oxford results and projects.
+- Overlap results, batch journals and Python diagnostics no longer record
+  `oxford_detector_attitude_version` or `geometry_frame`, and
+  `ze_oxford_detector_attitude_version` is gone: the fork's Oxford detector
+  calibration they described is removed (Oxford scans are read as upstream reads
+  them). Overlap results, exports, checkpoints and projects made from calibrated
+  Oxford scans before this change are in that calibration's turned frame: index
+  and export them again.
 
 - Add opt-in gain-aware orientation profiling at fixed geometry and a separate
   computational residual-NCC screen. Retain proposal poses and rejected events,

@@ -2716,7 +2716,7 @@ async function loadExample() {
 
 function projectJson() {
   const { text: _, ...frame } = st.ze.frame;
-  return JSON.stringify({ zebsdsolve: st.ze.version, scan: st.scanName, source_files: st.sourceFiles.map(file => ({ name: file.name, size: file.size, lastModified: file.lastModified })), geometry_convention: geometryConvention(st.scan), oxford_detector_attitude_version: st.ze.detectorAttitudeVersion, geometry: st.ze.geometry, settings: st.ze.settings, opening_hints: st.sourceOpenHints, frame, phases: st.ze.phases.map((p) => p.name) }, null, 2);
+  return JSON.stringify({ zebsdsolve: st.ze.version, scan: st.scanName, source_files: st.sourceFiles.map(file => ({ name: file.name, size: file.size, lastModified: file.lastModified })), geometry_convention: geometryConvention(st.scan), geometry: st.ze.geometry, settings: st.ze.settings, opening_hints: st.sourceOpenHints, frame, phases: st.ze.phases.map((p) => p.name) }, null, 2);
 }
 
 /** Keep independent browser directory memories for scans and master patterns. */
@@ -3422,7 +3422,7 @@ async function addBatchJob() {
     await st.ze.idle;
     if (files !== st.sourceFiles || st.busy || st.batchRunning || st.scanPicking) return;
     const spec = { sourceFiles: files, masterFiles: st.phaseFiles.filter((p) => p.on).map((p) => p.file), settings: st.ze.settings, geometry: st.ze.geometry,
-      openHints: st.sourceOpenHints, openGeometry: st.geoOpened, scanInfo: st.scan, phases: st.ze.phases, frame: st.ze.frame, version: st.ze.version, detectorAttitudeVersion: st.ze.detectorAttitudeVersion };
+      openHints: st.sourceOpenHints, openGeometry: st.geoOpened, scanInfo: st.scan, phases: st.ze.phases, frame: st.ze.frame, version: st.ze.version };
     spec.overlap = $("batch-overlap").checked ? overlapUI.readOptions(spec.settings) : null;
     const editing = batch.jobs.find(job => job.id === st.batchEditing);
     spec.directory = editing ? batch.directoryFor(editing) : await sourceFolders.find(files[0]).catch(() => null);

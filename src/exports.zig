@@ -139,12 +139,6 @@ export fn ze_scan_format(e: *Engine, buf: [*]u8, cap: usize) usize {
     return n;
 }
 
-/// Kept for the Overlap ABI until its callers are removed: no Oxford acquisition calibration remains.
-export fn ze_oxford_detector_attitude_version(e: *Engine) u32 {
-    _ = e;
-    return 0;
-}
-
 export fn ze_get_geometry(e: *Engine, out: *engine.Geometry) void {
     // (the geometry in use, also while a cell is indexed under another: ze_cell_under)
     out.* = e.geo_home orelse e.geo;

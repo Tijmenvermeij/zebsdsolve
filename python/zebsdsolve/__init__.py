@@ -980,8 +980,7 @@ class Solver:
                            proposal_ncc=ncc, proposal_nmi=nmi,
                            candidate_count=(phase >= 0).sum(axis=1).astype(np.uint32),
                            fitted_count=(amp > 1e-6).sum(axis=1).astype(np.uint32),
-                           geometry=self.geometry, settings=self.settings, phases=self.phases,
-                           oxford_detector_attitude_version=self.detector_attitude_version)
+                           geometry=self.geometry, settings=self.settings, phases=self.phases)
         for key in ("retained_order","proposed_count","active_count","stop_reason"):
             diagnostics[key] = np.array([getattr(m,key) for m in progress],np.uint32)
         for key in ("previous_sse","incremental_improvement"):
@@ -1066,12 +1065,6 @@ class Solver:
                 best_single_refinement="discovery_pose_and_nuisance_fit",
                 joint_singleton_seeds={"k1":"separate_coarse_and_polished_theta_tables","k_gt_1":"same_achieved_member_theta_in_both_seed_tables"})
         return diagnostics
-
-    @property
-    def detector_attitude_version(self):
-        """Oxford camera convention: 2 applied, 0 fallback, None unversioned runtime."""
-        query=getattr(self._lib,"ze_oxford_detector_attitude_version",None)
-        return int(query(self._e)) if query is not None else None
 
     @property
     def phase_generation(self):

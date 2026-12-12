@@ -638,7 +638,7 @@ try {
     require(bw.valueAsNumber===primaryBandwidth+4,'custom bandwidth was not retained');
     require(fitted.metadata.profile_version===3 && fitted.metadata.orientation_polish===true && fitted.metadata.noise_gate===1,'profile provenance not exported');
     require(fitted.metadata.refit_blur_gain_after_polish===false,'disabled endpoint refit must be frozen');
-    require(fitted.metadata.oxford_detector_attitude_version===0,'generic camera provenance not exported');
+    require(!('oxford_detector_attitude_version' in fitted.metadata),'retired camera provenance exported');
     require(fitted.metadata.residual_screen.enabled && Math.abs(fitted.metadata.min_residual_ncc-threshold)<1e-6,'computational screen not frozen');
     require(fitted.arrays.source_quaternions.stride===8,'native proposal poses missing');
     require(fitted.arrays.retained_order.values[0]===1,'screen did not preserve singleton');

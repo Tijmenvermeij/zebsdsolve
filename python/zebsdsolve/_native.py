@@ -250,7 +250,6 @@ _SIGS = {
 
 # Optional capability exports preserve loading older libraries.
 _OPTIONAL_SIGS = {
-    "ze_oxford_detector_attitude_version": ([P], U32),
 }
 
 

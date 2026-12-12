@@ -91,7 +91,7 @@ function snapshot(spec) {
     openGeometry: spec.openGeometry == null ? null : freeze(clone(spec.openGeometry)),
     openHints: freeze(openHints), scanInfo: freeze(clone(spec.scanInfo)),
     overlap: spec.overlap == null ? null : freeze(clone(spec.overlap)),
-    phases: freeze(clone(spec.phases || [])), version: clone(spec.version ?? null), detectorAttitudeVersion: spec.detectorAttitudeVersion ?? null,
+    phases: freeze(clone(spec.phases || [])), version: clone(spec.version ?? null),
     sources: freeze(sourceFiles.map(descriptor)), masters: freeze(masterFiles.map(descriptor)),
   };
 }
@@ -273,7 +273,6 @@ export class BatchQueue {
   _journalData(job, completing = false) {
     return { zebsdsolve: job.version, scan: job.sourceFiles[0].name,
       geometry_convention: geometryConvention(job.scanInfo),
-      oxford_detector_attitude_version: job.detectorAttitudeVersion,
       geometry: job.geometry, settings: job.settings, frame: job.frame, source_files: job.sources, master_files: job.masters,
       phases: job.phases, opening_hints: job.openHints, acquisition_geometry: job.openGeometry, scan_info: job.scanInfo,
       ...(job.overlap ? { overlap:job.overlap } : {}),

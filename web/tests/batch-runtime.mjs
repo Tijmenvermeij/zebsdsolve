@@ -54,7 +54,7 @@ function fixture({ engineOptions = {}, artifacts: makeArtifacts, overlap } = {})
   let queue;
   const createEngine = async () => {
     let done = 0;
-    const engine = { exportResultCheckpoint() { return new Uint8Array([1]); }, scan: { ...scan, ...engineOptions.scan }, deviceLost: null, detectorAttitudeVersion: engineOptions.detectorAttitudeVersion,
+    const engine = { exportResultCheckpoint() { return new Uint8Array([1]); }, scan: { ...scan, ...engineOptions.scan }, deviceLost: null,
       device: { destroy() { calls.push("destroy"); } },
       async closeScan() { calls.push("closeScan"); },
       configure(settings) { calls.push(["configure", settings]); },
@@ -457,14 +457,14 @@ for (const foreignContent of [false, true]) {
 }
 {
   const oxford = { format: "Oxford h5oina" };
-  const { queue, calls } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 0 } });
-  const input = spec(); Object.assign(input.scanInfo, oxford); input.detectorAttitudeVersion = 0; input.geometry.planeKind = 2;
+  const { queue, calls } = fixture({ engineOptions: { scan: oxford } });
+  const input = spec(); Object.assign(input.scanInfo, oxford); input.geometry.planeKind = 2;
   input.openHints.oxford_patterns = "unprocessed";
   // (the native writer writes each cell's pattern centre from the plane: no warning to carry)
   const job = queue.add(input); assert.equal(job.warnings.length, 0); assert.ok(Object.isFrozen(job.warnings)); input.geometry.planeKind = 0;
   await queue.run(); assertLeaf(job, ".h5oina"); assert.equal(journal(job).warnings.length, 0);
   assert.equal(journal(job).geometry_convention, "generic-v1");
-  assert.equal(journal(job).oxford_detector_attitude_version, 0);
+  assert.ok(!("oxford_detector_attitude_version" in journal(job)));
   assert.equal(calls.find(x => x[0] === "open")[2].hints.oxford_patterns, "unprocessed");
   assert.equal(journal(job).opening_hints.oxford_patterns, "unprocessed");
 }
