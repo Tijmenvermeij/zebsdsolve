@@ -412,13 +412,14 @@ class StoredOrientations(unittest.TestCase):
         stored = exported("stored", scan_rotation=0.0, pcs=half)
         self.assertAlmostEqual(drift(stored), drift(half), delta=1e-3 * abs(drift(half)))
 
-    def test_oxford_turns_keep_cs1_and_tie_the_ang(self):
+    def test_oxford_turns_keep_cs1_and_name_the_map(self):
         """An Oxford acquisition scanned unturned and turned half round: the same convention
         found (CS1 is the detector's, not the raster's), its pattern centres moving the other
-        way, the .h5oina's phases 1..N and the frame set before it unchanged after; the .ang
-        with none set in the frame tied to the map (MTEX setting 2 for both turns: phi1 half a
-        turn apart, X/Y the same), the .ctf in CS1 as AZtec writes it; and Oxford's convention
-        written where the acquisition's orientations do not tell theirs."""
+        way, the .h5oina's phases 1..N and the frame set before it unchanged after; the .ang in
+        the convention in use, its "# MAP" line the MTEX setting that reads that frame for the
+        scan's turn (engine's: 2 turned half round, 1 unturned; CS1: 4 and 3), changing nothing
+        written; the .ctf in CS1 while the convention is the engine's, as AZtec writes it; and
+        Oxford's convention written where the acquisition's orientations do not tell theirs."""
         def ang(path):
             lines = path.read_text().splitlines()
             head = [l for l in lines if l.startswith("#")]
@@ -429,6 +430,8 @@ class StoredOrientations(unittest.TestCase):
             start = lines.index(next(l for l in lines if l.startswith("Phase\tX\tY")))
             return lines[1], np.loadtxt(lines[start + 1:], delimiter="\t", ndmin=2)
 
+        engine_frame = "X +x Y +y Z +z, passive, X||a Z||c*"
+        cs1_frame = "X +y Y -x Z +z, passive, X||a* Z||c"
         runs = {}
         for label, turn in (("half", np.pi), ("none", 0.0)):
             src = self.write("oxford", f"turn-{label}", scan_rotation=turn)
@@ -440,7 +443,7 @@ class StoredOrientations(unittest.TestCase):
                 s.set_geometry(**self.geometry)
                 s.index()
                 base = Path(self.tmp.name) / f"turn-{label}"
-                # no convention set: the .ang tied to the map, the .ctf in CS1
+                # the engine's convention: the .ang in it, the Oxford .ctf in CS1
                 s.export(base.with_suffix(".ang"))
                 s.export(base.with_suffix(".ctf"))
                 before = s.frame
@@ -448,24 +451,21 @@ class StoredOrientations(unittest.TestCase):
                 self.assertEqual(s.frame, before)
                 found = s.identify_frame()
                 ph = s.results()["phase"].reshape(-1)
-                # an identification installs its convention, but not for the .ang or the
-                # Oxford .ctf: their defaults stay
-                self.assertTrue(found["installed"] and not s.frame["explicit"])
+                # an identification installs its convention: the .ang and .ctf are written in it
+                self.assertTrue(found["installed"])
                 self.assertEqual(s.frame["axes"], [2, -1, 3])
                 s.export(base.with_name(base.name + "-identified.ang"))
                 s.export(base.with_name(base.name + "-identified.ctf"))
-                # a convention set is written as it is, the engine's own included
-                s.frame = PLANTED["oxford"]
-                self.assertTrue(s.frame["explicit"])
+                # one set is written as it is (a frame saved with the former "explicit" flag
+                # is taken, the flag ignored)
+                s.frame = {**PLANTED["oxford"], "explicit": False}
                 s.export(base.with_name(base.name + "-set.ang"))
-                s.frame = {"axes": [1, 2, 3], "active": False, "crystal": "x_a_z_cstar"}
-                s.export(base.with_name(base.name + "-engine.ang"))
             finally:
                 s.close()
-            self.assertEqual(base.with_name(base.name + "-identified.ang").read_text(), base.with_suffix(".ang").read_text())
+            self.assertEqual(base.with_name(base.name + "-identified.ang").read_text(), base.with_name(base.name + "-set.ang").read_text())
             self.assertEqual(base.with_name(base.name + "-identified.ctf").read_text(), base.with_suffix(".ctf").read_text())
-            for suffix, frame, where in (("-set", "X +y Y -x Z +z, passive, X||a* Z||c", "columns -X, rows +Y (MTEX setting 4)" if turn else "columns +X, rows -Y (MTEX setting 3)"),
-                                         ("-engine", "X +x Y +y Z +z, passive, X||a Z||c*", "columns -Y, rows -X (MTEX setting 2)" if turn else "columns +Y, rows +X (MTEX setting 1)")):
+            for suffix, frame, where in (("", engine_frame, "columns -Y, rows -X (MTEX setting 2)" if turn else "columns +Y, rows +X (MTEX setting 1)"),
+                                         ("-identified", cs1_frame, "columns -X, rows +Y (MTEX setting 4)" if turn else "columns +X, rows -Y (MTEX setting 3)")):
                 head = ang(base.with_name(base.name + suffix + ".ang"))[0]
                 self.assertIn(f"# FRAME: {frame}", head)
                 self.assertIn(f"# MAP: {where}", head)
@@ -476,7 +476,7 @@ class StoredOrientations(unittest.TestCase):
                 pcx = d["Pattern Center X"][:].reshape(self.rows, self.cols).astype(np.float64)
                 np.testing.assert_array_equal(d["Phase"][:], np.where(ph >= 0, ph + 1, 0))
                 self.assertEqual(sorted(h["1/EBSD/Header/Phases"].keys()), ["1", "2"])
-                self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", h["zebsdsolve/Convention"][()].decode())
+                self.assertIn(cs1_frame, h["zebsdsolve/Convention"][()].decode())
                 self.assertNotIn("Convention Source", h["zebsdsolve"])
                 euler_h5 = d["Euler"][:].astype(np.float64)
             runs[label] = {"ang": ang(base.with_suffix(".ang")), "ctf": ctf(base.with_suffix(".ctf")),
@@ -485,22 +485,19 @@ class StoredOrientations(unittest.TestCase):
         # the pattern centres move the other way unturned
         self.assertGreater(abs(half["drift"]), 1e-5)
         self.assertAlmostEqual(none["drift"], -half["drift"], delta=1e-3 * abs(half["drift"]))
-        # .ang: the map line the same, setting 2; the frame turned half round for the unturned scan
-        for run, frame in ((half, "X +x Y +y Z +z"), (none, "X -x Y -y Z +z")):
-            head = run["ang"][0]
-            self.assertIn("# MAP: columns -Y, rows -X (MTEX setting 2)", head)
-            self.assertTrue(any(l.startswith(f"# FRAME: {frame}, passive, X||a Z||c*") for l in head), head)
+        # .ang: the same frame and the same angles for both turns (the annotation alone differs),
+        # X/Y as acquired
         a, b = half["ang"][1], none["ang"][1]
         np.testing.assert_array_equal(a[:, 3:5], b[:, 3:5])
-        ok = (half["phase"] >= 0) & (half["phase"] == none["phase"]) & (a[:, 1] > 0.2) & (a[:, 1] < np.pi - 0.2)
-        dphi1 = np.angle(np.exp(1j * (b[ok, 0] - a[ok, 0] - np.pi)))
-        dphi2 = np.angle(np.exp(1j * (b[ok, 2] - a[ok, 2])))
+        ok = (half["phase"] >= 0) & (half["phase"] == none["phase"])
         self.assertGreater(ok.sum(), 50)
-        self.assertGreater(np.mean((np.abs(dphi1) < np.radians(1)) & (np.abs(dphi2) < np.radians(1))), 0.8)
+        ga, gb = from_bunge(a[ok, :3]), from_bunge(b[ok, :3])
+        apart = np.arccos(np.clip((np.einsum("nij,nij->n", ga, gb) - 1) / 2, -1, 1))
+        self.assertGreater(np.mean(apart < np.radians(1)), 0.8)
         # .ctf: CS1 for both, X/Y as acquired, the relation and the scan's rotation said
         for run, where, turn in ((half, "columns -X, rows +Y (MTEX setting 4)", "180.0"), (none, "columns +X, rows -Y (MTEX setting 3)", "0.0")):
             prj, rows = run["ctf"]
-            self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c (Oxford CS1)", prj)
+            self.assertIn(f"{cs1_frame} (Oxford CS1)", prj)
             self.assertIn(f"map {where}", prj)
             self.assertIn(f"scan rotation {turn} deg", prj)
             np.testing.assert_allclose(rows[:, 1], np.tile(np.arange(self.cols), self.rows), atol=1e-4)
@@ -534,7 +531,6 @@ class StoredOrientations(unittest.TestCase):
                     s.configure(**roi)
                 s.index()
                 s.export(out)
-                self.assertFalse(s.frame["explicit"])
             finally:
                 s.close()
             with h5py.File(out, "r") as h:

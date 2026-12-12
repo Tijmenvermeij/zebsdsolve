@@ -213,8 +213,7 @@
             </details>
             <h4>Export</h4>
             <div class="row">
-              <select id="frame-pick" title="The reference frame convention orientations are written in. Default: the .ang and .h5 tied to the map (MTEX setting 2), an Oxford .ctf in Oxford's CS1, an .h5oina in the convention its scan's orientations were found in. Engine: kikuchipy's (x on the surface toward the detector, z out of it, the masters' crystal axes). File's: the one the scan file's stored orientations were found in after indexing. The misorientation left between those and these results is shown, never applied. File › View conventions draws them.">
-                <option value="default">frame: default</option>
+              <select id="frame-pick" title="The reference frame convention orientations are written in: the engine's own (kikuchipy's: x on the surface toward the detector, z out of it, the masters' crystal axes), or the one the scan file's stored orientations were found in after indexing. The misorientation left between those and these results is shown, never applied. File › View conventions draws them.">
                 <option value="engine">frame: engine (kikuchipy)</option>
                 <option value="file" disabled>frame: file's</option>
               </select>

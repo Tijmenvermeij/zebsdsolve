@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { BatchQueue, outputStem, defaultOutputStem, savedFrame } from "../app/js/batch.js";
+import { BatchQueue, outputStem, defaultOutputStem } from "../app/js/batch.js";
 
 const missing = () => Object.assign(new Error("missing"), { name: "NotFoundError" });
 const mismatch = () => Object.assign(new Error("wrong kind"), { name: "TypeMismatchError" });
@@ -474,12 +474,5 @@ for (const foreignContent of [false, true]) {
   const job = queue.add(input); await queue.run();
   assert.equal(job.status, "failed"); assert.match(job.error, /Scan format changed/);
   assert.equal(counts.index, 0); assert.ok(!calls.some(call => Array.isArray(call) && call[0] === "geometry"));
-}
-{
-  // saved frames: as saved, but an older save of the engine's own (no explicit flag) is none set
-  const engine = { axes: [1, 2, 3], active: false, crystal: "x_a_z_cstar" }, cs1 = { axes: [2, -1, 3], active: false, crystal: "x_astar_z_c" };
-  assert.equal(savedFrame(null), null); assert.equal(savedFrame(engine), null);
-  assert.equal(savedFrame({ ...engine, explicit: true }).explicit, true); assert.deepEqual(savedFrame(cs1), cs1);
-  assert.equal(savedFrame({ ...cs1, explicit: false }).explicit, false);
 }
 console.log("Batch runtime: per-job destinations, five- and six-file outputs, frozen replay, concurrency, skip, cancellation and guarded retries passed.");

@@ -5,13 +5,10 @@
 The browser's `.h5` button and Python `solver.export("results.h5")` write:
 
 - `Scan 1/EBSD`: the selected result, in raster order with the phase metadata
-  of the ANG. Its orientations are in the frame the `.ang` takes when no
-  convention is set explicitly (an identified one does not count): the engine's,
-  turned half round about the surface normal for a scan whose signs are
-  (+1, +1), so that native MTEX default imports (`setting 2`) read it for either
-  scan turn. A convention set explicitly is written as it is. `zebsdsolve/Frame` names the
+  of the ANG. Its orientations are in the convention the `.ang` is written in
+  (the engine's, or one identified or set). `zebsdsolve/Frame` names that
   frame and where the map lies in it (columns and rows as the frame's axes and
-  the MTEX setting, or that none holds for a mirrored raster). Euler angles are
+  the MTEX setting that reads them, or that none holds for a mirrored raster). Euler angles are
   radians; map steps are micrometres; lattice lengths are angstroms and lattice
   angles are degrees.
 - Further scan groups: alternate-phase candidates ranked per pixel by
