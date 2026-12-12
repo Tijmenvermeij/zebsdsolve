@@ -80,6 +80,8 @@ notes.
   calibrated Oxford H5OINA and EMSphInx HDF5 exports remain available in Batch.
 - Oxford H5OINA exports report the new hit rate and success flags, and retain
   the acquisition pattern centres outside the indexed area.
+- Oxford H5OINA exports list only the master phases (IDs 1..N), so MTEX no
+  longer loads unindexed pixels as an unused acquisition phase.
 
 - Batch labels and automatic filenames follow the chosen indexing method.
 - The browser keeps separate EMSphInx and kikuchipy HDF5 options. Python uses

@@ -183,28 +183,23 @@ function lattice(pg) {
   return [...Array.from(dims.value, (v) => v * ds), ...Array.from(angles.value, (v) => v * as)];
 }
 function sameLattice(a, b) { return a && b?.length === 6 && a.every((v, i) => Number.isFinite(v) && Math.abs(v - b[i]) <= 1e-4 + 1e-5 * Math.abs(b[i])); }
+// Header/Phases holds the master phases alone, written as 1..N in master order, so a
+// reader that pairs listed phases with Phase values by position cannot give unindexed
+// cells (Phase 0) an acquisition phase. An explicit phase_id_map instead keeps those
+// acquisition phases, each verified against its master.
 function phaseMapping(pg, s, frame) {
+  if (!frame.phase_id_map) return { map: s.phases.map((_, i) => i + 1), pending: s.phases.map((p, i) => [i + 1, p]) };
+  if (frame.phase_id_map.length !== s.phases.length) throw new Error("Oxford phase_id_map length must equal the number of master phases.");
   const ids = pg.keys().filter((id) => /^\d+$/.test(id) && Number(id) > 0).map(Number);
-  if (frame.phase_id_map && frame.phase_id_map.length !== s.phases.length) throw new Error("Oxford phase_id_map length must equal the number of master phases.");
-  const used = new Set(ids), pending = [], map = s.phases.map((p, i) => {
-    const matches = (id, explicit) => {
-      const source = pg.get(String(id)); if (!source) return false;
-      const sg = number(source, "Space Group"), laue = number(source, "Laue Group");
-      return ((sg > 0 && sg === p.space_group) || (explicit && sg === 0 && laue === p.laue)) && sameLattice(lattice(source), p.lattice);
-    };
-    if (frame.phase_id_map) {
-      const id = frame.phase_id_map[i];
-      if (!ids.includes(id) || !matches(id, true)) throw new Error(`Oxford source phase ${id} does not match master ${p.name} (space/Laue group, lattice and units).`);
-      return id;
-    }
-    const matching = ids.filter((id) => matches(id, false));
-    if (matching.length > 1) throw new Error(`Ambiguous Oxford phase for ${p.name}; supply an explicit phase_id_map.`);
-    if (matching.length === 1) return matching[0];
-    let id = Math.max(0, ...used) + 1;
-    used.add(id); pending.push([id, p]); return id;
+  const map = s.phases.map((p, i) => {
+    const id = frame.phase_id_map[i], source = pg.get(String(id));
+    const sg = source && number(source, "Space Group"), laue = source && number(source, "Laue Group");
+    if (!ids.includes(id) || !(((sg > 0 && sg === p.space_group) || (sg === 0 && laue === p.laue)) && sameLattice(lattice(source), p.lattice)))
+      throw new Error(`Oxford source phase ${id} does not match master ${p.name} (space/Laue group, lattice and units).`);
+    return id;
   });
   if (new Set(map).size !== map.length) throw new Error("Multiple master phases map to one Oxford phase; provide distinct phase_id_map entries.");
-  return { map, pending };
+  return { map, pending: [] };
 }
 function copyDataset(g, name, d) {
   const result = g.create_dataset({ name, data: d.value, shape: d.shape, dtype: d.dtype });
@@ -250,7 +245,7 @@ export async function exportOxfordFromPath(s, sourcePath, frameValue) {
   const source = new h.File(sourcePath, "r");
   try {
     return await fileBytes(null, (f, h) => {
-      const omitted = copyOxfordMetadata(source, f, h);
+      const omitted = copyOxfordMetadata(source, f, h, frame.phase_id_map || []);
       put(group(f, "zebsdsolve"), "OmittedSignalPaths", JSON.stringify(omitted));
       put(group(f, "zebsdsolve"), "RawSignalData", "EBSD patterns and EDS spectra omitted; metadata and stored maps retained");
       writeOxford(f, h, s, frame, n);
@@ -283,7 +278,8 @@ function writeOxford(f, h, s, frame, n) {
       if (!Number.isFinite(xs[i]) || !Number.isFinite(ys[i]) || Math.abs(xs[i] - ex) > Math.max(1e-5, sx * 1e-3) || Math.abs(ys[i] - ey) > Math.max(1e-5, sy * 1e-3))
         throw new Error("Oxford source pixels do not match the native row-major scan order.");
     }
-    const pg = hd.get("Phases"); if (!(pg instanceof h.Group)) throw new Error("Oxford source phase metadata is missing.");
+    let pg = hd.get("Phases");
+    if (!(pg instanceof h.Group)) { if (frame.phase_id_map) throw new Error("Oxford source phase metadata is missing."); pg = hd.create_group("Phases"); }
     const { map, pending } = phaseMapping(pg, s, frame);
     const phaseValues = phase.value, eulerValues = euler.value;
     const maxID = phaseValues instanceof Uint8Array ? 255 : phaseValues instanceof Int8Array ? 127 : phaseValues instanceof Uint16Array ? 65535 : phaseValues instanceof Int16Array ? 32767 : phaseValues instanceof Int32Array ? 2147483647 : 4294967295;

@@ -64,7 +64,10 @@ All map rows are replaced from solver results. Pixels without a computed
 solver solution have phase 0 and empty orientations; no original acquisition
 solutions are used as fallback. Original indexing and Data Processing maps
 are omitted, including aliases, rather than archived as additional solutions.
-New master phases receive new phase IDs. Updated pixels get the fitted pattern
+`Header/Phases` lists the master phases alone, as IDs 1..N in master order;
+the acquisition's phases are not kept, even when one matches a master, so a
+reader that pairs listed phases with phase values by position cannot assign
+an acquisition phase to unindexed (phase 0) pixels. Updated pixels get the fitted pattern
 centres; old indexing-specific band counts/MAD are cleared rather than reused
 as solver quality measurements. Solver NCC/NMI are stored under `zebsdsolve`.
 
@@ -123,8 +126,10 @@ calibrated Oxford acquisition it must equal the inherited basis (either
 quaternion sign); it cannot redefine CS1 or bypass unsupported-calibration
 checks. Arbitrary verified overrides remain available for legacy/manual
 input contexts. Optional
-`phase_id_map` maps master phases to verified existing Oxford phase IDs;
-ambiguous phase metadata requires this explicit mapping.
+`phase_id_map` instead maps master phases to existing Oxford phase IDs; each
+must match its master's space or Laue group and lattice. Only those
+acquisition phases are kept. MATLAB MTEX pairs listed phases with the
+phase IDs present by position, so IDs other than 1..N can be misread there.
 
 Missing frames, unsupported calibration and incompatible pixel layouts fail
 before an output is delivered. The original source is never overwritten.

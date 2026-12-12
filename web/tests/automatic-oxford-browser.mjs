@@ -68,6 +68,7 @@ try {
       require(close(saved,expected,1e-6),'Oxford Euler serialization changed orientation');
       const phaseMap = output.get('zebsdsolve/PhaseIDMap').value;
       require(data.get('Phase').value[cell]===phaseMap[0],'Oxford phase mapping differs from native selected phase');
+      require(header.get('Phases').keys().sort().join()===Array.from(phaseMap,String).sort().join(),'Oxford Header/Phases must list the master phases alone');
       const flags = data.get('Error').value;
       require(flags[cell] === 1 && flags[previous] === 0 && flags[0] === 0, 'Oxford success status does not match the ROI');
       require(Math.abs(header.get('Hit Rate').value[0] - 100 / flags.length) < 1e-8, 'Oxford hit rate is stale');
