@@ -253,6 +253,17 @@ class StoredOrientations(unittest.TestCase):
         """An .h5oina made from the Oxford acquisition: the acquisition copied but for its
         patterns and spectra, the indexing the engine's, its angles in the convention found."""
         src = self.write("oxford")
+        # the acquisition numbers its phases otherwise: first a phase no master is (AZtec's
+        # Ti-Hex, not to be listed), then Ni and GaN as 2 and 3
+        with h5py.File(src, "r+") as f:
+            del f["1/EBSD/Header/Phases"]
+            for pid, (name, sg, laue) in enumerate([("Ti-Hex", 0, 9), ("Ni", 225, 11), ("GaN", 186, 9)], 1):
+                g = f.create_group(f"1/EBSD/Header/Phases/{pid}")
+                g["Phase Name"] = [name]
+                g["Space Group"] = np.array([sg], np.int32)
+                g["Laue Group"] = np.array([laue], np.int32)
+            ph = f["1/EBSD/Data/Phase"][:]
+            f["1/EBSD/Data/Phase"][...] = np.where(ph > 0, ph + 1, 0)
         out = Path(self.tmp.name) / "results.h5oina"
         s = Solver()
         try:
@@ -302,9 +313,13 @@ class StoredOrientations(unittest.TestCase):
             got_det = h["Detector Orientation Euler"][0].astype(np.float64)
             self.assertLess(np.abs(np.angle(np.exp(1j * (got_det - [0, np.pi / 2, 0])))).max(), 1e-5, got_det)
             self.assertEqual(h["Detector Orientation Euler"].attrs["Unit"], "rad")
+            # the masters alone, 1 to N, written fresh (none of the acquisition's kept)
             self.assertEqual(sorted(h["Phases"].keys()), ["1", "2"])
-            self.assertEqual(h["Phases/2/Phase Name"][0], b"GaN")
+            for pid in ("1", "2"):
+                self.assertEqual(h[f"Phases/{pid}/Reference"][0], b"zebsdsolve master pattern")
+            self.assertEqual(int(h["Phases/2/Space Group"][0]), 186)
             z = f["zebsdsolve"]
+            self.assertIn("Header/Phases", z["Left Out"][()].decode())
             self.assertEqual(z["NCC"].shape, (len(ph),))
             self.assertIn("Processed Patterns", z["Left Out"][()].decode())
             self.assertIn("Spectrum", z["Left Out"][()].decode())

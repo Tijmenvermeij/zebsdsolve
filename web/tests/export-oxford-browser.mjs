@@ -19,7 +19,8 @@ try {
     const f = new h.File('/fixture.h5oina','w'), root = f.create_group('1'), eb = root.create_group('EBSD'), hd = eb.create_group('Header'), d = eb.create_group('Data');
     for (const [key,v] of [['X Cells',1],['Y Cells',1],['Pattern Width',10],['Pattern Height',8]]) put(hd,key,new Uint32Array([v]));
     for (const key of ['X Step','Y Step']) put(hd,key,new Float64Array([1])).create_attribute('Unit','um');
-    const pg = hd.create_group('Phases').create_group('1');
+    const phases = hd.create_group('Phases'), pg = phases.create_group('1'), ti = phases.create_group('2');
+    put(ti,'Phase Name',['Ti-Hex']); put(ti,'Space Group',new Uint32Array([0])); put(ti,'Laue Group',new Uint32Array([9]));
     put(pg,'Space Group',new Uint32Array([229])); put(pg,'Laue Group',new Uint32Array([11]));
     put(pg,'Lattice Dimensions',new Float64Array([3,3,3]),[1,3]).create_attribute('Unit','angstrom');
     put(pg,'Lattice Angles',new Float64Array(3).fill(Math.PI/2),[1,3]).create_attribute('Unit','rad');
@@ -29,12 +30,12 @@ try {
     put(d,'Processed Static Background',new Uint8Array(80).fill(17),[8,10]); f.close();
     const source = new File([h.FS.readFile('/fixture.h5oina')],'fixture.h5oina'); h.FS.unlink('/fixture.h5oina');
     source.arrayBuffer = () => { throw new Error('Whole-source arrayBuffer is forbidden'); };
-    const snapshot = {schema_version:1,version:'browser-worker-test',scan:{rows:1,cols:1,pat_w:10,pat_h:8,format:'h5_oxford'},geometry:{step_x_um:1,step_y_um:1},settings:{phase_by:'nmi'},phases:[{name:'Fe',space_group:229,laue:11,lattice:[3,3,3,90,90,90]}],results:{euler:[.1,.2,.3],quaternions:[1,0,0,0],phase:[0],ncc:[.8],nmi:[.7],z:[8],sweep:[0]},pattern_centres:[.4,.5,.6]};
+    const snapshot = {schema_version:1,version:'browser-worker-test',scan:{rows:1,cols:1,pat_w:10,pat_h:8,format:'h5_oxford'},geometry:{step_x_um:1,step_y_um:1},settings:{phase_by:'nmi'},phases:[{name:'Fe',space_group:229,laue:11,lattice:[3,3,3,90,90,90]}],results:{euler:[.1,.2,.3],quaternions:[1,0,0,0],phase:[0],ncc:[.8],nmi:[.7],z:[8],sweep:[0]},candidates:{phase_count:1,euler:[.1,.2,.3],quaternions:[1,0,0,0],ncc:[.8],nmi:[.7],z:[8],sweep:[0]},pattern_centres:[.4,.5,.6]};
     const result = await exportOxford(snapshot, source, {engine_to_cs1:[1,0,0,0],provenance:'serialization fixture'});
     h.FS.writeFile('/result.h5oina',result); const output = new h.File('/result.h5oina','r');
-    const checked = {bytes:result.length,euler:output.get('1/EBSD/Data/Euler').value[0],patterns:!!output.get('1/EBSD/Data/Processed Patterns'),background:output.get('1/EBSD/Data/Processed Static Background').value[0]}; output.close();h.FS.unlink('/result.h5oina');return checked;
+    const checked = {bytes:result.length,euler:output.get('1/EBSD/Data/Euler').value[0],phase:output.get('1/EBSD/Data/Phase').value[0],phases:output.get('1/EBSD/Header/Phases').keys().sort(),reference:output.get('1/EBSD/Header/Phases/1/Reference').value[0],patterns:!!output.get('1/EBSD/Data/Processed Patterns'),background:output.get('1/EBSD/Data/Processed Static Background').value[0]}; output.close();h.FS.unlink('/result.h5oina');return checked;
   `);
-  assert.equal(production.euler, .1); assert.equal(production.patterns, false); assert.equal(production.background, 17);
+  assert.equal(production.euler, .1); assert.equal(production.phase, 1); assert.deepEqual(production.phases, ['1']); assert.equal(production.reference, 'zebsdsolve master pattern'); assert.equal(production.patterns, false); assert.equal(production.background, 17);
   console.log(`Production Oxford worker passed: ${JSON.stringify(production)}`);
   if (acquisition) {
     const { root: documentRoot } = await send("DOM.getDocument", {}, sessionId);
@@ -64,7 +65,7 @@ try {
             for (const [key,a] of Object.entries(g.attrs)) {const b=target.attrs[key];require(b && JSON.stringify(a.dtype)===JSON.stringify(b.dtype) && JSON.stringify(a.shape)===JSON.stringify(b.shape) && same(a.value,b.value),path+'@'+key);attributes++;}
             for(const name of g.keys()) {
               const p=(path==='/'?'':path)+'/'+name, d=g.get(name);
-              if(excluded.has(name)) {require(!output.get(p),p+' omitted');omitted++;continue;}
+              if(excluded.has(name) || /\\/EBSD\\/Header\\/Phases$/.test(path)) {require(!output.get(p),p+' omitted');omitted++;continue;}
               if(d instanceof h.Group) visit(d,p);
               else if(d instanceof h.Dataset) {const b=output.get(p);require(b && JSON.stringify(d.dtype)===JSON.stringify(b.dtype) && JSON.stringify(d.shape)===JSON.stringify(b.shape) && same(d.value,b.value),p);for(const [key,a] of Object.entries(d.attrs)){const c=b.attrs[key];require(c && JSON.stringify(a.dtype)===JSON.stringify(c.dtype) && JSON.stringify(a.shape)===JSON.stringify(c.shape) && same(a.value,c.value),p+'@'+key);attributes++;}datasets++;}
             }

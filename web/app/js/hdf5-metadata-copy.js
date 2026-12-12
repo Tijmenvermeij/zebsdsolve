@@ -43,7 +43,9 @@ function attributes(source, target, h) {
     target.create_attribute(name, attr.value, attr.shape, dtype);
   }
 }
-export function copyOxfordMetadata(source, destination, h) {
+// The acquisition's Header/Phases/<id> groups are left out, except the ids in keepPhases:
+// the export writes the master phases in their place.
+export function copyOxfordMetadata(source, destination, h, keepPhases = []) {
   // Structural discovery must never dereference a symbolic/external ancestor.
   // Ordinary metadata links are handled separately by the inventory below.
   function localHardObject(g, relativePath) {
@@ -146,6 +148,12 @@ export function copyOxfordMetadata(source, destination, h) {
     for (const edge of edges.get(id)?.values() || []) if (edge.kind === "hard") omitTree(edge.id);
   }
   omitTree(resolve(processing));
+  const keep = new Set(keepPhases.map(String));
+  for (const [name, edge] of edges.get(resolve(`/${scan}/EBSD/Header/Phases`))?.entries() || []) {
+    if (keep.has(name)) continue;
+    omittedPaths.add(edge.path);
+    if (edge.kind === "hard") omitTree(edge.id);
+  }
   for (const link of links) if (link.path === processing || link.path.startsWith(`${processing}/`)) omittedPaths.add(link.path);
   // A named pattern soft link must also exclude its underlying hard-linked object.
   for (const link of links) if (omittedPaths.has(link.path) && link.id && objects.get(link.id) instanceof h.Dataset && !protectedIDs.has(link.id)) omitted.add(link.id);

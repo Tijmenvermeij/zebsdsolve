@@ -328,7 +328,10 @@ class Exports(unittest.TestCase):
             self.assertEqual(f.get('Unknown/Soft link',getlink=True).path,'/Unknown/Values')
             self.assertEqual(f.get('Unknown/External link',getlink=True).filename,'other.h5')
             self.assertLess(target.stat().st_size,self.baseline.stat().st_size+100000)
-            self.assertIn('2',f['1/EBSD/Header/Phases'])
+            # The masters alone, 1..N; the exactly matching acquisition phase is not reused.
+            self.assertEqual(set(f['1/EBSD/Header/Phases']),{'1','2'})
+            self.assertTrue(f['1/EBSD/Header/Phases/1/Reference'].asstr()[()].startswith('zebsdsolve master pattern'))
+            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[1,2])
             for key in ['Euler','Phase','Mean Angular Deviation','Bands']:
                 empty = f['1/EBSD/Data/'+key][()][~valid]
                 self.assertTrue(np.isnan(empty).all() if key == 'Mean Angular Deviation' else np.all(empty == 0))
@@ -390,19 +393,44 @@ class Exports(unittest.TestCase):
             self.s.export(self.baseline,reference=self.baseline,engine_to_cs1=[1,0,0,0],frame_provenance='test')
         self.assertEqual(self.original_hash,hashlib.sha256(self.baseline.read_bytes()).hexdigest())
 
-    def test_sparse_original_phase_ids_are_preserved(self):
+    def test_acquisition_phases_are_replaced_by_masters(self):
         import shutil
         source=self.out/'sparse.h5oina';target=self.out/'sparse-output.h5oina'
         shutil.copyfile(self.baseline,source)
         with h5py.File(source,'r+') as f:
+            phases=f['1/EBSD/Header/Phases']
             f.move('1/EBSD/Header/Phases/1','1/EBSD/Header/Phases/7')
             f['1/EBSD/Data/Phase'][...]=7
+            # AZtec's Ti-Hex: no master matches it (space group 0)
+            ti=phases.create_group('3'); ti.create_dataset('Phase Name',data='Ti-Hex')
+            ti.create_dataset('Space Group',data=[0]); ti.create_dataset('Laue Group',data=[9])
+            ti.create_dataset('Lattice Dimensions',data=[[2.954,2.954,4.729]]).attrs['Unit']='angstrom'
+            ti.create_dataset('Lattice Angles',data=[np.deg2rad([90,90,120])]).attrs['Unit']='rad'
+            gan=self.snapshot['phases'][1]; g=phases.create_group('9')
+            g.create_dataset('Space Group',data=[gan['space_group']]); g.create_dataset('Laue Group',data=[gan['laue']])
+            g.create_dataset('Lattice Dimensions',data=[gan['lattice'][:3]]).attrs['Unit']='angstrom'
+            g.create_dataset('Lattice Angles',data=[np.deg2rad(gan['lattice'][3:])]).attrs['Unit']='rad'
+        valid=np.asarray(self.snapshot['results']['phase'])>=0
         self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame')
         with h5py.File(target) as f:
-            self.assertIn('7',f['1/EBSD/Header/Phases'])
-            self.assertIn('8',f['1/EBSD/Header/Phases'])
-            valid=np.asarray(self.snapshot['results']['phase'])>=0
-            self.assertTrue(np.all(f['1/EBSD/Data/Phase'][()][~valid]==0))
+            self.assertEqual(set(f['1/EBSD/Header/Phases']),{'1','2'})
+            for pid,phase in enumerate(self.snapshot['phases'],1):
+                self.assertEqual(f[f'1/EBSD/Header/Phases/{pid}/Phase Name'].asstr()[()],phase['name'])
+            values=f['1/EBSD/Data/Phase'][()]
+            self.assertTrue(np.all(values[~valid]==0))
+            np.testing.assert_array_equal(values[valid],np.asarray(self.snapshot['results']['phase'])[valid]+1)
+            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[1,2])
+        # An explicit map keeps the named acquisition phases, and only those.
+        self.s.export(target,reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame',phase_id_map=[7,9])
+        with h5py.File(target) as f:
+            self.assertEqual(set(f['1/EBSD/Header/Phases']),{'7','9'})
+            self.assertNotIn('Reference',f['1/EBSD/Header/Phases/7'])
+            values=f['1/EBSD/Data/Phase'][()]
+            self.assertTrue(np.all(values[~valid]==0))
+            np.testing.assert_array_equal(values[valid],np.asarray([7,9])[np.asarray(self.snapshot['results']['phase'])[valid]])
+            np.testing.assert_array_equal(f['zebsdsolve/PhaseIDMap'][()],[7,9])
+        with self.assertRaises(ValueError):
+            self.s.export(self.out/'bad-map.h5oina',reference=source,engine_to_cs1=[1,0,0,0],frame_provenance='Controlled identity frame',phase_id_map=[7,3])
 
     def test_metadata_reference_rejected_without_output(self):
         import shutil

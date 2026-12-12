@@ -72,6 +72,12 @@ const pg = hd.create_group("Phases"), fe = pg.create_group("1");
 put(fe, "Space Group", new Uint32Array([229])); put(fe, "Laue Group", new Uint32Array([11])); put(fe, "Phase Name", ["Fe"]);
 put(fe, "Lattice Dimensions", new Float64Array([3, 3, 3]), [1, 3]).create_attribute("Unit", "angstrom");
 put(fe, "Lattice Angles", new Float64Array([Math.PI / 2, Math.PI / 2, Math.PI / 2]), [1, 3]).create_attribute("Unit", "rad");
+// An acquisition phase no master matches (AZtec's Ti-Hex, space group 0) and one that matches Ni exactly.
+for (const [id, name, sg, laue, abc, angles] of [["3", "Ti-Hex", 0, 9, [2.954, 2.954, 4.729], [90, 90, 120]], ["4", "Ni", 225, 11, [3.5, 3.5, 3.5], [90, 90, 90]]]) {
+  const g = pg.create_group(id); put(g, "Phase Name", [name]); put(g, "Space Group", new Uint32Array([sg])); put(g, "Laue Group", new Uint32Array([laue]));
+  put(g, "Lattice Dimensions", new Float64Array(abc), [1, 3]).create_attribute("Unit", "angstrom");
+  put(g, "Lattice Angles", Float64Array.from(angles, (v) => v * Math.PI / 180), [1, 3]).create_attribute("Unit", "rad");
+}
 put(d, "Euler", new Float64Array(n * 3).fill(.8), [n, 3]).create_attribute("Unit", "rad");
 put(d, "Phase", new Uint8Array(n).fill(1)); put(d, "Mean Angular Deviation", new Float32Array(n).fill(.2)); put(d, "Bands", new Uint8Array(n).fill(7));
 put(d, "X", new Float64Array([0, 1, 0, 1])).create_attribute("Unit", "um"); put(d, "Y", new Float64Array([0, 0, 2, 2])).create_attribute("Unit", "um");
@@ -108,8 +114,13 @@ const sourceBytes = h.FS.readFile("/source.h5oina").slice(); h.FS.unlink("/sourc
 const ox = await exportOxford(s, source, frame);
 read(ox, (f) => {
   assert.deepEqual(Array.from(f.get("1/EBSD/Data/Phase").value), [1, 0, 2, 0]);
+  // Header/Phases is the masters alone, 1..N: no acquisition phase kept or reused.
+  assert.deepEqual(f.get("1/EBSD/Header/Phases").keys().sort(), ["1", "2"]);
+  assert.deepEqual(f.get("1/EBSD/Header/Phases/1/Reference").value, ["zebsdsolve master pattern"]);
+  assert.deepEqual(f.get("1/EBSD/Header/Phases/1/Phase Name").value, ["Fe"]);
   assert.equal(f.get("1/EBSD/Header/Phases/2/Space Group").value[0], 225);
   assert.deepEqual(f.get("1/EBSD/Header/Phases/2/Reference").value, ["zebsdsolve master pattern"]);
+  assert.deepEqual(Array.from(f.get("zebsdsolve/PhaseIDMap").value), [1, 2]);
   assert.equal(f.get("zebsdsolve/OriginalIndexing"), null);
   assert.equal(f.get("1/EBSD/Data/Euler").value[9], 0);
   assert.equal(f.get("1/EBSD/Data/Phase").value[3], 0);
@@ -157,6 +168,14 @@ read(await exportOxford(missingMetrics, source, frame), (f) => {
 });
 assert.deepEqual(new Uint8Array(await source.arrayBuffer()), sourceBytes);
 await assert.rejects(() => exportOxford(s, source, { ...frame, phase_id_map: [1, 1] }), /unique/);
+read(await exportOxford(s, source, { ...frame, phase_id_map: [1, 4] }), (f) => {
+  assert.deepEqual(Array.from(f.get("1/EBSD/Data/Phase").value), [1, 0, 4, 0]);
+  assert.deepEqual(f.get("1/EBSD/Header/Phases").keys().sort(), ["1", "4"]);
+  assert.equal(f.get("1/EBSD/Header/Phases/1/Reference"), null);
+  assert.deepEqual(f.get("1/EBSD/Header/Phases/4/Phase Name").value, ["Ni"]);
+  assert.deepEqual(Array.from(f.get("zebsdsolve/PhaseIDMap").value), [1, 4]);
+});
+await assert.rejects(() => exportOxford(s, source, { ...frame, phase_id_map: [1, 3] }), /does not match/);
 await assert.rejects(() => exportOxford({ ...s, phases: [s.phases[1]] }, source, { ...frame, phase_id_map: [1] }), /does not match/);
 await assert.rejects(() => exportOxford({ ...s, geometry: { ...s.geometry, step_x_um: 9 } }, source, frame), /steps differ/);
 h.FS.writeFile("/processing.h5oina", sourceBytes);
@@ -234,4 +253,4 @@ for (const plane_kind of [1, 2]) {
   });
 }
 h.FS.unlink("/external.h5");
-console.log("HDF5 browser export checks passed: EMS selected/alternative phases, Oxford phase append, current solutions/metadata attributes/links, ROI, pattern centres, pattern omission and aliases, static background, 64-bit/fixed-string types, processing omission, frame/phase/memory/reference/structural-link guards.");
+console.log("HDF5 browser export checks passed: EMS selected/alternative phases, Oxford master-only phases and explicit phase_id_map, current solutions/metadata attributes/links, ROI, pattern centres, pattern omission and aliases, static background, 64-bit/fixed-string types, processing omission, frame/phase/memory/reference/structural-link guards.");

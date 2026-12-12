@@ -381,24 +381,21 @@ def write_oxford(path, reference, s, engine_to_cs1, frame_provenance, phase_id_m
         if 'zebsdsolve' in f:
             raise ValueError('Use the original acquisition as baseline, not a prior zebsdsolve export')
         name = _oxford_group(f, s)
-        phases = f[name+'/Header/Phases']
-        ids = sorted(int(k) for k in phases.keys())
-        mapping, additions = [], []
-        next_id = max(ids, default=0)+1
-        if phase_id_map is not None and len(phase_id_map) != len(s['phases']):
-            raise ValueError('phase_id_map length differs from indexed phases')
-        for i, phase in enumerate(s['phases']):
-            matches = [pid for pid in ids if _matches(phases[str(pid)], phase)]
-            if phase_id_map is not None:
-                pid = int(phase_id_map[i])
+        # Header/Phases holds the masters alone, ids 1..N in master order, so a reader that
+        # pairs listed phases with Phase values by position cannot give unindexed cells
+        # (Phase 0) an acquisition phase. An explicit phase_id_map keeps those acquisition
+        # phases instead, each verified against its master.
+        if phase_id_map is None:
+            mapping = list(range(1, len(s['phases'])+1))
+            additions = list(zip(mapping, s['phases']))
+        else:
+            if len(phase_id_map) != len(s['phases']):
+                raise ValueError('phase_id_map length differs from indexed phases')
+            phases = f.get(name+'/Header/Phases')
+            ids = sorted(int(k) for k in phases.keys() if k.isdigit()) if phases is not None else []
+            mapping, additions = [int(pid) for pid in phase_id_map], []
+            for pid, phase in zip(mapping, s['phases']):
                 if pid not in ids or not _matches(phases[str(pid)], phase, allow_laue=True): raise ValueError('Explicit Oxford phase mapping conflicts with crystal metadata')
-            elif len(matches) == 1:
-                pid = matches[0]
-            elif len(matches) > 1:
-                raise ValueError('Ambiguous Oxford phases; supply phase_id_map')
-            else:
-                pid = next_id; next_id += 1; additions.append((pid, phase))
-            mapping.append(pid)
         if len(set(mapping)) != len(mapping):
             raise ValueError('Each indexed phase must map to a distinct Oxford phase')
         dtype = f[name+'/Data/Phase'].dtype
@@ -432,7 +429,10 @@ def write_oxford(path, reference, s, engine_to_cs1, frame_provenance, phase_id_m
                 original = root.require_group('OriginalCalibration')
                 f.copy(dataset, original, name=key)
                 dataset[...] = values.reshape(dataset.shape)
-            data = f[name+'/Data']; phases = f[name+'/Header/Phases']
+            data = f[name+'/Data']; phases = header.require_group('Phases')
+            kept = set() if phase_id_map is None else {str(pid) for pid in mapping}
+            for key in list(phases.keys()):
+                if key not in kept: del phases[key]
             for pid, phase in additions:
                 g = phases.create_group(str(pid))
                 _string(g, 'Phase Name', phase['name'])
