@@ -448,8 +448,27 @@ class StoredOrientations(unittest.TestCase):
                 self.assertEqual(s.frame, before)
                 found = s.identify_frame()
                 ph = s.results()["phase"].reshape(-1)
+                # an identification installs its convention, but not for the .ang or the
+                # Oxford .ctf: their defaults stay
+                self.assertTrue(found["installed"] and not s.frame["explicit"])
+                self.assertEqual(s.frame["axes"], [2, -1, 3])
+                s.export(base.with_name(base.name + "-identified.ang"))
+                s.export(base.with_name(base.name + "-identified.ctf"))
+                # a convention set is written as it is, the engine's own included
+                s.frame = PLANTED["oxford"]
+                self.assertTrue(s.frame["explicit"])
+                s.export(base.with_name(base.name + "-set.ang"))
+                s.frame = {"axes": [1, 2, 3], "active": False, "crystal": "x_a_z_cstar"}
+                s.export(base.with_name(base.name + "-engine.ang"))
             finally:
                 s.close()
+            self.assertEqual(base.with_name(base.name + "-identified.ang").read_text(), base.with_suffix(".ang").read_text())
+            self.assertEqual(base.with_name(base.name + "-identified.ctf").read_text(), base.with_suffix(".ctf").read_text())
+            for suffix, frame, where in (("-set", "X +y Y -x Z +z, passive, X||a* Z||c", "columns -X, rows +Y (MTEX setting 4)" if turn else "columns +X, rows -Y (MTEX setting 3)"),
+                                         ("-engine", "X +x Y +y Z +z, passive, X||a Z||c*", "columns -Y, rows -X (MTEX setting 2)" if turn else "columns +Y, rows +X (MTEX setting 1)")):
+                head = ang(base.with_name(base.name + suffix + ".ang"))[0]
+                self.assertIn(f"# FRAME: {frame}", head)
+                self.assertIn(f"# MAP: {where}", head)
             f = found["frame"]
             self.assertEqual((f["axes"], f["active"], f["crystal"]), ([2, -1, 3], False, "x_astar_z_c"), f"{label}: {f['text']}")
             with h5py.File(base.with_suffix(".h5oina"), "r") as h:
@@ -490,26 +509,49 @@ class StoredOrientations(unittest.TestCase):
             got = rows[:, 5:8]
             idx = run["phase"] >= 0
             self.assertLess(np.abs(from_bunge(np.radians(got[idx])) - from_bunge(run["h5oina"][idx])).max(), 1e-3)
-        # where the acquisition's orientations do not tell their convention: Oxford's, said so
-        src = self.write("oxford", "scrambled", scan_rotation=np.pi)
-        with h5py.File(src, "r+") as f:
+        # where the acquisition's orientations do not tell their convention clearly: Oxford's,
+        # and said so, when the best is Oxford's or none could be told; refused when the best
+        # is another (here Oxford's turned half round, as a wrongly turned raster would give)
+        def noisy(name, frame, degrees):
+            src = self.write("oxford", name, scan_rotation=np.pi)
             rng = np.random.default_rng(5)
-            f["1/EBSD/Data/Euler"][...] = rng.uniform(0, [2 * np.pi, np.pi, 2 * np.pi], (self.rows * self.cols, 3)).astype(np.float32)
-        out = Path(self.tmp.name) / "scrambled.h5oina"
-        s = Solver()
-        try:
-            s.open(src)
-            s.add_phase(NI)
-            s.add_phase(GAN)
-            s.set_geometry(**self.geometry)
-            s.index()
-            s.export(out)
-            self.assertEqual(s.frame["axes"], [1, 2, 3])
-        finally:
-            s.close()
-        with h5py.File(out, "r") as h:
-            self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", h["zebsdsolve/Convention"][()].decode())
-            self.assertIn("Oxford's (CS1)", h["zebsdsolve/Convention Source"][()].decode())
+            g = from_bunge(written(self.q, self.phase, frame))
+            axes = rng.normal(size=(len(g), 3))
+            axes *= np.radians(degrees) / np.linalg.norm(axes, axis=1, keepdims=True)
+            noisy = np.stack([g[i] @ rotation(axes[i]) for i in range(len(g))])
+            with h5py.File(src, "r+") as f:
+                f["1/EBSD/Data/Euler"][...] = bunge(noisy).astype(np.float32)
+            return src
+
+        def oxford_export(src, out, **roi):
+            s = Solver()
+            try:
+                s.open(src)
+                s.add_phase(NI)
+                s.add_phase(GAN)
+                s.set_geometry(**self.geometry)
+                if roi:
+                    s.configure(**roi)
+                s.index()
+                s.export(out)
+                self.assertFalse(s.frame["explicit"])
+            finally:
+                s.close()
+            with h5py.File(out, "r") as h:
+                return h["zebsdsolve/Convention"][()].decode(), h["zebsdsolve/Convention Source"][()].decode()
+
+        cs1 = {"axes": [2, -1, 3], "active": False, "crystal": "x_astar_z_c"}
+        conv, said = oxford_export(noisy("unclear-cs1", cs1, 9.0), Path(self.tmp.name) / "unclear-cs1.h5oina")
+        self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", conv)
+        self.assertIn("Oxford's (CS1)", said)
+        self.assertIn("found X +y Y -x Z +z", said)
+        conv, said = oxford_export(self.write("oxford", "few", scan_rotation=np.pi), Path(self.tmp.name) / "few.h5oina", roi_x=2, roi_y=2, roi_w=3, roi_h=2)
+        self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", conv)
+        self.assertIn("TooFewCommonCells", said)
+        turned = {"axes": [-2, 1, 3], "active": False, "crystal": "x_astar_z_c"}
+        with self.assertRaisesRegex(Exception, r"the best, X -y Y \+x Z \+z, passive, X\|\|a\* Z\|\|c, is not Oxford's"):
+            oxford_export(noisy("unclear-turned", turned, 9.0), Path(self.tmp.name) / "unclear-turned.h5oina")
+        self.assertFalse((Path(self.tmp.name) / "unclear-turned.h5oina").exists())
 
     def test_bruker(self):
         self.check("bruker")

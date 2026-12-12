@@ -1369,7 +1369,11 @@ class Solver:
         detector, 2 y the tilt axis, 3 z out of the surface, negative reversed), `active`,
         `crystal` (x_a_z_cstar, the masters' own; x_astar_z_c; y_b_z_cstar; y_bstar_z_c) and
         `text`, a line naming it. The engine's own (kikuchipy's) until identified
-        (`identify_frame`) or set; a new scan resets it."""
+        (`identify_frame`) or set; a new scan resets it. `explicit` says it was set: the .ang,
+        the EMSphInx .h5 and an Oxford .ctf write a set convention as it is (the engine's own
+        included), else their defaults (the .ang and .h5 tied to the map, MTEX setting 2 for
+        either scan turn; an Oxford .ctf in CS1), whatever an identification found. Set a dict
+        (`explicit` defaults to true) or None for none set."""
         buf = ctypes.create_string_buffer(1024)
         n = self._lib.ze_frame(self._e, buf, 1024)
         return json.loads(buf.raw[:n].decode())

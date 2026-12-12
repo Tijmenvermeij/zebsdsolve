@@ -1,5 +1,13 @@
 import { isOxfordH5, geometryConvention } from "./oxford-export-policy.js";
 import { BatchDownloads } from "./batch-downloads.js";
+
+/** A saved frame as the engine takes it back: as saved, or none set where a project or job from
+ *  before the `explicit` flag saved the engine's own (then the default whatever was set). */
+export function savedFrame(f) {
+  if (!f) return null;
+  const engine = f.axes?.join() === "1,2,3" && !f.active && f.crystal === "x_a_z_cstar";
+  return f.explicit === undefined && engine ? null : f;
+}
 // Batch indexing owns its engine and GPU device. It never borrows the interactive engine.
 const HINTS = ["map_rows", "map_cols", "pattern_height", "pattern_width"];
 const SCAN_FIELDS = ["rows", "cols", "patH", "patW", "dtype", "format"];
@@ -345,7 +353,7 @@ export class BatchQueue {
     for (const key of SCAN_FIELDS) if (job.scanInfo[key] !== actual?.[key]) throw new Error(`Scan ${key} changed: expected ${job.scanInfo[key]}, got ${actual?.[key]}.`);
     engine.configure(clone(job.settings));
     engine.setGeometry(clone(job.geometry));
-    if (job.frame) engine.frame = clone(job.frame);
+    if (savedFrame(job.frame)) engine.frame = clone(job.frame);
     await engine.clearPhases();
     for (const file of job.masterFiles) { this._checkStop(); await engine.addPhase(file); }
     this._checkDevice(); this._checkStop();

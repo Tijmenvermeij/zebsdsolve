@@ -5,7 +5,7 @@ import { GEOMETRY, buildFields, groupOf } from "./fields.js";
 import { drawGray, drawSigned, drawHeat, fit, svg, download, quantiles, ticks } from "./draw.js";
 import { createVotes } from "./votes.js";
 import { exportH5 } from "./hdf5-export.js";
-import { BatchQueue, batchMethodLabel, defaultOutputStem } from "./batch.js";
+import { BatchQueue, batchMethodLabel, defaultOutputStem, savedFrame } from "./batch.js";
 import { createBatchLiveMap } from "./batch-live.js";
 import { batchArtifacts } from "./batch-artifacts.js";
 import { isOxfordH5, geometryConvention, acceptsGeometryConvention } from "./oxford-export-policy.js";
@@ -2389,7 +2389,7 @@ async function takeFiles(files) {
     }
     if (project.geometry) { beforeFit(); st.ze.setGeometry(project.geometry); geometryChanged(); }
     if (project.frame) {
-      try { st.ze.frame = project.frame; } catch (e) { log(`project frame: ${e.message || e}`, true); }
+      try { st.ze.frame = savedFrame(project.frame); } catch (e) { log(`project frame: ${e.message || e}`, true); }
       showFrame();
     }
     const taken = [project.settings && "settings", project.geometry && "geometry", project.frame && "frame"].filter(Boolean).join(" and ");
@@ -2762,16 +2762,16 @@ async function identifyFrame() {
 function showFrame() {
   const f = st.ze.frame, found = st.frameFound;
   const pick = $("frame-pick");
-  pick.options[1].disabled = !found;
-  pick.value = isEngineFrame(f) ? "engine" : "file";
-  const rows = [["frame", f.text, "wide"]];
+  pick.querySelector('option[value="file"]').disabled = !found;
+  pick.value = !f.explicit ? "default" : isEngineFrame(f) ? "engine" : "file";
+  const rows = [["frame", f.explicit ? f.text : "default", "wide"]];
   if (found) {
     rows.push(["vs file", `median ${found.median_deg.toFixed(2)}° · ${Math.round(100 * found.within)} % ≤ 2° · next ${found.runner_up_deg.toFixed(1)}°`, "wide"]);
     const m = found.misorientation, d = (180 / Math.PI) * Math.hypot(...m);
     const axis = d > 0 ? m.map((v) => (v / Math.hypot(...m)).toFixed(2)).join(", ") : "";
     rows.push(["misorientation", `${d.toFixed(2)}°${axis ? ` about (${axis})` : ""} · rows ${degOf(found.misorientation_rows).toFixed(2)}° · cols ${degOf(found.misorientation_cols).toFixed(2)}°`, "wide"]);
   }
-  if (!isEngineFrame(f) && found && !sameFrame(f, found.frame)) rows.push(["", "set, not the file's", "wide"]);
+  if (f.explicit && !isEngineFrame(f) && found && !sameFrame(f, found.frame)) rows.push(["", "set, not the file's", "wide"]);
   showKv($("frame-readout"), rows);
   conventions?.refresh();
 }
@@ -3053,7 +3053,8 @@ function updateWiring() {
   $("bg-map").addEventListener("change", showBg);
   $("frame-pick").addEventListener("change", (e) => {
     if (st.busy || st.batchRunning) return;
-    st.ze.frame = e.target.value === "file" && st.frameFound ? st.frameFound.frame : null;
+    const v = e.target.value;
+    st.ze.frame = v === "file" && st.frameFound ? st.frameFound.frame : v === "engine" ? { axes: [1, 2, 3], active: false, crystal: "x_a_z_cstar" } : null;
     showFrame();
   });
   wireBatch();
@@ -3454,7 +3455,7 @@ async function loadBatchJob(job) {
       st.settings = st.ze.settings; fields.show(st.settings); showGeometry();
       showResolution(); showStage(); showSweeps(); showAngle(); showRoi();
       if (!await rebuildPhases()) return;
-      if (job.frame) st.ze.frame = job.frame;
+      if (job.frame) st.ze.frame = savedFrame(job.frame);
       st.batchEditing = job.status === "queued" && !job.folderName ? job.id : null;
       $("batch-overlap").checked = !!job.overlap;
       if (job.overlap) overlapUI.restoreOptions(job.overlap);

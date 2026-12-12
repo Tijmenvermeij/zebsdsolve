@@ -440,12 +440,17 @@ try {
   const fr = await evaluate(`
     const ze = window.ze;
     const readout0 = document.getElementById("frame-readout").textContent;
-    const fileOff = document.getElementById("frame-pick").options[1].disabled;
+    const fileOff = document.getElementById("frame-pick").querySelector('option[value="file"]').disabled;
+    const pick0 = document.getElementById("frame-pick").value;
     const ref = new Float32Array(await (await fetch("./presets/nickel/reference_quaternions.f32")).arrayBuffer());
     const euler = [], zeros = [];
     for (let i = 0; i < ref.length / 4; i++) { euler.push(...ze.reduced(0, ref.subarray(4 * i, 4 * i + 4)).euler); zeros.push(0); }
     const kik = await ze.identifyFrame(euler, zeros);
+    // the convention found is installed, but the .ang keeps its default: tied to the map
+    const tied = new TextDecoder().decode(ze.exportText("ang")).split("\\n").filter((l) => /^# (FRAME|MAP):/.test(l));
+    const installed = { axes: ze.frame.axes, explicit: ze.frame.explicit };
     ze.frame = { axes: [2, -1, 3], active: true, crystal: "x_a_z_cstar" };
+    const explicit = ze.frame.explicit;
     const text = new TextDecoder().decode(ze.exportText("ang"));
     const line = text.split("\\n").find((l) => l.startsWith("# FRAME:"));
     const rows = text.split("\\n").filter((l) => l && !l.startsWith("#")).map((l) => l.trim().split(/\\s+/).map(Number));
@@ -457,10 +462,12 @@ try {
     // an .h5oina is made only from an Oxford acquisition: not from this one
     let h5oina = "";
     try { await ze.exportH5oina(); } catch (e) { h5oina = String(e.message || e); }
-    return { readout0, fileOff, kik: { axes: kik.frame.axes, median: kik.median_deg, mis: Math.hypot(...kik.misorientation) * 180 / Math.PI }, line, back: { axes: back.frame.axes, active: back.frame.active, mis: Math.hypot(...back.misorientation), median: back.median_deg }, after: ze.frame.text,
+    return { readout0, pick0, tied, installed, explicit, explicitEngine: ze.frame.explicit, fileOff, kik: { axes: kik.frame.axes, median: kik.median_deg, mis: Math.hypot(...kik.misorientation) * 180 / Math.PI }, line, back: { axes: back.frame.axes, active: back.frame.active, mis: Math.hypot(...back.misorientation), median: back.median_deg }, after: ze.frame.text,
       h5oina, h5oinaOff: document.getElementById("btn-h5oina").disabled };`);
   check("the exports' frame is named, found from orientations, and written into the .ang",
-    /^frameX \+x Y \+y Z \+z, passive, X\|\|a Z\|\|c\*$/.test(fr.readout0) && fr.fileOff && fr.kik.axes.join() === "1,2,3" && fr.kik.median < 0.6 && fr.kik.mis < 0.3
+    fr.readout0 === "framedefault" && fr.pick0 === "default" && fr.fileOff
+    && fr.tied.join("|") === "# FRAME: X +x Y +y Z +z, passive, X||a Z||c*|# MAP: columns -Y, rows -X (MTEX setting 2)"
+    && fr.installed.axes.join() === "1,2,3" && fr.installed.explicit === false && fr.explicit === true && fr.explicitEngine === true && fr.kik.axes.join() === "1,2,3" && fr.kik.median < 0.6 && fr.kik.mis < 0.3
     && fr.line === "# FRAME: X +y Y -x Z +z, active, X||a Z||c*"
     && fr.back.axes.join() === "2,-1,3" && fr.back.active && fr.back.mis < 1e-4 && fr.back.median < 0.01 && fr.after === "X +x Y +y Z +z, passive, X||a Z||c*"
     && /NotAnOxfordAcquisition/.test(fr.h5oina) && fr.h5oinaOff, JSON.stringify(fr));
