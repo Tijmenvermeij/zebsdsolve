@@ -189,6 +189,7 @@ pub fn restore(e: *engine.Engine, input: []const u8) !void {
         if (sweep.* < -1 or (sweep.* >= 0 and sweep.* >= e.set.sweeps)) return error.InvalidResultCheckpoint;
     }
     replacement.context = e.exportContext();
+    replacement.key = e.resultsKey();
     e.res.free(e.gpa);
     e.res = replacement;
 }

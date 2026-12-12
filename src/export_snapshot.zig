@@ -34,15 +34,6 @@ const Sections = struct {
     }
 };
 
-/// `data` with the cells outside the indexed region set to `outside`.
-fn inRegion(gpa: std.mem.Allocator, data: anytype, region: engine.IndexRegion, n: usize, outside: @TypeOf(data[0])) ![]@TypeOf(data[0]) {
-    const out = try gpa.dupe(@TypeOf(data[0]), data);
-    for (out, 0..) |*v, i| if (!region.contains(i % n)) {
-        v.* = outside;
-    };
-    return out;
-}
-
 fn quat(q: anytype, framed: ?convention.Frame, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
     const raw: rot.Quat = .{ q[0], q[1], q[2], q[3] };
     // (the engine's own frame: the stored quaternions exactly)
@@ -60,7 +51,6 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const context = e.res.context orelse return error.NoIndexedResults;
     if (context.phase_generation != e.phase_generation) return error.PhasesChangedReindexScan;
     const geometry = context.geometry;
-    const region = engine.IndexRegion.init(info.cols, info.rows, context.settings);
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
     const tied: ?convention.Frame = if (requested != null) null else if (e.convention_explicit) e.convention else convention.Frame.mapTied(context.scan_signs) orelse convention.Frame{};
@@ -133,7 +123,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
         const eulers = try e.gpa.alloc(f64, 3 * n);
         defer e.gpa.free(eulers);
         for (0..n) |i| {
-            const indexed = region.contains(i) and e.res.phase[i] >= 0;
+            const indexed = e.res.phase[i] >= 0;
             const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], tied, transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
             qs[4 * i ..][0..4].* = if (indexed) q else @splat(0);
             eulers[3 * i ..][0..3].* = if (indexed) rot.toBunge(q) else @splat(0);
@@ -144,8 +134,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
         try sections.add(w, f64, eulers);
     }
     inline for (.{ "phase", "ncc", "nmi", "z", "sweep" }) |field| {
-        const data = try inRegion(e.gpa, @field(e.res, field), region, n, if (comptime std.mem.eql(u8, field, "phase") or std.mem.eql(u8, field, "sweep")) -1 else 0);
-        defer e.gpa.free(data);
+        const data = @field(e.res, field);
         try w.print(",\"{s}\":", .{field});
         try sections.add(w, @TypeOf(data[0]), data);
     }
@@ -159,7 +148,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
         const scores = try e.gpa.alloc(f32, 3 * m);
         defer e.gpa.free(scores);
         for (e.res.candidate_sweep, 0..) |sw, i| {
-            const kept = sw >= 0 and region.contains(i % n);
+            const kept = sw >= 0;
             const c = e.res.candidates[i];
             const q = if (kept) quat(c.q, tied, transform, crystal[i / n]) else rot.quat_identity;
             qs[4 * i ..][0..4].* = if (kept) q else @splat(0);
@@ -174,10 +163,8 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
             try w.print(",\"{s}\":", .{field});
             try sections.add(w, f32, scores[k * m ..][0..m]);
         }
-        const sweep = try inRegion(e.gpa, e.res.candidate_sweep, region, n, -1);
-        defer e.gpa.free(sweep);
         try w.writeAll(",\"sweep\":");
-        try sections.add(w, i32, sweep);
+        try sections.add(w, i32, e.res.candidate_sweep);
     }
     try w.writeAll("}}");
     // u64 length of the JSON, the JSON, zeros to a multiple of 8 bytes, the binary part

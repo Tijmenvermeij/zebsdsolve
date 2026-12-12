@@ -46,7 +46,7 @@ try {
       const cell = 284 * raw.scan.cols + 165;
       require(cell === 83377, 'Expected P6 reference pixel');
       require(ze.results().phase[previous] === 0, 'First ROI must remain on the map');
-      require(raw.results.phase[previous] === -1, 'First ROI must stay out of the export');
+      require(raw.results.phase[previous] === 0, 'First ROI must be exported with the map');
       require(raw.results.phase[cell] === 0, 'Reference point must be indexed by the Ti master');
       // Oxford's convention, set (one indexed cell cannot identify it)
       ze.frame = {axes:[2,-1,3],active:false,crystal:'x_astar_z_c'};
@@ -61,8 +61,8 @@ try {
       require(data.get('Phase').value[cell]===1,'Phase numbered 1..N');
       require(header.get('Phases').keys().sort().join()==='1','Oxford Header/Phases must list the master phases alone');
       const flags = data.get('Error').value;
-      require(flags[cell] === 1 && flags[previous] === 0 && flags[0] === 0, 'Oxford success status does not match the ROI');
-      require(Math.abs(header.get('Hit Rate').value[0] - 100 / flags.length) < 1e-6, 'Oxford hit rate is stale');
+      require(flags[cell] === 1 && flags[previous] === 1 && flags[0] === 0, 'Oxford success status does not match the map');
+      require(Math.abs(header.get('Hit Rate').value[0] - 200 / flags.length) < 1e-6, 'Oxford hit rate is stale');
       for (const name of ['Processed Patterns','Unprocessed Patterns','Raw Patterns']) require(!data.get(name),'Diffraction patterns must be omitted');
       const backup = z.get('OriginalCalibration');
       require(backup?.get('Detector Orientation Euler') && backup?.get('Tilt Angle'),'Original calibration backup missing');

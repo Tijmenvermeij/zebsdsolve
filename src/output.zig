@@ -181,7 +181,6 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
     errdefer out.deinit();
     const w = &out.writer;
     const g = if (e.res.context) |*context| &context.geometry else &e.geo;
-    const region = engine.IndexRegion.init(i.cols, i.rows, if (e.res.context) |context| context.settings else .{});
     const n_ph = e.phases.items.len;
     const ratio = @as(f64, @floatFromInt(i.pat_w)) / @as(f64, @floatFromInt(i.pat_h));
     switch (kind) {
@@ -198,7 +197,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
                 const x = @as(f64, @floatFromInt(c)) * g.step_x_um;
                 const y = @as(f64, @floatFromInt(r)) * g.step_y_um;
                 const ph = e.res.phase[at];
-                if (ph < 0 or !region.contains(at)) {
+                if (ph < 0) {
                     try w.print("  12.56637   12.56637   12.56637 {d:12.5} {d:12.5}      0.0  -1.000  0      0  0.000\n", .{ x, y });
                     continue;
                 }
@@ -234,7 +233,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
                 const x = @as(f64, @floatFromInt(c)) * g.step_x_um;
                 const y = @as(f64, @floatFromInt(r)) * g.step_y_um;
                 const ph = e.res.phase[at];
-                if (ph < 0 or !region.contains(at)) {
+                if (ph < 0) {
                     try w.print("0\t{d:.4}\t{d:.4}\t0\t3\t0.0000\t0.0000\t0.0000\t0.0000\t0\t0\n", .{ x, y });
                     continue;
                 }

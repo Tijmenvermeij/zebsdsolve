@@ -243,7 +243,6 @@ pub fn head(e: *Engine) ![]u8 {
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     const context = e.res.context orelse e.exportContext();
     if (context.phase_generation != e.phase_generation) return error.PhasesChangedReindexScan;
-    const region = engine.IndexRegion.init(i.cols, i.rows, context.settings);
     var file = try W.File.init(gpa);
     defer file.deinit();
     const o: Out = .{ .f = &file };
@@ -294,7 +293,7 @@ pub fn head(e: *Engine) ![]u8 {
             ys[k] = @as(f64, @floatFromInt(r)) * dy;
             ids[k] = @intCast(k);
             inside[k] = 1;
-            const ph = if (region.contains(k)) e.res.phase[k] else -1;
+            const ph = e.res.phase[k];
             pid[k] = ph;
             if (ph < 0) {
                 unindexed = true;
@@ -320,12 +319,7 @@ pub fn head(e: *Engine) ![]u8 {
         try o.arr(data, "phi2", f64, dims, e3);
         try o.arr(data, "x", f64, dims, xs);
         try o.arr(data, "y", f64, dims, ys);
-        const values = try gpa.alloc(f32, nn);
-        defer gpa.free(values);
-        for ([_][]const u8{ "scores", "nmi", "z" }, [_][]f32{ e.res.ncc, e.res.nmi, e.res.z }) |name, scores| {
-            for (scores, values, 0..) |v, *out, k| out.* = if (region.contains(k)) v else 0;
-            try o.arr(data, name, f32, dims, values);
-        }
+        for ([_][]const u8{ "scores", "nmi", "z" }, [_][]f32{ e.res.ncc, e.res.nmi, e.res.z }) |name, scores| try o.arr(data, name, f32, dims, scores);
         const header = try file.group(xm, "header");
         try o.str(header, "grid_type", "square");
         // (orix writes the number of points for both)
