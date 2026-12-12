@@ -80,10 +80,12 @@ pub const ScanInfo = extern struct {
     /// 2 unprocessed, 3 both; 0: one kind it does not name), and (4) when those read are the
     /// unprocessed
     pattern_kinds: u32 = 0,
-    /// Source-derived geometry convention: 0 generic, 1 legacy Oxford (reserved),
-    /// 2 Oxford detector CS3-to-microscope v2, 3 Oxford fallback.
-    geometry_frame: u32 = 0,
 };
+
+// (the bindings read these 56 bytes: web/zebsdsolve.js SCAN, python/zebsdsolve/_native.py)
+comptime {
+    std.debug.assert(@sizeOf(ScanInfo) == 56);
+}
 
 pub const PhaseInfo = extern struct {
     side: u32 = 0,
@@ -512,7 +514,6 @@ const Source = union(enum) {
 pub const ExportContext = struct {
     settings: settings_mod.Settings,
     geometry: Geometry,
-    calibration: @import("oxford.zig").Calibration,
     phase_generation: u64,
     scan_signs: [2]i32,
 };
@@ -526,7 +527,7 @@ pub fn sameExportContext(a: ExportContext, b: ExportContext) bool {
     }
     x.ipf_colors = .classic;
     y.ipf_colors = .classic;
-    return std.meta.eql(x, y) and std.meta.eql(a.geometry, b.geometry) and @import("oxford.zig").Calibration.eql(a.calibration, b.calibration) and a.phase_generation == b.phase_generation and std.meta.eql(a.scan_signs, b.scan_signs);
+    return std.meta.eql(x, y) and std.meta.eql(a.geometry, b.geometry) and a.phase_generation == b.phase_generation and std.meta.eql(a.scan_signs, b.scan_signs);
 }
 
 /// Seed conditioning excludes only region selection. Raw poses/NCC/NMI do not
@@ -681,7 +682,6 @@ pub const Engine = struct {
     /// are recalculated from every newly opened format and never become explicit.
     mask_explicit: bool = false,
     geo: Geometry = .{},
-    calibration: @import("oxford.zig").Calibration = .{},
     phase_generation: u64 = 0,
     /// the geometry in use while `cellUnder` runs under another (reading and setting the
     /// geometry go to it meanwhile)
@@ -942,7 +942,6 @@ pub const Engine = struct {
             .none => {},
         }
         self.source = .none;
-        self.calibration = .{};
         self.geo.plane_kind = 0;
         self.geo.plane = (Geometry{}).plane;
         self.plane_points.clearRetainingCapacity();
@@ -1101,7 +1100,7 @@ pub const Engine = struct {
             self.events.log("stored_patterns asks for {s} patterns; the file stores only {s} ones, read instead", .{ @tagName(self.set.stored_patterns), if (s.info.unprocessed) "unprocessed" else "processed" });
         }
         if (!std.math.isNan(s.info.detector_rot[0])) self.events.log("the detector's orientation as the file stores it: {d:.2}° from the nominal one", .{std.math.radiansToDegrees(rot.norm(s.info.detector_rot))});
-        if (self.calibration.status() != .supported) self.takeTurn(s.info);
+        self.takeTurn(s.info);
         // (as #13 found: a tilt about another axis than the scan's x is not what the geometry is)
         if (@abs(s.info.tilt_axis_deg) > 1e-4) self.events.log("the file tilts the sample about an axis {d:.2}° from the scan's x, which is not read: the geometry tilts it about x", .{s.info.tilt_axis_deg});
     }
@@ -1125,7 +1124,7 @@ pub const Engine = struct {
             // Infer the acquisition's turn before applying the caller's requested scan signs.
             const defaults: Settings = .{};
             const signs = [2]i32{ defaults.scan_x_sign, defaults.scan_y_sign };
-            const R = self.calibration.rotation(&self.geo);
+            const R = self.geo.rotation();
             const sz = self.sizeOf(.full) catch {
                 self.scan_turn = said;
                 return;
@@ -1157,12 +1156,11 @@ pub const Engine = struct {
 
     /// The scan's signs (settings.scan_x_sign, scan_y_sign) as the scan open went.
     pub fn scanSigns(self: *const Engine) [2]i32 {
-        if (self.calibration.status() == .supported) return self.calibration.scanSigns(self.set.scan_x_sign, self.set.scan_y_sign);
         return .{ self.set.scan_x_sign * self.scan_turn, self.set.scan_y_sign * self.scan_turn };
     }
 
     pub fn exportContext(self: *const Engine) ExportContext {
-        return .{ .settings = self.set, .geometry = self.geo, .calibration = self.calibration, .phase_generation = self.phase_generation, .scan_signs = self.scanSigns() };
+        return .{ .settings = self.set, .geometry = self.geo, .phase_generation = self.phase_generation, .scan_signs = self.scanSigns() };
     }
 
     /// Take patterns from memory: rows · cols patterns of h × w pixels, row-major, copied.
@@ -1201,7 +1199,6 @@ pub const Engine = struct {
 
     fn adoptInfo(self: *Engine, si: scan_mod.Info, detector_width_mm: f64) void {
         if (si.pc_note.len != 0) self.events.log("{s}", .{si.pc_note});
-        self.calibration = si.calibration;
         const g = &self.geo;
         if (!std.math.isNan(si.pc[0]) and !std.math.isNan(si.pc[1]) and !std.math.isNan(si.pc[2])) {
             g.pc = si.pc;
@@ -1213,15 +1210,6 @@ pub const Engine = struct {
         g.px_um = if (std.math.isFinite(si.px_um) and si.px_um > 0) si.px_um else 1000.0 * detector_width_mm / @as(f64, @floatFromInt(@max(si.pat_w, 1)));
         if (!std.math.isNan(si.step_x_um)) g.step_x_um = si.step_x_um;
         if (!std.math.isNan(si.step_y_um)) g.step_y_um = si.step_y_um;
-        if (si.calibration.status() == .supported) {
-            // Oxford has a full calibrated baseline; `rot` is only its fitted
-            // residual. Never inherit unknown pixel size from a previous scan.
-            g.rot = .{ 0, 0, 0 };
-            g.detector_tilt_deg = 0;
-            g.px_um = if (std.math.isFinite(si.px_um)) si.px_um else 0;
-        } else if (si.calibration.metadata != null) {
-            self.events.log("Oxford automatic frame unavailable: {s}", .{@tagName(si.calibration.status())});
-        }
     }
 
     /// The detector's pixel size when none is set by hand: the file's, or for a scan that
@@ -1246,9 +1234,6 @@ pub const Engine = struct {
         var out: ScanInfo = .{ .rows = i.rows, .cols = i.cols, .pat_h = i.pat_h, .pat_w = i.pat_w, .pixel = @intFromEnum(i.pixel) };
         out.has_pc = @intFromBool(!std.math.isNan(i.pc[0]));
         out.has_px = @intFromBool(!std.math.isNan(i.px_um));
-        if (self.calibration.metadata != null) {
-            out.geometry_frame = if (self.calibration.status() == .supported) 2 else 3;
-        }
         if (!std.math.isNan(i.voltage_kv)) out.voltage_kv = i.voltage_kv;
         switch (self.source) {
             .file => |s| {
@@ -2117,7 +2102,7 @@ pub const Engine = struct {
 
     pub fn frame(self: *const Engine, lv: Level) !spherical.Frame {
         const hw = try self.patternShape(lv);
-        const R = self.calibration.rotation(&self.geo);
+        const R = self.geo.rotation();
         return .{
             .c0 = .{ @floatCast(R[0]), @floatCast(R[3]), @floatCast(R[6]) },
             .c1 = .{ @floatCast(R[1]), @floatCast(R[4]), @floatCast(R[7]) },
@@ -2131,7 +2116,7 @@ pub const Engine = struct {
     /// The detector's position under `geo` in a level's pixels (the reference cell's).
     pub fn translationOf(self: *const Engine, geo: *const Geometry, lv: Level) !rot.Vec3 {
         const sz = try self.sizeOf(lv);
-        return self.calibration.translation(geo, sz[0], sz[1]);
+        return geo.translation(sz[0], sz[1]);
     }
 
     /// Beam offset of a cell from the map's reference (its centre), in a level's pixels: by
@@ -2158,7 +2143,7 @@ pub const Engine = struct {
         const sz = try self.sizeOf(lv);
         const row: f64 = @floatFromInt(cell / i.cols);
         const col: f64 = @floatFromInt(cell % i.cols);
-        return geo.positionForRotation(self.calibration.rotation(geo), row, col, 0.5 * @as(f64, @floatFromInt(i.rows - 1)), 0.5 * @as(f64, @floatFromInt(i.cols - 1)), signs[0], signs[1], self.binOf(lv), sz[0], sz[1]);
+        return geo.positionFor(row, col, 0.5 * @as(f64, @floatFromInt(i.rows - 1)), 0.5 * @as(f64, @floatFromInt(i.cols - 1)), signs[0], signs[1], self.binOf(lv), sz[0], sz[1]);
     }
 
     pub fn positionOf(self: *const Engine, geo: *const Geometry, cell: u64, lv: Level) ![3]f32 {
@@ -3353,7 +3338,6 @@ pub const Engine = struct {
         var h = std.hash.Wyhash.init(n_ph);
         h.update(json);
         h.update(std.mem.asBytes(&self.geo));
-        self.calibration.hash(&h);
         h.update(std.mem.asBytes(&self.scan_serial));
         // (a fit's patterns go unweighted: chance is measured for them apart)
         h.update(std.mem.asBytes(&self.unweighted));
@@ -4210,7 +4194,6 @@ pub const Engine = struct {
         const w = s.toy_width;
         const px: usize = @as(usize, h) * w;
         if (quats.len != 4 * n or phase.len != n or grain.len != n) return error.BadLength;
-        const calibration = self.calibration;
         const scan_turn = self.scan_turn;
         var geometry = self.geo;
         const pixel = toy_mod.pixelOf(s.toy_bits);
@@ -4224,10 +4207,9 @@ pub const Engine = struct {
             try self.res.resize(gpa, n);
         }
         // The memory scan supplies its shape. Keep the effective pose, including
-        // Oxford's unknown pixel size and a fitted plane's new map reference.
-        if (calibration.metadata == null and !(geometry.px_um > 0)) geometry.px_um = self.geo.px_um;
+        // a pixel size given by the memory scan and a fitted plane's new map reference.
+        if (!(geometry.px_um > 0)) geometry.px_um = self.geo.px_um;
         geometry.adoptPlaneReference(s.toy_rows, s.toy_cols);
-        self.calibration = calibration;
         self.scan_turn = scan_turn;
         self.geo = geometry;
         const data = self.source.memory.data;
@@ -4376,7 +4358,6 @@ pub const Engine = struct {
         // the scan anew, so that nothing made while it was empty outlives it
         self.source = .none;
         self.takePatterns(data, pixel, s.toy_rows, s.toy_cols, h, w);
-        self.calibration = calibration;
         self.scan_turn = scan_turn;
         self.geo = geometry;
         try self.res.resize(gpa, n);

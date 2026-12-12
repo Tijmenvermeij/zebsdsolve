@@ -697,7 +697,7 @@ try {
     const project={geometry_convention:'oxford-calibrated-v1',geometry:{...ze.geometry,rot:[1,0,0]}};
     const dt=new DataTransfer();dt.items.add(new File([JSON.stringify(project)],'old-oxford-project.json',{type:'application/json'}));
     input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));
-    await waitFor(()=>document.getElementById('status').textContent.includes('different camera convention'),'old Oxford project rejection');
+    await waitFor(()=>document.getElementById('status').textContent.includes('former Oxford geometry'),'old Oxford project rejection');
     require(JSON.stringify(ze.geometry)===before,'Oxford project mutated generic detector geometry');
     return {oldOxfordOnGenericRejected:true,geometryUnchanged:true};
   `);

@@ -456,30 +456,22 @@ for (const foreignContent of [false, true]) {
   const job = queue.add(spec()); queue.add(spec()); await queue.run(); assert.equal(job.status, "failed"); assert.match(job.error, /GPU device lost/); assert.equal(counts.index, 1);
 }
 {
-  const oxford = { format: "Oxford h5oina", geometryFrame: 2 };
-  const { queue, calls } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 2 } });
-  const input = spec(); Object.assign(input.scanInfo, oxford); input.detectorAttitudeVersion = 2; input.geometry.planeKind = 2;
+  const oxford = { format: "Oxford h5oina" };
+  const { queue, calls } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 0 } });
+  const input = spec(); Object.assign(input.scanInfo, oxford); input.detectorAttitudeVersion = 0; input.geometry.planeKind = 2;
   input.openHints.oxford_patterns = "unprocessed";
   const job = queue.add(input); assert.equal(job.warnings.length, 1); assert.ok(Object.isFrozen(job.warnings)); input.geometry.planeKind = 0;
   await queue.run(); assertLeaf(job, ".h5oina"); assert.equal(journal(job).warnings.length, 1);
-  assert.equal(journal(job).geometry_convention, "oxford-calibrated-v3");
-  assert.equal(journal(job).oxford_detector_attitude_version, 2);
+  assert.equal(journal(job).geometry_convention, "generic-v1");
+  assert.equal(journal(job).oxford_detector_attitude_version, 0);
   assert.equal(calls.find(x => x[0] === "open")[2].hints.oxford_patterns, "unprocessed");
   assert.equal(journal(job).opening_hints.oxford_patterns, "unprocessed");
 }
-for (const saved of [undefined, 1, 3]) {
-  const oxford = { format: "Oxford h5oina", geometryFrame: 2 };
-  const { queue, calls, counts } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 2 } });
-  const input = spec(); Object.assign(input.scanInfo, oxford, { geometryFrame: saved }); input.detectorAttitudeVersion = 2;
-  const job = queue.add(input); await queue.run();
-  assert.equal(job.status, "failed"); assert.match(job.error, /Scan geometryFrame changed/);
-  assert.equal(counts.index, 0); assert.ok(!calls.some(call => Array.isArray(call) && call[0] === "geometry"));
-}
 {
-  const oxford = { format: "Oxford h5oina", geometryFrame: 3 };
-  const { queue, counts } = fixture({ engineOptions: { scan: oxford, detectorAttitudeVersion: 0 } });
-  const input = spec(); Object.assign(input.scanInfo, oxford); input.detectorAttitudeVersion = 0;
-  const job = queue.add(input); await queue.run(); assert.equal(job.status, "complete"); assert.equal(counts.index, 1);
-  assert.equal(journal(job).geometry_convention, "oxford-fallback-v1");
+  const { queue, calls, counts } = fixture({ engineOptions: { scan: { format: "Oxford h5oina" } } });
+  const input = spec(); input.scanInfo.format = "EDAX up1/up2";
+  const job = queue.add(input); await queue.run();
+  assert.equal(job.status, "failed"); assert.match(job.error, /Scan format changed/);
+  assert.equal(counts.index, 0); assert.ok(!calls.some(call => Array.isArray(call) && call[0] === "geometry"));
 }
 console.log("Batch runtime: per-job destinations, five- and six-file outputs, frozen replay, concurrency, skip, cancellation and guarded retries passed.");

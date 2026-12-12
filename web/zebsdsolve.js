@@ -552,7 +552,7 @@ export function decodeOverlapProfileEvents(bytes, cells) {
 // Exports that never wait (plain calls); every other function export may suspend (on the GPU
 // or on a file read) and is called through WebAssembly.promising.
 const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_set_next_bandwidth", "ze_overlap_set_next_method", "ze_oxford_detector_attitude_version", "ze_overlap_profile_trace_capacity", "ze_overlap_profile_batch_width", "ze_create", "ze_destroy", "ze_adapter", "ze_error",
-  "ze_has_acquisition_calibration", "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
+  "ze_configure", "ze_settings", "ze_events", "ze_cancel", "ze_close_scan", "ze_scan_info", "ze_scan_format", "ze_scan_overview_kind",
   "ze_get_geometry", "ze_set_geometry", "ze_clear_phases", "ze_phase_count", "ze_phase_info", "ze_pattern_shape", "ze_nlpar_view",
   "ze_seed_source_roi", "ze_stored_primary_validity", "ze_phase_generation", "ze_orientation_colors", "ze_pc_scores", "ze_fit_patterns", "ze_results", "ze_map", "ze_ipf_key", "ze_export", "ze_frame", "ze_set_frame", "ze_export_snapshot", "ze_export_oxford_snapshot", "ze_result_checkpoint", "ze_restore_result_checkpoint", "ze_result_chance", "ze_bunge", "ze_reduce", "ze_disorientation", "ze_shader",
   "ze_index_status", "ze_tune_begin", "ze_tune_report", "ze_pixel_angle", "ze_lattice", "ze_sweep", "ze_pc_level_count", "ze_pc_level", "ze_pc_level_scores", "ze_pc_level_ballots",
@@ -562,8 +562,8 @@ const SYNC_EXPORTS = new Set(["ze_alloc", "ze_free", "ze_version", "ze_overlap_s
 
 // Struct layouts (src/engine.zig, geometry.zig, pcfit.zig, planefit.zig): [name, type, byte offset].
 const SCAN = [["rows", "u32", 0], ["cols", "u32", 4], ["patH", "u32", 8], ["patW", "u32", 12], ["pixel", "u32", 16],
-  ["hasBackground", "bool", 20], ["hasPc", "bool", 24], ["formatId", "u32", 28], ["voltageKv", "f64", 32], ["bytes", "f64", 40], ["hasPx", "bool", 48], ["patternKinds", "u32", 52], ["geometryFrame", "u32", 56]];
-const SCAN_SIZE = 64;
+  ["hasBackground", "bool", 20], ["hasPc", "bool", 24], ["formatId", "u32", 28], ["voltageKv", "f64", 32], ["bytes", "f64", 40], ["hasPx", "bool", 48], ["patternKinds", "u32", 52]];
+const SCAN_SIZE = 56;
 const PHASE = [["side", "u32", 0], ["pointGroup", "u32", 4], ["spaceGroup", "u32", 8], ["laueId", "u32", 12],
   ["nFold", "u32", 16], ["mirror", "bool", 20], ["inversion", "bool", 24], ["voltageKv", "f64", 32]];
 const PHASE_SIZE = 104;
@@ -679,7 +679,8 @@ export class Zebsdsolve {
   get overlapProfileBatchWidth() { return this.x.ze_overlap_profile_batch_width?.(this.e) ?? 0; }
   get detectorAttitudeVersion() { return this.x.ze_oxford_detector_attitude_version?.(this.e) ?? null; }
 
-  get hasAcquisitionCalibration() { return !!this._frame(() => this.x.ze_has_acquisition_calibration(this.e)); }
+  /** Deprecated: Oxford scans are read as other formats are; always false. */
+  get hasAcquisitionCalibration() { return false; }
   get device() { return this.state.device; }
   get deviceLost() { return this.state.deviceLoss || null; }
   get adapterInfo() { return this.state.adapterInfo; }

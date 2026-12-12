@@ -18,7 +18,7 @@ class ScanInfo(ctypes.Structure):
     _fields_ = [
         ("rows", U32), ("cols", U32), ("pat_h", U32), ("pat_w", U32),
         ("pixel", U32), ("has_background", U32), ("has_pc", U32), ("format", U32),
-        ("voltage_kv", F64), ("bytes", F64), ("has_px", U32), ("pattern_kinds", U32), ("geometry_frame", U32),
+        ("voltage_kv", F64), ("bytes", F64), ("has_px", U32), ("pattern_kinds", U32),
     ]
 
 
@@ -168,7 +168,6 @@ _SIGS = {
     "ze_close_scan": ([P], None),
     "ze_scan_info": ([P, ctypes.POINTER(ScanInfo)], None),
     "ze_scan_format": ([P, ctypes.c_char_p, SZ], SZ),
-    "ze_has_acquisition_calibration": ([P], U32),
     "ze_get_geometry": ([P, ctypes.POINTER(Geometry)], None),
     "ze_set_geometry": ([P, ctypes.POINTER(Geometry)], None),
     "ze_add_phase": ([P, ctypes.c_char_p, SZ], I32),
