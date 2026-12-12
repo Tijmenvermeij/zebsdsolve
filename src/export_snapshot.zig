@@ -2,6 +2,7 @@
 const std = @import("std");
 const engine = @import("engine.zig");
 const rot = @import("rot.zig");
+const convention = @import("convention.zig");
 
 fn value(w: *std.Io.Writer, v: anytype) !void {
     try std.json.Stringify.value(v, .{}, w);
@@ -47,6 +48,9 @@ fn quat(q: anytype, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
     return if (transform) |t| rot.qstd(rot.qmul(rot.qconj(crystal), rot.qmul(raw, rot.qconj(t)))) else raw;
 }
 
+/// `requested`: the engine-to-output sample frame (active wxyz). Without one the orientations
+/// are in the frame tied to the map as the .ang's default is (`convention.Frame.mapTied`, the
+/// masters' crystal axes), named with where the map lies in it under "frame".
 pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const info = try e.info();
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
@@ -56,7 +60,8 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const region = engine.IndexRegion.init(info.cols, info.rows, context.settings);
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
-    const transform = requested;
+    const tied: ?convention.Frame = if (requested == null) convention.Frame.mapTied(context.scan_signs) orelse convention.Frame{} else null;
+    const transform = requested orelse if (tied.?.isEngine()) null else tied.?.sample();
     const crystal = try e.gpa.alloc(rot.Quat, e.phases.items.len);
     defer e.gpa.free(crystal);
     @memset(crystal, rot.quat_identity);
@@ -82,6 +87,17 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     } });
     try w.writeAll(",\"geometry\":");
     try value(w, geometry);
+    try w.writeAll(",\"frame\":");
+    if (tied) |f| {
+        var text: [128]u8 = undefined;
+        var tw = std.Io.Writer.fixed(&text);
+        try f.describe(&tw);
+        var map: [96]u8 = undefined;
+        var mw = std.Io.Writer.fixed(&map);
+        const axes = f.mapAxes(context.scan_signs);
+        try axes.describe(&mw);
+        try value(w, .{ .text = tw.buffered(), .map = mw.buffered(), .mtex_setting = axes.mtexSetting() });
+    } else try w.writeAll("null");
     const n = e.res.phase.len;
     const signs = context.scan_signs;
     const pcs = try e.gpa.alloc(f64, 3 * n);

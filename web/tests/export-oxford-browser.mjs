@@ -45,8 +45,14 @@ try {
       require(ze.scan.format === 'Oxford h5oina' && !('geometryFrame' in ze.scan), 'Oxford scan info');
       require(ze.geometry.pxUm > 0, 'An Oxford scan has the scan pixel size estimate');
       ze.configure({bandwidth: 16, refine_iters: 1, static_background: 'none', dynamic_background: 'none', master_smooth: 0, accept_nmi: 0.0001});
-      ze.frame = {axes: [2, -1, 3], active: false, crystal: 'x_astar_z_c'};
       await ze.index();
+      // six cells tell no convention: Oxford's is written, and said so
+      h.FS.writeFile('/fallback.h5oina', await ze.exportH5oina()); const fallback = new h.File('/fallback.h5oina', 'r');
+      try {
+        require(/X \\+y Y -x Z \\+z, passive, X\\|\\|a\\* Z\\|\\|c/.test(fallback.get('zebsdsolve/Convention').value) && /Oxford's \\(CS1\\)/.test(fallback.get('zebsdsolve/Convention Source').value), 'Oxford fallback convention');
+      } finally { fallback.close(); h.FS.unlink('/fallback.h5oina'); }
+      require(ze.frame.axes.join() === '1,2,3', 'The fallback leaves the frame alone');
+      ze.frame = {axes: [2, -1, 3], active: false, crystal: 'x_astar_z_c'};
       const phase = ze.results().phase;
       const bytes = await ze.exportH5oina();
       h.FS.writeFile('/out.h5oina', bytes); output = new h.File('/out.h5oina', 'r');
@@ -58,6 +64,7 @@ try {
       require(values.every((v, i) => v === (phase[i] >= 0 ? phase[i] + 1 : 0)), 'Phase numbering 1..N, 0 unindexed');
       require(flags.every((v, i) => v === (phase[i] >= 0 ? 1 : 0)), 'Error flags follow the indexed cells');
       require(/X \\+y Y -x Z \\+z, passive, X\\|\\|a\\* Z\\|\\|c/.test(z.get('Convention').value), 'Convention recorded');
+      require(!z.get('Convention Source'), 'A set convention is not a fallback');
       for (const key of ['Candidates', 'Selected', 'ProvenanceJSON', 'PhaseIDMap']) require(!z.get(key), 'No fork snapshot extras: ' + key);
       require(!!z.get('OriginalCalibration/Detector Orientation Euler') && !!z.get('NCC'), 'Upstream /zebsdsolve contents');
       require(Array.from(z.get('OriginalCalibration/Detector Orientation Euler').value).every((v, i) => Math.abs(v - [0.01, 1.56, 0.02][i]) < 1e-6), 'Original calibration kept');

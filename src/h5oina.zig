@@ -33,6 +33,13 @@ const scan_mod = @import("scan.zig");
 
 const Engine = engine.Engine;
 const Allocator = std.mem.Allocator;
+const Frame = @import("convention.zig").Frame;
+
+/// Oxford's convention (CS1), as AZtec writes it whatever the scan's rotation: its X the
+/// engine's +y, its Y the engine's −x, passive, the crystal's X ∥ a*, Z ∥ c (checked on AZtec's
+/// files scanned unturned and turned half round). The fork's writers take it where the
+/// acquisition's own orientations do not tell one clearly.
+pub const cs1: Frame = .{ .axes = .{ 2, -1, 3 }, .active = false, .crystal = .x_astar_z_c };
 
 /// The datasets of the acquisition's Data group that are its own indexing, written anew.
 const replaced = [_][]const u8{ "Euler", "Phase", "Error", "Pattern Center X", "Pattern Center Y", "Detector Distance" };
@@ -275,11 +282,23 @@ pub fn write(e: *Engine) ![]u8 {
     // the convention: found from the acquisition's own orientations unless one is set (what the
     // file's angles mean is the acquisition's, and nothing else says it)
     // (resolved here, not installed: writing this file leaves the frame of the next export alone)
+    // (where they do not tell one clearly, Oxford's own, and /zebsdsolve says so)
     var frame = e.convention;
+    var unclear: ?[]const u8 = null;
+    var why: [160]u8 = undefined;
     if (frame.isEngine()) {
-        const got = try e.identifyFrameUsing(null, latest, false);
-        if (!got.clear) return error.FrameNotFound;
-        frame = got.found.frame;
+        if (e.identifyFrameUsing(null, latest, false)) |got| {
+            if (got.clear) {
+                frame = got.found.frame;
+            } else unclear = std.fmt.bufPrint(&why, "median {d:.2}°, {d:.2}° under the next convention", .{ got.found.median_deg, got.found.runner_up_deg }) catch "not told clearly";
+        } else |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => unclear = @errorName(err),
+        }
+        if (unclear) |reason| {
+            frame = cs1;
+            e.events.log("export .h5oina: the acquisition's orientations do not tell their convention ({s}); Oxford's is written", .{reason});
+        }
     }
     const h = &s.h5.?;
     // (a file this writer made: its orientations are an earlier run's, not the acquisition's)
@@ -416,6 +435,10 @@ pub fn write(e: *Engine) ![]u8 {
     var lw = std.Io.Writer.fixed(&line);
     try frame.describe(&lw);
     _ = try out.text(z, "Convention", lw.buffered());
+    if (unclear) |reason| {
+        var said: [256]u8 = undefined;
+        _ = try out.text(z, "Convention Source", std.fmt.bufPrint(&said, "Oxford's (CS1): the acquisition's orientations did not tell theirs ({s})", .{reason}) catch "Oxford's (CS1)");
+    }
     const values = try gpa.alloc(f32, n);
     defer gpa.free(values);
     for ([_][]const u8{ "NCC", "NMI", "Z" }, [_][]f32{ e.res.ncc, e.res.nmi, e.res.z }) |name, scores| {

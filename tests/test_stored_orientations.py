@@ -412,6 +412,105 @@ class StoredOrientations(unittest.TestCase):
         stored = exported("stored", scan_rotation=0.0, pcs=half)
         self.assertAlmostEqual(drift(stored), drift(half), delta=1e-3 * abs(drift(half)))
 
+    def test_oxford_turns_keep_cs1_and_tie_the_ang(self):
+        """An Oxford acquisition scanned unturned and turned half round: the same convention
+        found (CS1 is the detector's, not the raster's), its pattern centres moving the other
+        way, the .h5oina's phases 1..N and the frame set before it unchanged after; the .ang
+        with none set in the frame tied to the map (MTEX setting 2 for both turns: phi1 half a
+        turn apart, X/Y the same), the .ctf in CS1 as AZtec writes it; and Oxford's convention
+        written where the acquisition's orientations do not tell theirs."""
+        def ang(path):
+            lines = path.read_text().splitlines()
+            head = [l for l in lines if l.startswith("#")]
+            return head, np.loadtxt([l for l in lines if not l.startswith("#")], ndmin=2)
+
+        def ctf(path):
+            lines = path.read_text().splitlines()
+            start = lines.index(next(l for l in lines if l.startswith("Phase\tX\tY")))
+            return lines[1], np.loadtxt(lines[start + 1:], delimiter="\t", ndmin=2)
+
+        runs = {}
+        for label, turn in (("half", np.pi), ("none", 0.0)):
+            src = self.write("oxford", f"turn-{label}", scan_rotation=turn)
+            s = Solver()
+            try:
+                s.open(src)
+                s.add_phase(NI)
+                s.add_phase(GAN)
+                s.set_geometry(**self.geometry)
+                s.index()
+                base = Path(self.tmp.name) / f"turn-{label}"
+                # no convention set: the .ang tied to the map, the .ctf in CS1
+                s.export(base.with_suffix(".ang"))
+                s.export(base.with_suffix(".ctf"))
+                before = s.frame
+                s.export(base.with_suffix(".h5oina"))
+                self.assertEqual(s.frame, before)
+                found = s.identify_frame()
+                ph = s.results()["phase"].reshape(-1)
+            finally:
+                s.close()
+            f = found["frame"]
+            self.assertEqual((f["axes"], f["active"], f["crystal"]), ([2, -1, 3], False, "x_astar_z_c"), f"{label}: {f['text']}")
+            with h5py.File(base.with_suffix(".h5oina"), "r") as h:
+                d = h["1/EBSD/Data"]
+                pcx = d["Pattern Center X"][:].reshape(self.rows, self.cols).astype(np.float64)
+                np.testing.assert_array_equal(d["Phase"][:], np.where(ph >= 0, ph + 1, 0))
+                self.assertEqual(sorted(h["1/EBSD/Header/Phases"].keys()), ["1", "2"])
+                self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", h["zebsdsolve/Convention"][()].decode())
+                self.assertNotIn("Convention Source", h["zebsdsolve"])
+                euler_h5 = d["Euler"][:].astype(np.float64)
+            runs[label] = {"ang": ang(base.with_suffix(".ang")), "ctf": ctf(base.with_suffix(".ctf")),
+                           "drift": (pcx[:, -1] - pcx[:, 0]).mean(), "phase": ph, "h5oina": euler_h5}
+        half, none = runs["half"], runs["none"]
+        # the pattern centres move the other way unturned
+        self.assertGreater(abs(half["drift"]), 1e-5)
+        self.assertAlmostEqual(none["drift"], -half["drift"], delta=1e-3 * abs(half["drift"]))
+        # .ang: the map line the same, setting 2; the frame turned half round for the unturned scan
+        for run, frame in ((half, "X +x Y +y Z +z"), (none, "X -x Y -y Z +z")):
+            head = run["ang"][0]
+            self.assertIn("# MAP: columns -Y, rows -X (MTEX setting 2)", head)
+            self.assertTrue(any(l.startswith(f"# FRAME: {frame}, passive, X||a Z||c*") for l in head), head)
+        a, b = half["ang"][1], none["ang"][1]
+        np.testing.assert_array_equal(a[:, 3:5], b[:, 3:5])
+        ok = (half["phase"] >= 0) & (half["phase"] == none["phase"]) & (a[:, 1] > 0.2) & (a[:, 1] < np.pi - 0.2)
+        dphi1 = np.angle(np.exp(1j * (b[ok, 0] - a[ok, 0] - np.pi)))
+        dphi2 = np.angle(np.exp(1j * (b[ok, 2] - a[ok, 2])))
+        self.assertGreater(ok.sum(), 50)
+        self.assertGreater(np.mean((np.abs(dphi1) < np.radians(1)) & (np.abs(dphi2) < np.radians(1))), 0.8)
+        # .ctf: CS1 for both, X/Y as acquired, the relation and the scan's rotation said
+        for run, where, turn in ((half, "columns -X, rows +Y (MTEX setting 4)", "180.0"), (none, "columns +X, rows -Y (MTEX setting 3)", "0.0")):
+            prj, rows = run["ctf"]
+            self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c (Oxford CS1)", prj)
+            self.assertIn(f"map {where}", prj)
+            self.assertIn(f"scan rotation {turn} deg", prj)
+            np.testing.assert_allclose(rows[:, 1], np.tile(np.arange(self.cols), self.rows), atol=1e-4)
+            np.testing.assert_allclose(rows[:, 2], np.repeat(np.arange(self.rows), self.cols), atol=1e-4)
+            # the .ctf's angles are the .h5oina's (both CS1)
+            got = rows[:, 5:8]
+            idx = run["phase"] >= 0
+            self.assertLess(np.abs(from_bunge(np.radians(got[idx])) - from_bunge(run["h5oina"][idx])).max(), 1e-3)
+        # where the acquisition's orientations do not tell their convention: Oxford's, said so
+        src = self.write("oxford", "scrambled", scan_rotation=np.pi)
+        with h5py.File(src, "r+") as f:
+            rng = np.random.default_rng(5)
+            f["1/EBSD/Data/Euler"][...] = rng.uniform(0, [2 * np.pi, np.pi, 2 * np.pi], (self.rows * self.cols, 3)).astype(np.float32)
+        out = Path(self.tmp.name) / "scrambled.h5oina"
+        s = Solver()
+        try:
+            s.open(src)
+            s.add_phase(NI)
+            s.add_phase(GAN)
+            s.set_geometry(**self.geometry)
+            s.index()
+            s.export(out)
+            self.assertEqual(s.frame["axes"], [1, 2, 3])
+        finally:
+            s.close()
+        with h5py.File(out, "r") as h:
+            self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", h["zebsdsolve/Convention"][()].decode())
+            self.assertIn("Oxford's (CS1)", h["zebsdsolve/Convention Source"][()].decode())
+
     def test_bruker(self):
         self.check("bruker")
 

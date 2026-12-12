@@ -37,7 +37,7 @@ function provenance(f, s) {
   if (g.get("Producer")) throw new Error("Source already contains a zebsdsolve export; use the original acquisition file.");
   put(g, "Producer", `zebsdsolve ${s.version}`);
   put(g, "CandidateScope", "Best computed candidate per phase; independent of acceptance; no within-phase secondary peaks");
-  put(g, "Frame", "ANG setting 2 compatible");
+  put(g, "Frame", s.frame ? `${s.frame.text}; ${s.frame.map}` : "Caller-requested sample frame");
   put(g, "SettingsJSON", JSON.stringify(s.settings));
   put(g, "GeometryJSON", JSON.stringify(s.geometry));
   put(g, "ProvenanceJSON", JSON.stringify({ schema_version: 1, version: s.version, source_format: s.scan.format, units: { euler: "radians", lattice: "angstrom, degrees", map: "micrometres" } }));

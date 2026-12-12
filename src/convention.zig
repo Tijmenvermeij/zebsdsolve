@@ -107,7 +107,60 @@ pub const Frame = struct {
         }
         try w.print(", {s}, {s}", .{ if (self.active) "active" else "passive", self.crystal.label() });
     }
+
+    /// Which of this frame's sample axes the map's columns and rows run along, for a raster
+    /// whose column step is s_x·y and row step s_y·x in the engine's axes (`signs`, as
+    /// `Engine.scanSigns` gives them; the map's x is along its columns, its y along its rows).
+    pub fn mapAxes(self: Frame, signs: [2]i32) MapAxes {
+        return .{ .columns = along(self.axes, 2, signs[0]), .rows = along(self.axes, 1, signs[1]) };
+    }
+
+    /// The frame a map's orientations take when none is set: the engine's, turned about its z
+    /// so that the map lies in it as an unturned EDAX raster lies in the engine's own (columns
+    /// −Y, rows −X: MTEX's `setting 2`). The engine's own for signs (−1, −1), turned half round
+    /// for (+1, +1); null for mixed signs, a mirrored raster no turn ties.
+    pub fn mapTied(signs: [2]i32) ?Frame {
+        if (signs[0] != signs[1]) return null;
+        return if (signs[0] < 0) .{} else .{ .axes = .{ -1, -2, 3 } };
+    }
 };
+
+/// A frame's sample axis each of a map's directions runs along: 1 X, 2 Y, 3 Z, negative the
+/// other way (`Frame.mapAxes`).
+pub const MapAxes = struct {
+    columns: i8,
+    rows: i8,
+
+    /// MTEX's `setting` for the .ang import that ties these Euler axes to the map: 1 columns
+    /// +Y, rows +X; 2 −Y, −X; 3 +X, −Y; 4 −X, +Y (each a quarter turn about Z from the last but
+    /// one). Null for any other: a mirrored raster, or a map not in the frame's XY plane.
+    pub fn mtexSetting(self: MapAxes) ?u8 {
+        const table = [_]struct { i8, i8, u8 }{ .{ 2, 1, 1 }, .{ -2, -1, 2 }, .{ 1, -2, 3 }, .{ -1, 2, 4 } };
+        for (table) |t| if (self.columns == t[0] and self.rows == t[1]) return t[2];
+        return null;
+    }
+
+    /// "columns -Y, rows -X (MTEX setting 2)", as the exports' headers carry it.
+    pub fn describe(self: MapAxes, w: *std.Io.Writer) !void {
+        try w.print("columns {c}{c}, rows {c}{c} ", .{ sign(self.columns), "XYZ"[@abs(self.columns) - 1], sign(self.rows), "XYZ"[@abs(self.rows) - 1] });
+        if (self.mtexSetting()) |n| {
+            try w.print("(MTEX setting {d})", .{n});
+        } else try w.writeAll(if (@abs(self.columns) != 3 and @abs(self.rows) != 3) "(no MTEX setting: the map is mirrored)" else "(no MTEX setting)");
+    }
+
+    fn sign(a: i8) u8 {
+        return if (a < 0) '-' else '+';
+    }
+};
+
+/// Which of `axes` (a frame's X, Y, Z as the engine's axes) is the engine's axis `k`, times `s`.
+fn along(axes: [3]i8, k: i8, s: i32) i8 {
+    for (axes, 0..) |a, i| if (@abs(a) == k) {
+        const n: i8 = @intCast(i + 1);
+        return if ((a < 0) != (s < 0)) -n else n;
+    };
+    unreachable;
+}
 
 fn axesMatrix(axes: [3]i8) Mat3 {
     var m: Mat3 = @splat(0);
@@ -483,6 +536,60 @@ test "a frame's two directions undo each other" {
     const q = rot.so3Exp(.{ 0.3, -1.1, 2.0 });
     // (acos near 1: a dot product one rounding below it reads as 1e-8)
     try testing.expect(rot.angleBetween(f.fromFrame(f.toFrame(q, c), c), q) < 1e-7);
+}
+
+test "where a map lies in a frame, and the frame tied to it" {
+    // the engine's frame: an unturned EDAX raster (−1, −1) is MTEX's setting 2, turned half
+    // round (+1, +1) setting 1; Oxford's (X +y, Y −x) settings 4 and 3; mixed signs mirror
+    const engine: Frame = .{};
+    const cs1: Frame = .{ .axes = .{ 2, -1, 3 }, .crystal = .x_astar_z_c };
+    try testing.expectEqual(MapAxes{ .columns = -2, .rows = -1 }, engine.mapAxes(.{ -1, -1 }));
+    try testing.expectEqual(@as(?u8, 2), engine.mapAxes(.{ -1, -1 }).mtexSetting());
+    try testing.expectEqual(@as(?u8, 1), engine.mapAxes(.{ 1, 1 }).mtexSetting());
+    try testing.expectEqual(@as(?u8, 4), cs1.mapAxes(.{ -1, -1 }).mtexSetting());
+    try testing.expectEqual(@as(?u8, 3), cs1.mapAxes(.{ 1, 1 }).mtexSetting());
+    try testing.expectEqual(@as(?u8, null), engine.mapAxes(.{ 1, -1 }).mtexSetting());
+    // the frame tied to the map is setting 2 for both turns, and none for a mirrored raster
+    for ([_][2]i32{ .{ -1, -1 }, .{ 1, 1 } }) |s| try testing.expectEqual(@as(?u8, 2), Frame.mapTied(s).?.mapAxes(s).mtexSetting());
+    try testing.expect(Frame.mapTied(.{ -1, -1 }).?.isEngine());
+    try testing.expect(Frame.mapTied(.{ 1, 1 }).?.valid());
+    try testing.expectEqual(@as(?Frame, null), Frame.mapTied(.{ -1, 1 }));
+    var buf: [96]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try engine.mapAxes(.{ -1, -1 }).describe(&w);
+    try testing.expectEqualStrings("columns -Y, rows -X (MTEX setting 2)", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try engine.mapAxes(.{ -1, 1 }).describe(&w);
+    try testing.expectEqualStrings("columns -Y, rows +X (no MTEX setting: the map is mirrored)", w.buffered());
+}
+
+test "a toy map's .ang angles under both scan turns: φ1 half a turn apart, Φ and φ2 and the map the same" {
+    // the same sample indexed with the beam stepping as (−1, −1) and as (+1, +1): the engine's
+    // orientations of a cell are the same, the raster's X/Y (column·step, row·step) the same,
+    // and the frame tied to the map writes them half a turn apart about the normal
+    var prng = std.Random.DefaultPrng.init(11);
+    const r = prng.random();
+    const c = rot.quat_identity;
+    const a = Frame.mapTied(.{ -1, -1 }).?;
+    const b = Frame.mapTied(.{ 1, 1 }).?;
+    for (0..4) |row| for (0..5) |col| {
+        const q = rot.so3Exp(.{ 3 * (r.float(f64) - 0.5), 3 * (r.float(f64) - 0.5), 3 * (r.float(f64) - 0.5) });
+        const ea = rot.toBunge(a.toFrame(q, c));
+        const eb = rot.toBunge(b.toFrame(q, c));
+        if (ea[1] < 1e-3) continue;
+        const d = @mod(eb[0] - ea[0], 2 * std.math.pi);
+        try testing.expectApproxEqAbs(std.math.pi, d, 1e-9);
+        try testing.expectApproxEqAbs(ea[1], eb[1], 1e-9);
+        try testing.expectApproxEqAbs(@mod(ea[2], 2 * std.math.pi), @mod(eb[2], 2 * std.math.pi), 1e-9);
+        _ = .{ row, col };
+    };
+    // both say the map lies as MTEX's setting 2 reads it
+    for ([_]struct { Frame, [2]i32 }{ .{ a, .{ -1, -1 } }, .{ b, .{ 1, 1 } } }) |t| {
+        var buf: [96]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try t[0].mapAxes(t[1]).describe(&w);
+        try testing.expectEqualStrings("columns -Y, rows -X (MTEX setting 2)", w.buffered());
+    }
 }
 
 test "identify finds a planted convention, and measures the misorientation left and how it changes over the map" {

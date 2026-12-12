@@ -4,6 +4,8 @@ const std = @import("std");
 const engine = @import("engine.zig");
 const rot = @import("rot.zig");
 const sym = @import("sym.zig");
+const convention = @import("convention.zig");
+const h5oina = @import("h5oina.zig");
 
 const Engine = engine.Engine;
 
@@ -139,16 +141,34 @@ fn tslSymmetry(laue: sym.Laue) u32 {
 
 /// The results as text (caller frees): kind 0 EDAX/TSL .ang, 1 HKL .ctf. Orientations are
 /// Bunge angles of the stored quaternions (each in its phase's fundamental zone), written in
-/// the engine's convention (`Engine.convention`, convention.zig): its own frame (kikuchipy's: x
-/// on the surface toward the detector, z out of it, each master's crystal axes) unless one was
-/// identified from the maker's own orientations or set; the header names it. Cells not indexed
-/// carry the formats' own markers.
+/// the engine's convention (`Engine.convention`, convention.zig) where one was identified from
+/// the maker's own orientations or set. Where none was: the .ang in the engine's frame turned
+/// about z to lie on the map as an unturned EDAX raster's (`Frame.mapTied`: MTEX's setting 2
+/// for either scan turn; the engine's own, and its header saying so, for a mirrored raster);
+/// the .ctf of an Oxford acquisition in Oxford's CS1 as AZtec writes it (`h5oina.cs1`), any
+/// other in the engine's own frame (kikuchipy's: x on the surface toward the detector, z out
+/// of it, each master's crystal axes). X, Y and the cells' order are the raster's as acquired
+/// in both. The headers name the frame and where the map lies in it. Cells not indexed carry
+/// the formats' own markers.
 pub fn exportText(e: *Engine, kind: u32) ![]u8 {
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
     const i = try e.info();
     const gpa = e.gpa;
-    const frame = e.convention;
+    // (the beam's steps the results were indexed with)
+    const signs = if (e.res.context) |context| context.scan_signs else e.scanSigns();
+    const oxford = switch (e.source) {
+        .file => |s| s.format == .h5_oxford,
+        else => false,
+    };
+    const frame: convention.Frame = if (!e.convention.isEngine()) e.convention else switch (kind) {
+        0 => convention.Frame.mapTied(signs) orelse .{},
+        else => if (oxford) h5oina.cs1 else .{},
+    };
+    var mapped: [96]u8 = undefined;
+    var mw = std.Io.Writer.fixed(&mapped);
+    try frame.mapAxes(signs).describe(&mw);
+    const map_text = mw.buffered();
     const crystal = try gpa.alloc(rot.Quat, e.phases.items.len);
     defer gpa.free(crystal);
     for (e.phases.items, crystal) |*p, *c| c.* = frame.crystalOf(p.master.lattice) orelse return error.MissingPhaseLattice;
@@ -171,7 +191,7 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
             for (e.phases.items, 0..) |*p, pi| {
                 try w.print("# Phase {d}\n# MaterialName  \t{s}\n# Formula     \t\n# Info \t\t\n# Symmetry              {d}\n# LatticeConstants      {d:.8} {d:.8} {d:.8}  {d:.8}  {d:.8}  {d:.8}\n# NumberFamilies        0\n#\n", .{ pi + 1, p.master.name, tslSymmetry(p.master.exportLaue()), p.master.lattice.?[0], p.master.lattice.?[1], p.master.lattice.?[2], p.master.lattice.?[3], p.master.lattice.?[4], p.master.lattice.?[5] });
             }
-            try w.print("# GRID: SqrGrid\n# XSTEP: {d:.6}\n# YSTEP: {d:.6}\n# NCOLS_ODD: {d}\n# NCOLS_EVEN: {d}\n# NROWS: {d}\n#\n# SOFTWARE: zebsdsolve {s} (EDAX pattern centre)\n# FRAME: {s}\n# COLUMNS: phi1 PHI phi2 x y IQ(NMI) CI(NCC) Phase SEM Fit\n", .{ g.step_x_um, g.step_y_um, i.cols, i.cols, i.rows, engine.version, frame_text });
+            try w.print("# GRID: SqrGrid\n# XSTEP: {d:.6}\n# YSTEP: {d:.6}\n# NCOLS_ODD: {d}\n# NCOLS_EVEN: {d}\n# NROWS: {d}\n#\n# SOFTWARE: zebsdsolve {s} (EDAX pattern centre)\n# FRAME: {s}\n# MAP: {s}\n# COLUMNS: phi1 PHI phi2 x y IQ(NMI) CI(NCC) Phase SEM Fit\n", .{ g.step_x_um, g.step_y_um, i.cols, i.cols, i.rows, engine.version, frame_text, map_text });
             for (0..i.rows) |r| for (0..i.cols) |c| {
                 const at = r * i.cols + c;
                 const x = @as(f64, @floatFromInt(c)) * g.step_x_um;
@@ -189,7 +209,18 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
             };
         },
         1 => {
-            try w.print("Channel Text File\nPrj\tzebsdsolve; frame {s}\nAuthor\t\nJobMode\tGrid\nXCells\t{d}\nYCells\t{d}\nXStep\t{d:.6}\nYStep\t{d:.6}\nAcqE1\t0\nAcqE2\t0\nAcqE3\t0\n", .{ frame_text, i.cols, i.rows, g.step_x_um, g.step_y_um });
+            // (the Prj line says what the format cannot: the frame, where the map lies in it, and
+            // the scan's rotation and specimen orientation the acquisition states, not applied;
+            // AcqE1-3, which readers take otherwise, stay 0)
+            var prj_buf: [512]u8 = undefined;
+            var pw = std.Io.Writer.fixed(&prj_buf);
+            try pw.print("zebsdsolve; frame {s}{s}; map {s}", .{ frame_text, if (oxford and std.meta.eql(frame, h5oina.cs1)) " (Oxford CS1)" else "", map_text });
+            if (std.math.isFinite(i.scan_rotation_rad)) try pw.print("; scan rotation {d:.1} deg", .{std.math.radiansToDegrees(i.scan_rotation_rad)});
+            if (std.math.isFinite(i.specimen_euler[0]) and (i.specimen_euler[0] != 0 or i.specimen_euler[1] != 0 or i.specimen_euler[2] != 0)) {
+                const d = std.math.radiansToDegrees;
+                try pw.print("; specimen orientation ({d:.2}, {d:.2}, {d:.2}) deg not applied", .{ d(i.specimen_euler[0]), d(i.specimen_euler[1]), d(i.specimen_euler[2]) });
+            }
+            try w.print("Channel Text File\nPrj\t{s}\nAuthor\t\nJobMode\tGrid\nXCells\t{d}\nYCells\t{d}\nXStep\t{d:.6}\nYStep\t{d:.6}\nAcqE1\t0\nAcqE2\t0\nAcqE3\t0\n", .{ pw.buffered(), i.cols, i.rows, g.step_x_um, g.step_y_um });
             try w.print("Euler angles refer to Sample Coordinate system (CS0)!\tMag\t0\tCoverage\t100\tDevice\t0\tKV\t{d:.1}\tTiltAngle\t{d:.2}\tTiltAxis\t0\n", .{ if (std.math.isNan(i.voltage_kv)) 0 else i.voltage_kv, g.sample_tilt_deg });
             try w.print("Phases\t{d}\n", .{n_ph});
             for (e.phases.items) |*p| {
