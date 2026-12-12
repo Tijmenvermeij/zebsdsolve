@@ -659,6 +659,11 @@ pub const Engine = struct {
     /// The frame the exports write orientations in (convention.zig): the engine's own until
     /// one is identified from the maker's own orientations or set; a new scan resets it.
     convention: convention_mod.Frame = .{},
+    /// whether the caller set `convention` (ze_set_frame), the engine's own included, rather
+    /// than an identification installing it: the .ang (and EMSphInx .h5) and an Oxford .ctf
+    /// write a set convention as it is, and otherwise their own defaults (output.zig);
+    /// an identification does not replace a set one
+    convention_explicit: bool = false,
     /// an export made by a call that asked its size, for the call that takes it (exports.zig)
     export_held: []u8 = &.{},
     /// the source points the last plane fit measured, a fit pattern each (planefit.plane)
@@ -911,6 +916,7 @@ pub const Engine = struct {
         self.chance_key = 0;
         self.scan_turn = 1;
         self.convention = .{};
+        self.convention_explicit = false;
         self.gpa.free(self.export_held);
         self.export_held = &.{};
         self.tuneFree();
@@ -973,7 +979,8 @@ pub const Engine = struct {
         const cols: usize = if (self.info()) |i| i.cols else |_| 0;
         const found = try convention_mod.identify(self.gpa, self.res.quat, phases, cols, r, views[0..n_ph]);
         const holds = found.median_deg < 5 and found.runner_up_deg >= 2 * found.median_deg + 5;
-        if (holds and install) self.convention = found.frame;
+        const takes = holds and install and !self.convention_explicit;
+        if (takes) self.convention = found.frame;
         var line: [256]u8 = undefined;
         var w = std.Io.Writer.fixed(&line);
         found.frame.describe(&w) catch {};
@@ -981,8 +988,8 @@ pub const Engine = struct {
         const m = found.misorientation;
         const th = rot.norm(m);
         const u = if (th > 0) rot.scale(m, 1 / th) else rot.Vec3{ 0, 0, 0 };
-        self.events.log("frame of the stored orientations: {s}; {d} cells, median {d:.2}°, {d:.0} % within 2°, {d:.1}° under the next convention{s}; misorientation left {d:.2}° about ({d:.3}, {d:.3}, {d:.3}) (x, y, z: toward the detector, the tilt axis, out of the surface), changing {d:.2}° from the first row to the last and {d:.2}° from the first column to the last", .{ w.buffered(), found.cells, found.median_deg, 100 * found.within, found.runner_up_deg, if (!holds) "; not told clearly, the exports keep theirs" else if (install) "; the exports take it" else "; used for this export only", deg(th), u[0], u[1], u[2], deg(rot.norm(found.misorientation_rows)), deg(rot.norm(found.misorientation_cols)) });
-        return .{ .found = found, .clear = holds, .installed = holds and install };
+        self.events.log("frame of the stored orientations: {s}; {d} cells, median {d:.2}°, {d:.0} % within 2°, {d:.1}° under the next convention{s}; misorientation left {d:.2}° about ({d:.3}, {d:.3}, {d:.3}) (x, y, z: toward the detector, the tilt axis, out of the surface), changing {d:.2}° from the first row to the last and {d:.2}° from the first column to the last", .{ w.buffered(), found.cells, found.median_deg, 100 * found.within, found.runner_up_deg, if (!holds) "; not told clearly, the exports keep theirs" else if (takes) "; the exports take it" else if (install) "; the set convention is kept" else "; used for this export only", deg(th), u[0], u[1], u[2], deg(rot.norm(found.misorientation_rows)), deg(rot.norm(found.misorientation_cols)) });
+        return .{ .found = found, .clear = holds, .installed = takes };
     }
 
     fn clearFit(self: *Engine) void {

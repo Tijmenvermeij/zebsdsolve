@@ -140,16 +140,17 @@ fn tslSymmetry(laue: sym.Laue) u32 {
 }
 
 /// The results as text (caller frees): kind 0 EDAX/TSL .ang, 1 HKL .ctf. Orientations are
-/// Bunge angles of the stored quaternions (each in its phase's fundamental zone), written in
-/// the engine's convention (`Engine.convention`, convention.zig) where one was identified from
-/// the maker's own orientations or set. Where none was: the .ang in the engine's frame turned
-/// about z to lie on the map as an unturned EDAX raster's (`Frame.mapTied`: MTEX's setting 2
-/// for either scan turn; the engine's own, and its header saying so, for a mirrored raster);
-/// the .ctf of an Oxford acquisition in Oxford's CS1 as AZtec writes it (`h5oina.cs1`), any
-/// other in the engine's own frame (kikuchipy's: x on the surface toward the detector, z out
-/// of it, each master's crystal axes). X, Y and the cells' order are the raster's as acquired
-/// in both. The headers name the frame and where the map lies in it. Cells not indexed carry
-/// the formats' own markers.
+/// Bunge angles of the stored quaternions (each in its phase's fundamental zone). A convention
+/// the caller set (`Engine.convention_explicit`, the engine's own included) is written as it
+/// is. Otherwise each format's default: the .ang in the engine's frame turned about z to lie on
+/// the map as an unturned EDAX raster's (`Frame.mapTied`: MTEX's setting 2 for either scan
+/// turn; the engine's own, and its header saying so, for a mirrored raster), whatever an
+/// identification found; the .ctf of an Oxford acquisition in Oxford's CS1 as AZtec writes it
+/// (`h5oina.cs1`), any other's in the convention identified from its maker's orientations, or
+/// the engine's own frame (kikuchipy's: x on the surface toward the detector, z out of it, each
+/// master's crystal axes). X, Y and the cells' order are the raster's as acquired in both. The
+/// headers name the frame and where the map lies in it. Cells not indexed carry the formats'
+/// own markers.
 pub fn exportText(e: *Engine, kind: u32) ![]u8 {
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
@@ -161,9 +162,9 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
         .file => |s| s.format == .h5_oxford,
         else => false,
     };
-    const frame: convention.Frame = if (!e.convention.isEngine()) e.convention else switch (kind) {
+    const frame: convention.Frame = if (e.convention_explicit) e.convention else switch (kind) {
         0 => convention.Frame.mapTied(signs) orelse .{},
-        else => if (oxford) h5oina.cs1 else .{},
+        else => if (oxford) h5oina.cs1 else e.convention,
     };
     var mapped: [96]u8 = undefined;
     var mw = std.Io.Writer.fixed(&mapped);

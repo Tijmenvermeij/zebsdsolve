@@ -43,14 +43,17 @@ fn inRegion(gpa: std.mem.Allocator, data: anytype, region: engine.IndexRegion, n
     return out;
 }
 
-fn quat(q: anytype, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
+fn quat(q: anytype, framed: ?convention.Frame, transform: ?rot.Quat, crystal: rot.Quat) rot.Quat {
     const raw: rot.Quat = .{ q[0], q[1], q[2], q[3] };
+    // (the engine's own frame: the stored quaternions exactly)
+    if (framed) |f| return if (f.isEngine()) raw else f.toFrame(raw, crystal);
     return if (transform) |t| rot.qstd(rot.qmul(rot.qconj(crystal), rot.qmul(raw, rot.qconj(t)))) else raw;
 }
 
 /// `requested`: the engine-to-output sample frame (active wxyz). Without one the orientations
-/// are in the frame tied to the map as the .ang's default is (`convention.Frame.mapTied`, the
-/// masters' crystal axes), named with where the map lies in it under "frame".
+/// are in the .ang's frame: a convention the caller set, else the frame tied to the map
+/// (`convention.Frame.mapTied`, the masters' crystal axes), named with where the map lies in it
+/// under "frame".
 pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const info = try e.info();
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
@@ -60,11 +63,14 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const region = engine.IndexRegion.init(info.cols, info.rows, context.settings);
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
-    const tied: ?convention.Frame = if (requested == null) convention.Frame.mapTied(context.scan_signs) orelse convention.Frame{} else null;
-    const transform = requested orelse if (tied.?.isEngine()) null else tied.?.sample();
+    const tied: ?convention.Frame = if (requested != null) null else if (e.convention_explicit) e.convention else convention.Frame.mapTied(context.scan_signs) orelse convention.Frame{};
+    const transform = requested;
     const crystal = try e.gpa.alloc(rot.Quat, e.phases.items.len);
     defer e.gpa.free(crystal);
     @memset(crystal, rot.quat_identity);
+    if (tied) |f| for (e.phases.items, crystal) |*p, *c| {
+        c.* = f.crystalOf(p.master.lattice) orelse return error.MissingPhaseLattice;
+    };
     if (transform) |q| {
         var norm: f64 = 0;
         for (q) |x| {
@@ -128,7 +134,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
         defer e.gpa.free(eulers);
         for (0..n) |i| {
             const indexed = region.contains(i) and e.res.phase[i] >= 0;
-            const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
+            const q = if (indexed) quat(e.res.quat[4 * i ..][0..4], tied, transform, crystal[@intCast(e.res.phase[i])]) else rot.quat_identity;
             qs[4 * i ..][0..4].* = if (indexed) q else @splat(0);
             eulers[3 * i ..][0..3].* = if (indexed) rot.toBunge(q) else @splat(0);
         }
@@ -155,7 +161,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
         for (e.res.candidate_sweep, 0..) |sw, i| {
             const kept = sw >= 0 and region.contains(i % n);
             const c = e.res.candidates[i];
-            const q = if (kept) quat(c.q, transform, crystal[i / n]) else rot.quat_identity;
+            const q = if (kept) quat(c.q, tied, transform, crystal[i / n]) else rot.quat_identity;
             qs[4 * i ..][0..4].* = if (kept) q else @splat(0);
             eulers[3 * i ..][0..3].* = if (kept) rot.toBunge(q) else @splat(0);
             for ([3]f32{ c.ncc, c.nmi, c.z }, 0..) |x, k| scores[k * m + i] = if (kept and std.math.isFinite(x)) x else 0;

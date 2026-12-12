@@ -21,12 +21,15 @@ notes.
   batch, Python). They no longer carry candidates, selected snapshots or
   settings/geometry/provenance JSON under `/zebsdsolve`; the EMSphInx `.h5`
   keeps those. The masters are listed as phases 1..N, cells outside the indexed
-  area are unindexed, and where the acquisition's own orientations do not tell
-  their convention Oxford's CS1 is written and `/zebsdsolve/Convention Source`
-  says so. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
-- With no convention set, `.ang` (and the EMSphInx `.h5`) orientations are in the
-  frame tied to the map, so MTEX's `setting 2` holds for scans turned either
-  way; the `.ang` header gains `# MAP: columns, rows (MTEX setting N)`. An Oxford
+  area are unindexed. Where the acquisition's own orientations do not tell
+  their convention clearly, Oxford's CS1 is written if it is the best found or
+  none could be found, and `/zebsdsolve/Convention Source` says which; if the
+  best is another convention the export is refused, naming it. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
+- Unless a convention is set explicitly (the frame selector's engine or file's
+  choice, `Solver.frame`, `frame.explicit` in projects), `.ang` (and EMSphInx
+  `.h5`) orientations are in the frame tied to the map, so MTEX's `setting 2`
+  holds for scans turned either way; a convention found by identification no
+  longer changes them. The frame selector gains a default choice; the `.ang` header gains `# MAP: columns, rows (MTEX setting N)`. An Oxford
   `.ctf` is written in CS1 as AZtec writes it, its `Prj` line naming the frame,
   the map relation and the scan rotation. `.ang`, `.ctf` and `.h5` exported
   from calibrated Oxford scans before this change should be exported again.

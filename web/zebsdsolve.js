@@ -1642,8 +1642,10 @@ export class Zebsdsolve {
     }));
   }
 
-  /** The convention the exports write orientations in: { axes, active, crystal, text }
-   *  (python: Solver.frame); the engine's own (kikuchipy's) until identified or set. */
+  /** The convention the exports write orientations in: { axes, active, crystal, explicit, text }
+   *  (python: Solver.frame); the engine's own (kikuchipy's) until identified or set. `explicit`:
+   *  set by the caller, which the .ang, the EMSphInx .h5 and an Oxford .ctf then write as it is
+   *  (else their defaults: the .ang tied to the map, the Oxford .ctf in CS1). */
   get frame() {
     return this._frame((f) => {
       const p = f.alloc(1024), n = this.x.ze_frame(this.e, p, 1024);
@@ -1651,10 +1653,10 @@ export class Zebsdsolve {
     });
   }
 
-  /** Set it: { axes, active, crystal }, or null for the engine's own. */
+  /** Set it: { axes, active, crystal, explicit = true }, or null for none set. */
   set frame(value) {
     this._frame((f) => {
-      const [p, n] = value ? f.str(JSON.stringify({ axes: value.axes, active: value.active, crystal: value.crystal })) : [0, 0];
+      const [p, n] = value ? f.str(JSON.stringify({ axes: value.axes, active: value.active, crystal: value.crystal, explicit: value.explicit ?? true })) : [0, 0];
       this._check(this.x.ze_set_frame(this.e, p, n), "set frame");
     });
   }

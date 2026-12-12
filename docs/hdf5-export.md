@@ -6,9 +6,10 @@ The browser's `.h5` button and Python `solver.export("results.h5")` write:
 
 - `Scan 1/EBSD`: the selected result, in raster order with the phase metadata
   of the ANG. Its orientations are in the frame the `.ang` takes when no
-  convention is set: the engine's, turned half round about the surface normal
-  for a scan whose signs are (+1, +1), so that native MTEX default imports
-  (`setting 2`) read it for either scan turn. `zebsdsolve/Frame` names the
+  convention is set explicitly (an identified one does not count): the engine's,
+  turned half round about the surface normal for a scan whose signs are
+  (+1, +1), so that native MTEX default imports (`setting 2`) read it for either
+  scan turn. A convention set explicitly is written as it is. `zebsdsolve/Frame` names the
   frame and where the map lies in it (columns and rows as the frame's axes and
   the MTEX setting, or that none holds for a mirrored raster). Euler angles are
   radians; map steps are micrometres; lattice lengths are angstroms and lattice
@@ -47,10 +48,8 @@ image-quality measurement. Compare the explicitly named quantities.
 
 `Sample Tilt` currently retains the acquisition/engine tilt, which is not
 necessarily the master simulation tilt written by native EMSphInx. Use the
-recorded calibration and reference-frame provenance for coordinate comparisons;
-do not infer a general TKD conversion from this scalar header alone. The native
-EMSphInx comparison and current calibrated three-point check were approximately
-consistent after source-derived frame conversion, without fitted alignment.
+recorded geometry and `zebsdsolve/Frame` for coordinate comparisons; do not
+infer a general TKD conversion from this scalar header alone.
 
 Settings and calibration are captured during indexing. Changing controls
 after indexing does not relabel the old results. If a later ROI retains
@@ -66,8 +65,11 @@ what it copies, replaces and leaves out. The fork keeps three changes to it:
 the indexed region alone is written (cells outside it are unindexed), the
 masters are listed as phases 1..N with the Laue group the export declares,
 and where the acquisition's own orientations do not tell their convention
-(too few cells, or no clear winner) Oxford's CS1 is written and
-`zebsdsolve/Convention Source` says so. `zebsdsolve` holds upstream's
+clearly, Oxford's CS1 is written when the best found is CS1 or none could be
+found (too few cells), and `zebsdsolve/Convention Source` names the frame
+found or the error; when the best found is another convention (an unturned
+map giving CS1 turned half round, say) the export is refused, naming it, and
+a convention can be set instead. `zebsdsolve` holds upstream's
 contents: version, convention, NCC/NMI/Z, sweep, pattern centre, plane, what
 was left out and `OriginalCalibration`. Candidates, selected snapshots,
 settings, geometry and provenance JSON stay in the EMSphInx `.h5` (and the
