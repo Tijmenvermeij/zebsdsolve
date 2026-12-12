@@ -12,12 +12,24 @@ notes.
 - Batch indexing can be watched live from the Index tab, with IPF-Z, NCC and NMI
   maps, progress, and a skip control for the active scan.
 - Planned pattern-centre fit points are red in the Geometry tab.
-- The browser build includes upstream's two-batch indexing pipeline. The fork's
-  calibrated Oxford H5OINA and EMSphInx HDF5 exports remain available in Batch.
-- Oxford H5OINA exports report the new hit rate and success flags, and retain
-  the acquisition pattern centres outside the indexed area.
-- Oxford H5OINA exports list only the master phases (IDs 1..N), so MTEX no
-  longer loads unindexed pixels as an unused acquisition phase.
+- The browser build includes upstream's two-batch indexing pipeline.
+- Oxford acquisitions are read as upstream reads them; the fork's own Oxford
+  detector calibration is removed. Old Oxford projects load their settings,
+  phases and hints but not their geometry or frame: fit, index and save them
+  again. Result checkpoints from earlier versions are refused; reindex.
+- Oxford H5OINA files are written by upstream's native writer everywhere (GUI,
+  batch, Python). They no longer carry candidates, selected snapshots or
+  settings/geometry/provenance JSON under `/zebsdsolve`; the EMSphInx `.h5`
+  keeps those. The masters are listed as phases 1..N, cells outside the indexed
+  area are unindexed, and where the acquisition's own orientations do not tell
+  their convention Oxford's CS1 is written and `/zebsdsolve/Convention Source`
+  says so. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
+- With no convention set, `.ang` (and the EMSphInx `.h5`) orientations are in the
+  frame tied to the map, so MTEX's `setting 2` holds for scans turned either
+  way; the `.ang` header gains `# MAP: columns, rows (MTEX setting N)`. An Oxford
+  `.ctf` is written in CS1 as AZtec writes it, its `Prj` line naming the frame,
+  the map relation and the scan rotation. `.ang`, `.ctf` and `.h5` exported
+  from calibrated Oxford scans before this change should be exported again.
 
 - Batch labels and automatic filenames follow the chosen indexing method.
 - The browser keeps separate EMSphInx and kikuchipy HDF5 options. Python uses
