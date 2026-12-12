@@ -136,11 +136,6 @@ export fn ze_scan_format(e: *Engine, buf: [*]u8, cap: usize) usize {
     return n;
 }
 
-/// Whether the current source context retains acquisition calibration metadata.
-export fn ze_has_acquisition_calibration(e: *Engine) u32 {
-    return @intFromBool(e.calibration.metadata != null);
-}
-
 export fn ze_get_geometry(e: *Engine, out: *engine.Geometry) void {
     // (the geometry in use, also while a cell is indexed under another: ze_cell_under)
     out.* = e.geo_home orelse e.geo;
@@ -152,8 +147,8 @@ fn geometryPlaneChanged(next: *const engine.Geometry, was: *const engine.Geometr
 
 fn asGiven(e: *Engine, next: *const engine.Geometry, was: *const engine.Geometry, plane_changed: bool) engine.Geometry {
     var g = next.*;
-    // Preserve a calibrated acquisition's unknown pixel size. Otherwise use the scan's estimate.
-    if (!(g.px_um > 0) and e.calibration.metadata == null) g.px_um = e.defaultPx();
+    // (no pixel size: the scan's own, or the one its detector's width gives)
+    if (!(g.px_um > 0)) g.px_um = e.defaultPx();
     // A reference-PC edit drops an unchanged fitted plane. An explicit plane supplies its PC.
     if (!std.meta.eql(next.pc, was.pc) and !plane_changed) g.plane_kind = 0;
     if (g.plane_kind != 0 and plane_changed) {

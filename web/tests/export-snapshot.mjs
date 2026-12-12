@@ -29,18 +29,15 @@ assert.throws(() => z.exportOxfordSnapshot([1, 0, 0]), /quaternion/);
 assert.throws(() => z.exportSnapshot([1, 0, 0]), /quaternion/);
 console.log("Browser export snapshot ABI checks passed.");
 
-// A project fitted with the former fallback pose must not restore onto S05 calibration.
+// Oxford projects of the former calibrated reader do not restore their geometry; others do.
 const oxford = { format: "Oxford h5oina" };
-assert.equal(geometryConvention({ ...oxford, geometryFrame: 1 }), "oxford-calibrated-v1");
-assert.equal(geometryConvention({ ...oxford, geometryFrame: 2 }), "oxford-calibrated-v3");
-assert.notEqual(geometryConvention({ ...oxford, geometryFrame: 2 }), "oxford-calibrated-v1");
-assert.equal(geometryConvention({ ...oxford, geometryFrame: 3 }), "oxford-fallback-v1");
-assert.equal(geometryConvention({ format: "EDAX up1/up2", geometryFrame: 0 }), "generic-v1");
-
-for (const [frame, saved, accepted] of [
-  [1, "oxford-calibrated-v1", true],
-  [2, "oxford-calibrated-v1", false],
-  [3, "oxford-calibrated-v1", true],
-  [2, "oxford-calibrated-v2", false],
-  [2, "oxford-calibrated-v3", true],
-]) assert.equal(acceptsGeometryConvention({ ...oxford, geometryFrame: frame }, saved), accepted);
+assert.equal(geometryConvention(oxford), "generic-v1");
+assert.equal(geometryConvention({ format: "EDAX up1/up2" }), "generic-v1");
+for (const [scan, saved, accepted] of [
+  [oxford, "oxford-calibrated-v1", false],
+  [oxford, "oxford-calibrated-v3", false],
+  [oxford, "oxford-fallback-v1", true],
+  [oxford, "generic-v1", true],
+  [oxford, undefined, true],
+  [{ format: "EDAX up1/up2" }, "generic-v1", true],
+]) assert.equal(acceptsGeometryConvention(scan, saved), accepted);

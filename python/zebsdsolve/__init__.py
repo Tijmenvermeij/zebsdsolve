@@ -167,8 +167,8 @@ class Solver:
 
     @property
     def has_acquisition_calibration(self):
-        """Whether the current context carries acquisition calibration metadata."""
-        return bool(self._lib.ze_has_acquisition_calibration(self._e))
+        """Deprecated: Oxford scans are read as other formats are. Always False."""
+        return False
 
     @property
     def geometry(self):
@@ -320,7 +320,7 @@ class Solver:
         fmt = buf.raw[:n].decode()
         return {
             "rows": s.rows, "cols": s.cols, "pattern_shape": (s.pat_h, s.pat_w), "dtype": ["uint8", "uint16", "float32"][s.pixel],
-            "format": fmt, "has_background": bool(s.has_background), "has_pc": bool(s.has_pc), "has_px": bool(s.has_px), "geometry_frame": s.geometry_frame,
+            "format": fmt, "has_background": bool(s.has_background), "has_pc": bool(s.has_pc), "has_px": bool(s.has_px),
             "voltage_kv": s.voltage_kv or None, "bytes": int(s.bytes),
             "pattern_kinds": tuple(k for b, k in ((1, "processed"), (2, "unprocessed")) if s.pattern_kinds & b),
             "unprocessed": bool(s.pattern_kinds & 4),
@@ -644,7 +644,6 @@ class Solver:
         return self._plane_result(r)
 
     def _plane_result(self, r):
-        inferred_tilt = not self.has_acquisition_calibration
         return {
             "plane": np.array(r.plane, dtype=np.float64).reshape(4, 3), "kind": PLANE_KINDS[r.kind], "frame": ("nominal", "follow")[r.frame],
             "model": PLANE_MODELS[r.model], "method": ("joint", "points")[r.method],
@@ -653,7 +652,7 @@ class Solver:
             "n_patterns": r.n_patterns, "n_used": r.n_used, "rmsd": list(r.rmsd), "ncc": r.ncc, "start_ncc": r.start_ncc, "iterations": r.iterations,
             "said": {
                 "rot": list(r.said_rot), "rot_se": list(r.said_rot_se),
-                **({"sample_tilt_deg": self.geometry["sample_tilt_deg"] - float(np.degrees(r.said_rot[1])), "sample_tilt_se_deg": float(np.degrees(r.said_rot_se[1]))} if inferred_tilt else {}),
+                "sample_tilt_deg": self.geometry["sample_tilt_deg"] - float(np.degrees(r.said_rot[1])), "sample_tilt_se_deg": float(np.degrees(r.said_rot_se[1])),
                 "step": list(r.step), "step_se": list(r.step_se), "skew": r.skew, "skew_se": r.skew_se, "blocks": r.blocks,
             },
         }

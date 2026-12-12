@@ -88,7 +88,6 @@ pub const KIND_UNPROCESSED: u32 = 2;
 
 /// Metadata as the file gives it; NaN where it gives none.
 pub const Info = struct {
-    calibration: @import("oxford.zig").Calibration = .{},
     rows: u32 = 0,
     cols: u32 = 0,
     pat_h: u32 = 0,
@@ -814,27 +813,12 @@ pub const Scan = struct {
                 const y = num.mean(h, gpa, data, "Pattern Center Y");
                 const z = num.mean(h, gpa, data, "Detector Distance");
                 info.pc = .{ x, 1 - y * ratio, z * ratio };
-                var m: @import("oxford.zig").Metadata = .{
-                    .tilt_axis = num.get(h, header, "Tilt Axis"),
-                    .scanning_rotation = num.get(h, header, "Scanning Rotation Angle"),
-                    .original_tilt = info.sample_tilt_deg,
-                };
-                if (try h.child(header, "Detector Orientation Euler")) |a| {
-                    if ((h.numbers(a, &m.detector_euler) catch 0) != 3) m.detector_euler = @splat(std.math.nan(f64));
-                }
-                if (try h.child(header, "Specimen Orientation Euler")) |a| {
-                    if ((h.numbers(a, &m.specimen_euler) catch 0) != 3) m.specimen_euler = @splat(std.math.nan(f64));
-                }
-                info.calibration = .{ .metadata = m };
-                // Only the fallback raster convention needs these additional full-map reads.
-                if (info.calibration.status() != .supported) {
-                    // (and how they move over the map: x as it is, y turned over, both scaled as above)
-                    const dx = num.drift(h, gpa, data, "Pattern Center X", info.rows, info.cols);
-                    const dy = num.drift(h, gpa, data, "Pattern Center Y", info.rows, info.cols);
-                    const dz = num.drift(h, gpa, data, "Detector Distance", info.rows, info.cols);
-                    info.pc_per_col = .{ dx[0], -dy[0] * ratio, dz[0] * ratio };
-                    info.pc_per_row = .{ dx[1], -dy[1] * ratio, dz[1] * ratio };
-                }
+                // (and how they move over the map: x as it is, y turned over, both scaled as above)
+                const dx = num.drift(h, gpa, data, "Pattern Center X", info.rows, info.cols);
+                const dy = num.drift(h, gpa, data, "Pattern Center Y", info.rows, info.cols);
+                const dz = num.drift(h, gpa, data, "Detector Distance", info.rows, info.cols);
+                info.pc_per_col = .{ dx[0], -dy[0] * ratio, dz[0] * ratio };
+                info.pc_per_row = .{ dx[1], -dy[1] * ratio, dz[1] * ratio };
                 // The scan's turn (Scanning Rotation Angle): at a half turn the beam goes as the
                 // settings' signs say (checked on an AZtec acquisition: its stored pattern
                 // centres move as the engine's do); unturned, the other way along both (as #13,

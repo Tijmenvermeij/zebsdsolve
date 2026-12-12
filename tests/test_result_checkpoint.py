@@ -60,7 +60,7 @@ class ResultCheckpoint(unittest.TestCase):
     def test_exact_state_and_atomic_rejection(self):
         before = self.state()
         checkpoint = self.capture()
-        self.assertEqual(int.from_bytes(checkpoint[8:12], "little"), 2)
+        self.assertEqual(int.from_bytes(checkpoint[8:12], "little"), 3)
         # Both unvisited candidates are canonical zeros, never allocator bytes.
         n, phases = 6, 2
         candidates = checkpoint[112 + n * 37:]
@@ -93,6 +93,15 @@ class ResultCheckpoint(unittest.TestCase):
         self.assertLess(self.restore(checkpoint), 0)
         self.s.set_geometry(**geometry)
         self.assertEqual(self.restore(checkpoint), 0, self.s._error())
+        self.assertEqual(self.state(), before)
+
+    def test_older_version_is_refused_by_name(self):
+        # Version 2 results were indexed under the fork's former calibrated Oxford frame.
+        before = self.state()
+        checkpoint = self.capture()
+        old = checkpoint[:8] + (2).to_bytes(4, "little") + checkpoint[12:]
+        self.assertLess(self.restore(old), 0)
+        self.assertIn("ResultCheckpointFromOlderVersionReindexScan", self.last_error)
         self.assertEqual(self.state(), before)
 
 

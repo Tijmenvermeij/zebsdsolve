@@ -2,7 +2,7 @@ import { isOxfordH5, OXFORD_SOURCE_PC_WARNING, geometryConvention } from "./oxfo
 import { BatchDownloads } from "./batch-downloads.js";
 // Batch indexing owns its engine and GPU device. It never borrows the interactive engine.
 const HINTS = ["map_rows", "map_cols", "pattern_height", "pattern_width"];
-const SCAN_FIELDS = ["rows", "cols", "patH", "patW", "dtype", "format", "geometryFrame"];
+const SCAN_FIELDS = ["rows", "cols", "patH", "patW", "dtype", "format"];
 const clone = (value) => structuredClone(value);
 const message = (error) => String(error?.message || error);
 const descriptor = (file) => ({ name: file.name, size: file.size, lastModified: file.lastModified ?? null });

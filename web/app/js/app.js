@@ -245,7 +245,7 @@ const factRows = (facts) => facts.flatMap(([k, v]) => { const dt = document.crea
 // ── the steps ──
 
 function showImportedGeometryNotice() {
-  $("imported-geometry-notice").hidden = !(st.scan?.hasPc && st.scan.geometryFrame !== 3 && st.sourceFiles.length && st.geoOpened?.pc?.every(Number.isFinite));
+  $("imported-geometry-notice").hidden = !(st.scan?.hasPc && st.sourceFiles.length && st.geoOpened?.pc?.every(Number.isFinite));
 }
 
 function selectTab(name) {
@@ -1867,10 +1867,9 @@ function planeReadout(r, before = []) {
     more.push(["misfit", tried.map(([m, v]) => `${m === "affine" || m === "projective" ? "plane" : m} ${(v / best).toFixed(2)}`).join(" "), "wide"]);
   }
   if (model !== "centre") {
-    const calibrated = st.ze.hasAcquisitionCalibration;
-    shown.push([calibrated ? "residual tilt" : "tilt", pm(r.saidRot[1], r.saidRotSe[1]), "wide"]);
-    if (!calibrated) more.push(["sample", `${(g.sampleTiltDeg - deg(r.saidRot[1])).toFixed(2)}°`]);
-    more.push(["frame", r.frame ? "plane" : calibrated ? "acquisition" : "nominal"]);
+    shown.push(["tilt", pm(r.saidRot[1], r.saidRotSe[1]), "wide"]);
+    more.push(["sample", `${(g.sampleTiltDeg - deg(r.saidRot[1])).toFixed(2)}°`]);
+    more.push(["frame", r.frame ? "plane" : "nominal"]);
     if (model !== "line") more.push(["azimuthal", pm(r.saidRot[0], r.saidRotSe[0]), "wide"], ["scan rotation", pm(r.saidRot[2], r.saidRotSe[2]), "wide"], ["skew", pm(r.skew, r.skewSe), "wide"]);
     if (r.step[0] > 0) {
       more.push(["row step", `${r.step[0].toFixed(3)} ± ${r.stepSe[0].toFixed(3)}`, "wide"]);
@@ -2331,7 +2330,7 @@ async function takeFiles(files) {
   if (masters.length) await addPhases(masters);
   if (project && !st.gpuLost) {
     if (project.geometry && /Oxford h5oina/i.test(st.scan?.format || "") && !acceptsGeometryConvention(st.scan, project.geometry_convention)) {
-      const message = "This Oxford project uses the previous geometry convention. The original calibration is loaded; refit any fitted geometry, reindex and save a new project.";
+      const message = "This Oxford project was saved with the former Oxford geometry. Its settings and phases are loaded, not its geometry or frame. Fit, index and save it again.";
       log(message, true); status(message, true); updateEnabled(); return;
     }
     if (project.geometry) { beforeFit(); st.ze.setGeometry(project.geometry); geometryChanged(); }

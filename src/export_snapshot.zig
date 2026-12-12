@@ -74,10 +74,6 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     defer e.gpa.free(crystal);
     @memset(crystal, rot.quat_identity);
     if (is_oxford) {
-        if (transform == null or context.calibration.metadata != null) {
-            try context.calibration.requireSupported();
-            if (geometry.plane_kind == 0 and geometry.px_um != 0) return error.OxfordScanTranslationNotValidated;
-        }
         for (geometry.pc) |x| if (!std.math.isFinite(x)) return error.InvalidOxfordGeometry;
         for (geometry.rot) |x| if (!std.math.isFinite(x)) return error.InvalidOxfordGeometry;
         if (!std.math.isFinite(geometry.sample_tilt_deg) or !std.math.isFinite(geometry.detector_tilt_deg)) return error.InvalidOxfordGeometry;
@@ -93,12 +89,6 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
             norm += x * x;
         }
         if (@abs(norm - 1) > 1e-6) return error.InvalidExportFrame;
-        if (is_oxford and requested != null and context.calibration.metadata != null) {
-            const fixed = oxford.sampleBasis();
-            var dot: f64 = 0;
-            for (q, fixed) |a, b| dot += a * b;
-            if (@abs(dot) / @sqrt(norm) < 1 - 1e-10) return error.OxfordFrameOverrideConflictsWithAcquisition;
-        }
     }
     var out: std.Io.Writer.Allocating = .init(e.gpa);
     defer out.deinit();
@@ -114,32 +104,9 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     } });
     try w.writeAll(",\"geometry\":");
     try value(w, geometry);
-    try w.writeAll(",\"calibration\":{\"kind\":");
-    try value(w, if (context.calibration.metadata != null) "oxford" else "legacy");
-    try w.writeAll(",\"status\":");
-    try value(w, @tagName(context.calibration.status()));
-    if (context.calibration.metadata) |m| {
-        try w.writeAll(",\"source_detector_euler_radians\":");
-        try numbers(w, m.detector_euler);
-        try w.writeAll(",\"source_specimen_euler_radians\":");
-        try numbers(w, m.specimen_euler);
-        try w.writeAll(",\"source_tilt_radians\":");
-        try finite(w, m.original_tilt);
-        try w.writeAll(",\"tilt_axis_radians\":");
-        try finite(w, m.tilt_axis);
-        try w.writeAll(",\"scanning_rotation_radians\":");
-        try finite(w, m.scanning_rotation);
-        if (context.calibration.status() == .supported) {
-            try w.writeAll(",\"effective_detector_euler_radians\":");
-            try numbers(w, try context.calibration.effectiveDetectorEuler(&geometry));
-            try w.writeAll(",\"effective_tilt_radians\":");
-            try value(w, std.math.degreesToRadians(geometry.sample_tilt_deg));
-        }
-    }
-    try w.writeByte('}');
     if (is_oxford) {
         try w.writeAll(",\"oxford_frame\":{\"convention_version\":2,\"detector_pose_convention\":");
-        try value(w, if (context.calibration.status() == .supported) "oxford-cs3-to-microscope-v2" else "manual-generic");
+        try value(w, "manual-generic");
         try w.writeAll(",\"engine_to_cs1\":");
         try numbers(w, transform.?);
         try w.writeAll(",\"provenance\":");
@@ -164,9 +131,10 @@ fn snapshotImpl(e: *engine.Engine, requested: ?rot.Quat, is_oxford: bool) ![]u8 
     const signs = context.scan_signs;
     const pcs = try e.gpa.alloc(f64, 3 * n);
     defer e.gpa.free(pcs);
+    const R = geometry.rotation();
     for (0..n) |i| {
-        const t = geometry.positionForRotation(context.calibration.rotation(&geometry), @floatFromInt(i / info.cols), @floatFromInt(i % info.cols), 0.5 * @as(f64, @floatFromInt(info.rows - 1)), 0.5 * @as(f64, @floatFromInt(info.cols - 1)), signs[0], signs[1], 1, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
-        pcs[3 * i ..][0..3].* = engine.Geometry.pcOf(context.calibration.rotation(&geometry), t, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
+        const t = geometry.positionFor(@floatFromInt(i / info.cols), @floatFromInt(i % info.cols), 0.5 * @as(f64, @floatFromInt(info.rows - 1)), 0.5 * @as(f64, @floatFromInt(info.cols - 1)), signs[0], signs[1], 1, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
+        pcs[3 * i ..][0..3].* = engine.Geometry.pcOf(R, t, @floatFromInt(info.pat_h), @floatFromInt(info.pat_w));
     }
     try w.writeAll(",\"pattern_centres\":");
     try sections.add(w, f64, pcs);

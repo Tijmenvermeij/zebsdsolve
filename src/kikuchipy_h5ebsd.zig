@@ -190,7 +190,8 @@ fn kikuchipyMatrix(sigma: f64, theta: f64, omega: f64, gamma: f64) [9]f64 {
 /// normal (at the nominal attitude the two agree with the tilt the detector tilt and the other
 /// two 0), and the three angles are those whose kikuchipy matrix is the pose's, by Gauss–Newton
 /// from the angles the rotation vector names.
-fn detectorAngles(geo: *const Geometry, R: rot.Mat3) ![3]f64 {
+pub fn detectorAngles(geo: *const Geometry) ![3]f64 {
+    const R = geo.rotation();
     // the rows: X_d = column, Y_d = −row, Z_d = normal (R's columns)
     const target: [9]f64 = .{ R[1], R[4], R[7], -R[0], -R[3], -R[6], R[2], R[5], R[8] };
     const sigma = std.math.degreesToRadians(geo.sample_tilt_deg);
@@ -344,8 +345,7 @@ pub fn head(e: *Engine) ![]u8 {
     // the detector
     {
         const h = try file.group(ebsd, "Header");
-        const R = context.calibration.rotation(g);
-        const angles = try detectorAngles(g, R);
+        const angles = try detectorAngles(g);
         try o.num(h, "azimuth_angle", angles[1]);
         try o.num(h, "binning", 1);
         try o.num(h, "detector_pixel_size", if (g.px_um > 0) g.px_um else 1);
@@ -361,8 +361,9 @@ pub fn head(e: *Engine) ![]u8 {
         const ref_row = 0.5 * @as(f64, @floatFromInt(i.rows - 1));
         const ref_col = 0.5 * @as(f64, @floatFromInt(i.cols - 1));
         const signs = context.scan_signs;
+        const R = g.rotation();
         for (0..nn) |k| {
-            const t = g.positionForRotation(R, @floatFromInt(k / i.cols), @floatFromInt(k % i.cols), ref_row, ref_col, signs[0], signs[1], 1, sz[0], sz[1]);
+            const t = g.positionFor(@floatFromInt(k / i.cols), @floatFromInt(k % i.cols), ref_row, ref_col, signs[0], signs[1], 1, sz[0], sz[1]);
             const pc = Geometry.pcOf(R, t, sz[0], sz[1]);
             for (0..3) |c| pcs[c * nn + k] = pc[c];
         }
@@ -421,12 +422,12 @@ pub fn head(e: *Engine) ![]u8 {
 
 test "kikuchipy's detector angles: the nominal attitude is the detector tilt, a rotation is found exactly" {
     var g: Geometry = .{ .sample_tilt_deg = 70, .detector_tilt_deg = 4 };
-    const a0 = try detectorAngles(&g, g.rotation());
+    const a0 = try detectorAngles(&g);
     try std.testing.expectApproxEqAbs(4.0, a0[0], 1e-9);
     try std.testing.expectApproxEqAbs(0.0, a0[1], 1e-9);
     try std.testing.expectApproxEqAbs(0.0, a0[2], 1e-9);
     g.rot = .{ 0.05, -0.08, 0.03 };
-    const a1 = try detectorAngles(&g, g.rotation());
+    const a1 = try detectorAngles(&g);
     // the rotation vector names them roughly; the composition differs at second order
     try std.testing.expectApproxEqAbs(4.0 + std.math.radiansToDegrees(-0.08), a1[0], 0.5);
     try std.testing.expectApproxEqAbs(std.math.radiansToDegrees(0.05), a1[1], 0.5);

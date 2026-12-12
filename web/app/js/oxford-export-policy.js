@@ -11,15 +11,14 @@ export function isOxfordH5(format) {
   return /^(?:Oxford h5oina|h5_oxford)$/i.test(format || "");
 }
 
-// Saved fitted geometry is tied to the detector convention used during fitting.
-export function geometryConvention(scan) {
-  if (!isOxfordH5(scan?.format)) return "generic-v1";
-  if (scan.geometryFrame === 2) return "oxford-calibrated-v3";
-  if (scan.geometryFrame === 3) return "oxford-fallback-v1";
-  return "oxford-calibrated-v1";
+// Saved geometry is tied to how the reader placed the detector. The fork's former calibrated
+// Oxford reader (oxford-calibrated-v1/v3) turned it; its fallback (oxford-fallback-v1) and
+// untagged projects used upstream's reading, which every scan now uses.
+export function geometryConvention() {
+  return "generic-v1";
 }
 
 export function acceptsGeometryConvention(scan, saved) {
-  return saved === geometryConvention(scan) ||
-    (isOxfordH5(scan?.format) && scan.geometryFrame === 3 && saved === "oxford-calibrated-v1");
+  if (!isOxfordH5(scan?.format)) return true;
+  return saved == null || saved === "generic-v1" || saved === "oxford-fallback-v1";
 }

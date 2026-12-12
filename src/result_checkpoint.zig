@@ -5,6 +5,9 @@ const engine = @import("engine.zig");
 const Sha = std.crypto.hash.sha2.Sha256;
 const header = 112;
 const magic = "ZERESULT";
+/// 3: the Oxford reader is upstream's (no acquisition calibration). Results of version 2 were
+/// indexed in the fork's calibrated Oxford frame and must be indexed again.
+const format_version: u32 = 3;
 
 fn hashValue(h: *Sha, v: anytype) void {
     const T = @TypeOf(v);
@@ -18,7 +21,7 @@ fn hashValue(h: *Sha, v: anytype) void {
         },
         .float => |f| {
             const U = std.meta.Int(.unsigned, f.bits);
-            // NaNs in unavailable calibration fields are a single semantic value.
+            // NaNs in unavailable fields are a single semantic value.
             hashValue(h, @as(U, @bitCast(if (std.math.isNan(v)) std.math.nan(T) else v)));
         },
         .@"enum" => hashValue(h, @as(u32, @intCast(@intFromEnum(v)))),
@@ -43,11 +46,7 @@ fn fingerprint(e: *const engine.Engine) [32]u8 {
     var h = Sha.init(.{});
     hashValue(&h, e.set);
     hashValue(&h, e.geo);
-    hashValue(&h, e.calibration);
     hashValue(&h, e.scanSigns());
-    // Every supported Oxford acquisition now uses the corrected detector CS3
-    // direction. Old calibrated and fallback results require fresh indexing.
-    if (e.calibration.status() == .supported) h.update("oxford-detector-cs3-v2");
     for (e.phases.items) |p| {
         const m = p.master;
         hashValue(&h, m.name);
@@ -111,7 +110,7 @@ pub fn write(e: *engine.Engine, destination: []u8) !void {
     @memset(bytes[0..header], 0);
     @memcpy(bytes[0..8], magic);
     var c: Codec = .{ .bytes = bytes, .pos = 8 };
-    c.put(@as(u32, 2));
+    c.put(format_version);
     c.put(@as(u32, header));
     c.put(info.rows);
     c.put(info.cols);
@@ -148,7 +147,9 @@ pub fn restore(e: *engine.Engine, input: []const u8) !void {
     if (input.len < header or !std.mem.eql(u8, input[0..8], magic)) return error.InvalidResultCheckpoint;
     // Codec only reads; the ABI input remains const.
     var c: Codec = .{ .bytes = @constCast(input), .pos = 8 };
-    if (c.get(u32) != 2 or c.get(u32) != header) return error.InvalidResultCheckpoint;
+    const version = c.get(u32);
+    if (version == 1 or version == 2) return error.ResultCheckpointFromOlderVersionReindexScan;
+    if (version != format_version or c.get(u32) != header) return error.InvalidResultCheckpoint;
     const info = try e.info();
     if (c.get(u32) != info.rows or c.get(u32) != info.cols or c.get(u32) != info.pat_h or c.get(u32) != info.pat_w) return error.CheckpointShapeMismatch;
     const phases = c.get(u32);

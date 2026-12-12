@@ -157,6 +157,9 @@ try {
     return { s, pc: g.pc, phases: window.ze.phases, status: document.getElementById("status").textContent };`);
   check("the example opens", opened.s.rows === 55 && opened.s.cols === 75 && opened.s.patH === 60 && opened.s.format === "kikuchipy h5ebsd" && opened.phases.length === 1 && opened.phases[0].laue === "m-3m",
     `${opened.s.format}, ${opened.s.rows} × ${opened.s.cols}, phase ${opened.phases[0]?.name} (${opened.phases[0]?.pointGroupName})`);
+  // ScanInfo is upstream's 56 bytes again: no Oxford geometry-frame field after patternKinds
+  check("the scan's info has upstream's layout", !("geometryFrame" in opened.s) && opened.s.patternKinds === 0 && opened.s.hasPc === true && opened.s.bytes > 0,
+    JSON.stringify({ patternKinds: opened.s.patternKinds, hasPc: opened.s.hasPc, bytes: opened.s.bytes }));
   const pcFile = opened.pc;
 
   // the example's file stores no quality map (its kind dimmed), so the map is its patterns'

@@ -948,7 +948,7 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
     var res: PlaneResult = .{ .start_pc = before.pc, .start_ncc = fit.ncc, .n_patterns = @intCast(n) };
     const trust = s.plane_trust * sz[0];
     const pts = try a.alloc(plane_mod.Point, n);
-    const R = e.calibration.rotation(&before);
+    const R = before.rotation();
     // a source's place, t, against (PCx · aspect, PCy, PCz): t = H R D y + const (geometry.translationFor)
     const M: rot.Mat3 = .{ -R[1], -R[0], R[2], -R[4], -R[3], R[5], -R[7], -R[6], R[8] };
     const kind: plane_mod.Kind = if (s.plane_kind == .projective) .projective else .affine;
@@ -984,7 +984,7 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
         } else P = plane_mod.fitModel(model, pts, fr) orelse return error.TooFewFitPatterns;
     }
     const signs = e.scanSigns();
-    var said = plane_mod.saidWithNominal(P, &before, e.calibration.nominal(&before), info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
+    var said = plane_mod.said(P, &before, info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
     if (model == .centre) said.pc = try stepsKept(fit, pts, fr, aspect, &before, said.pc, a);
     return finishPlane(e, fit, &res, &before, P, model, full, kind, pts, fr, aspect, said, info);
 }
@@ -993,7 +993,7 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
 /// pattern centre at the map's middle is the model's (`pc`: where the fit patterns stand on
 /// average) less where the steps put them on average, each weighed as in the fit.
 fn stepsKept(fit: *const Fit, pts: []const plane_mod.Point, fr: plane_mod.Frame, aspect: f64, before: *const Geometry, pc: [3]f64, a: std.mem.Allocator) ![3]f64 {
-    const R = fit.e.calibration.rotation(before);
+    const R = before.rotation();
     const by_steps = try a.dupe(plane_mod.Point, pts);
     for (by_steps, 0..) |*pt, b| {
         const at = Geometry.pcOf(R, fit.base[b], fit.sz[0], fit.sz[1]);
@@ -1011,7 +1011,7 @@ fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, kind: plane_mod.K
     const s = &e.set;
     const n = fit.n;
     const sz = fit.sz;
-    const R = e.calibration.rotation(&fit.geo0);
+    const R = fit.geo0.rotation();
     const info_cols = cols;
     for (0..n) |b| {
         const pc = Geometry.pcOf(R, rot.add(fit.base[b], fit.shift[b]), sz[0], sz[1]);
@@ -1131,7 +1131,7 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
             }
             if (!any) continue;
             const Pg = plane_mod.fitModel(model, pts, fr) orelse continue;
-            const w = plane_mod.saidWithNominal(Pg, &before, e.calibration.nominal(&before), info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
+            const w = plane_mod.said(Pg, &before, info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
             val[got] = .{ w.rot[0], w.rot[1], w.rot[2], w.step[0], w.step[1], w.skew, w.pc[0], w.pc[1], w.pc[2] };
             for (0..9) |i| mean[i] += val[got][i];
             got += 1;
@@ -1178,7 +1178,7 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
     e.plane_points.clearRetainingCapacity();
     var sq: [3]f64 = .{ 0, 0, 0 };
     var used: f64 = 0;
-    const R_before = e.calibration.rotation(&before);
+    const R_before = before.rotation();
     for (pts, 0..) |pt, b| {
         // (one centre: where the geometry now puts the source, by the scan's steps)
         const pc = if (model == .centre) rot.add(rot.sub(Geometry.pcOf(R_before, fit.base[b], fit.sz[0], fit.sz[1]), before.pc), said.pc) else plane_mod.at(P, pt.row, pt.col);
@@ -1200,7 +1200,7 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
     const quats = try gpa.alloc(f32, 4 * n);
     errdefer gpa.free(quats);
     const nccs = try gpa.alloc(f32, n);
-    const R0 = e.calibration.nominal(&before);
+    const R0 = before.nominal();
     const frame_rot = rot.qmul(rot.so3Exp(rot.matVec(R0, before.rot)), rot.qconj(rot.so3Exp(rot.matVec(R0, e.geo.rot))));
     for (0..n) |k| {
         const p: usize = @intCast(fit.phase[k]);
