@@ -5,8 +5,8 @@
 The browser's `.h5` button and Python `solver.export("results.h5")` write:
 
 - `Scan 1/EBSD`: the selected result, in raster order with the phase metadata
-  of the ANG. Its orientations are in the convention the `.ang` is written in
-  (the engine's, or one identified or set). `zebsdsolve/Frame` names that
+  of the ANG. Its orientations are in the engine's frame, as the `.ang`'s are,
+  whatever convention was identified or set. `zebsdsolve/Frame` names that
   frame and where the map lies in it (columns and rows as the frame's axes and
   the MTEX setting that reads them, or that none holds for a mirrored raster). Euler angles are
   radians; map steps are micrometres; lattice lengths are angstroms and lattice

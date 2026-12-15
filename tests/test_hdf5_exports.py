@@ -223,6 +223,18 @@ class Exports(unittest.TestCase):
         ang=self.out/'results.ang'; h5=self.out/'results.h5'
         self.s.export(ang); self.s.export(h5)
         records = np.loadtxt(ang)
+        # both stay in the engine's frame whatever convention is set
+        set_ang=self.out/'results-set.ang'; set_h5=self.out/'results-set.h5'
+        self.s.frame = {'axes': [2, -1, 3], 'active': False, 'crystal': 'x_astar_z_c'}
+        try:
+            self.s.export(set_ang); self.s.export(set_h5)
+        finally:
+            self.s.frame = None
+        self.assertEqual(set_ang.read_bytes(), ang.read_bytes())
+        with h5py.File(h5) as f, h5py.File(set_h5) as g:
+            self.assertEqual(g['zebsdsolve/Frame'][()], f['zebsdsolve/Frame'][()])
+            for key in ['Phi1', 'Phi', 'Phi2']:
+                np.testing.assert_array_equal(g['Scan 1/EBSD/Data/'+key][()], f['Scan 1/EBSD/Data/'+key][()])
         with h5py.File(h5) as f:
             data = f['Scan 1/EBSD/Data']
             valid = np.asarray(self.snapshot['results']['phase']) >= 0

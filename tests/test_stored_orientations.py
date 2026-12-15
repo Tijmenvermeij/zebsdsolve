@@ -416,9 +416,9 @@ class StoredOrientations(unittest.TestCase):
         """An Oxford acquisition scanned unturned and turned half round: the same convention
         found (CS1 is the detector's, not the raster's), its pattern centres moving the other
         way, the .h5oina's phases 1..N and the frame set before it unchanged after; the .ang in
-        the convention in use, its "# MAP" line the MTEX setting that reads that frame for the
-        scan's turn (engine's: 2 turned half round, 1 unturned; CS1: 4 and 3), changing nothing
-        written; the .ctf in CS1 while the convention is the engine's, as AZtec writes it; and
+        the engine's frame whatever convention is found or set, its "# MAP" line the MTEX
+        setting that reads it for the scan's turn (2 turned half round, 1 unturned), changing
+        nothing written; the .ctf in CS1 while the convention is the engine's, as AZtec writes it; and
         Oxford's convention written where the acquisition's orientations do not tell theirs."""
         def ang(path):
             lines = path.read_text().splitlines()
@@ -451,24 +451,23 @@ class StoredOrientations(unittest.TestCase):
                 self.assertEqual(s.frame, before)
                 found = s.identify_frame()
                 ph = s.results()["phase"].reshape(-1)
-                # an identification installs its convention: the .ang and .ctf are written in it
+                # an identification installs its convention: the .ang stays the engine's
                 self.assertTrue(found["installed"])
                 self.assertEqual(s.frame["axes"], [2, -1, 3])
                 s.export(base.with_name(base.name + "-identified.ang"))
                 s.export(base.with_name(base.name + "-identified.ctf"))
-                # one set is written as it is (a frame saved with the former "explicit" flag
+                # nor does one set change it (a frame saved with the former "explicit" flag
                 # is taken, the flag ignored)
                 s.frame = {**PLANTED["oxford"], "explicit": False}
                 s.export(base.with_name(base.name + "-set.ang"))
             finally:
                 s.close()
-            self.assertEqual(base.with_name(base.name + "-identified.ang").read_text(), base.with_name(base.name + "-set.ang").read_text())
+            for other in ("-identified.ang", "-set.ang"):
+                self.assertEqual(base.with_name(base.name + other).read_text(), base.with_suffix(".ang").read_text())
             self.assertEqual(base.with_name(base.name + "-identified.ctf").read_text(), base.with_suffix(".ctf").read_text())
-            for suffix, frame, where in (("", engine_frame, "columns -Y, rows -X (MTEX setting 2)" if turn else "columns +Y, rows +X (MTEX setting 1)"),
-                                         ("-identified", cs1_frame, "columns -X, rows +Y (MTEX setting 4)" if turn else "columns +X, rows -Y (MTEX setting 3)")):
-                head = ang(base.with_name(base.name + suffix + ".ang"))[0]
-                self.assertIn(f"# FRAME: {frame}", head)
-                self.assertIn(f"# MAP: {where}", head)
+            head = ang(base.with_suffix(".ang"))[0]
+            self.assertIn(f"# FRAME: {engine_frame}", head)
+            self.assertIn("# MAP: " + ("columns -Y, rows -X (MTEX setting 2)" if turn else "columns +Y, rows +X (MTEX setting 1)"), head)
             f = found["frame"]
             self.assertEqual((f["axes"], f["active"], f["crystal"]), ([2, -1, 3], False, "x_astar_z_c"), f"{label}: {f['text']}")
             with h5py.File(base.with_suffix(".h5oina"), "r") as h:

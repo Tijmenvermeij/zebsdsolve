@@ -436,7 +436,8 @@ try {
   check("the map says what its colours mean", idx.key.w > 20 && idx.key.names === "001 101 111", `an inverse pole figure key ${idx.key.w} px wide, corners ${idx.key.names}`);
   // the frame the exports write in: the engine's own, named beside the export buttons (the
   // example stores no orientations of its own to find another); kikuchipy's orientations found
-  // in it; one set by hand written into the .ang and found again from it, no misorientation left
+  // in it; one set by hand written into the .ctf and found again from it, no misorientation left,
+  // the .ang unchanged by it
   const fr = await evaluate(`
     const ze = window.ze;
     const readout0 = document.getElementById("frame-readout").textContent;
@@ -446,31 +447,32 @@ try {
     for (let i = 0; i < ref.length / 4; i++) { euler.push(...ze.reduced(0, ref.subarray(4 * i, 4 * i + 4)).euler); zeros.push(0); }
     const kik = await ze.identifyFrame(euler, zeros);
     const mapOf = (t) => t.split("\\n").find((l) => l.startsWith("# MAP:"));
-    const map0 = mapOf(new TextDecoder().decode(ze.exportText("ang")));
+    const ang0 = new TextDecoder().decode(ze.exportText("ang"));
+    const map0 = mapOf(ang0);
     // (a frame saved with the former "explicit" flag is taken, the flag ignored)
     ze.frame = { axes: [2, -1, 3], active: true, crystal: "x_a_z_cstar", explicit: false };
-    const text = new TextDecoder().decode(ze.exportText("ang"));
-    const line = text.split("\\n").find((l) => l.startsWith("# FRAME:"));
-    const map1 = mapOf(text);
-    const rows = text.split("\\n").filter((l) => l && !l.startsWith("#")).map((l) => l.trim().split(/\\s+/).map(Number));
+    const sameAng = new TextDecoder().decode(ze.exportText("ang")) === ang0;
+    const lines = new TextDecoder().decode(ze.exportText("ctf")).split("\\n");
+    const line = lines.find((l) => l.startsWith("Prj"));
+    const rows = lines.slice(lines.findIndex((l) => l.startsWith("Phase\\tX")) + 1).filter(Boolean).map((l) => l.split("\\t").map(Number));
     ze.frame = null;
-    const back = await ze.identifyFrame(rows.flatMap((r) => r.slice(0, 3)), rows.map((r) => (r[0] > 6.3 ? -1 : r[7])));
+    const back = await ze.identifyFrame(rows.flatMap((r) => r.slice(5, 8).map((a) => a * Math.PI / 180)), rows.map((r) => (r[0] === 0 ? -1 : r[0])));
     const pick = document.getElementById("frame-pick");
     pick.value = "engine";
     pick.dispatchEvent(new Event("change"));
     // an .h5oina is made only from an Oxford acquisition: not from this one
     let h5oina = "";
     try { await ze.exportH5oina(); } catch (e) { h5oina = String(e.message || e); }
-    return { readout0, fileOff, map0, map1, kik: { axes: kik.frame.axes, median: kik.median_deg, mis: Math.hypot(...kik.misorientation) * 180 / Math.PI }, line, back: { axes: back.frame.axes, active: back.frame.active, mis: Math.hypot(...back.misorientation), median: back.median_deg }, after: ze.frame.text,
+    return { readout0, fileOff, map0, sameAng, kik: { axes: kik.frame.axes, median: kik.median_deg, mis: Math.hypot(...kik.misorientation) * 180 / Math.PI }, line, back: { axes: back.frame.axes, active: back.frame.active, mis: Math.hypot(...back.misorientation), median: back.median_deg }, after: ze.frame.text,
       h5oina, h5oinaOff: document.getElementById("btn-h5oina").disabled };`);
-  check("the exports' frame is named, found from orientations, and written into the .ang",
+  check("the exports' frame is named, found from orientations, and written into the .ctf, not the .ang",
     /^frameX \+x Y \+y Z \+z, passive, X\|\|a Z\|\|c\*$/.test(fr.readout0) && fr.fileOff && fr.kik.axes.join() === "1,2,3" && fr.kik.median < 0.6 && fr.kik.mis < 0.3
-    && fr.line === "# FRAME: X +y Y -x Z +z, active, X||a Z||c*"
-    && fr.map0 === "# MAP: columns -Y, rows -X (MTEX setting 2)" && fr.map1 === "# MAP: columns -X, rows +Y (MTEX setting 4)"
+    && /frame X \+y Y -x Z \+z, active, X\|\|a\* Z\|\|c; map columns -X, rows \+Y \(MTEX setting 4\)/.test(fr.line)
+    && fr.map0 === "# MAP: columns -Y, rows -X (MTEX setting 2)" && fr.sameAng
     && fr.back.axes.join() === "2,-1,3" && fr.back.active && fr.back.mis < 1e-4 && fr.back.median < 0.01 && fr.after === "X +x Y +y Z +z, passive, X||a Z||c*"
     && /NotAnOxfordAcquisition/.test(fr.h5oina) && fr.h5oinaOff, JSON.stringify(fr));
   // the kikuchipy h5ebsd: an HDF5 file whose end is every pattern as the scan stores it, the
-  // same whatever frame the .ang and .ctf are written in (kikuchipy's is the format's own)
+  // same whatever frame the .ctf is written in (kikuchipy's is the format's own)
   const h5 = await evaluate(`
     const ze = window.ze;
     let pieces = 0;

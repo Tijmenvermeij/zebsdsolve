@@ -92,12 +92,18 @@ notes.
   their convention clearly, Oxford's CS1 is written if it is the best found or
   none could be found, and `/zebsdsolve/Convention Source` says which; if the
   best is another convention the export is refused, naming it. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
-- `.ang` and EMSphInx `.h5` orientations are written in the convention in use
-  (the engine's, or one identified or set), as upstream writes them. The `.ang`
+- `.ang` and EMSphInx `.h5` orientations are always written in the engine's
+  frame (X ∥ a, Z ∥ c*), whatever convention was identified or set, and the
+  `.ctf`'s crystal axes are always X ∥ a*, Z ∥ c: what each format's readers
+  take on a hexagonal cell. Export again: hexagonal and trigonal `.ang` and
+  `.h5` files written after Oxford's convention was identified (30° off about c),
+  and non-Oxford `.ctf` files of hexagonal, trigonal, monoclinic or triclinic
+  phases written in the engine's frame. A monoclinic `.ang` or `.h5` stays
+  X ∥ a, which some readers take as X ∥ a*: export those as `.h5oina` or `.ctf`. The `.ang`
   header gains `# MAP: columns, rows (MTEX setting N)` and the `.h5`'s
   `zebsdsolve/Frame` the same relation: which MTEX setting reads the written
-  frame for the scan's turn (the engine's frame: 2 turned half round, 1
-  unturned; CS1: 4 and 3). It changes nothing written. An Oxford `.ctf` written
+  frame for the scan's turn (2 turned half round, 1
+  unturned). It changes nothing written. An Oxford `.ctf` written
   while the convention is the engine's is in CS1 as AZtec writes it, its `Prj`
   line naming the frame, the map relation and the scan rotation. `.ang`,
   `.ctf` and `.h5` exported from calibrated Oxford scans before this change

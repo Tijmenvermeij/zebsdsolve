@@ -42,8 +42,8 @@ fn quat(q: anytype, framed: ?convention.Frame, transform: ?rot.Quat, crystal: ro
 }
 
 /// `requested`: the engine-to-output sample frame (active wxyz). Without one the orientations
-/// are in the engine's convention, as the .ang writes them (`Engine.convention`), named with
-/// where the map lies in it under "frame".
+/// are in the engine's own frame, as the .ang writes them, named with where the map lies in it
+/// under "frame".
 pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const info = try e.info();
     if (!e.res.last_run_consistent) return error.MixedIndexingContextsReindexScan;
@@ -52,7 +52,7 @@ pub fn snapshot(e: *engine.Engine, requested: ?rot.Quat) ![]u8 {
     const geometry = context.geometry;
     if (e.phases.items.len == 0) return error.NoPhases;
     for (e.phases.items) |p| if (p.master.lattice == null) return error.MissingPhaseLattice;
-    const tied: ?convention.Frame = if (requested != null) null else e.convention;
+    const tied: ?convention.Frame = if (requested != null) null else convention.Frame{};
     const transform = requested;
     const crystal = try e.gpa.alloc(rot.Quat, e.phases.items.len);
     defer e.gpa.free(crystal);
