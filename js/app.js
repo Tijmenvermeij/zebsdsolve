@@ -1479,16 +1479,20 @@ function drawMapOverlay() {
   }
   if ($("show-fit").checked && fitStep) {
     const cells = st.fit ? st.fit.cells : fitLattice();
-    // (a few fit patterns are rings; a dense lattice, the plane's, a light dotting that leaves the map legible)
     const spacing = Math.sqrt((rows * cols) / Math.max(cells.length, 1));
     const dense = cells.length > 150;
-    const rad = dense ? Math.min(1.8 * u, 0.25 * spacing) : 3.5 * u;
-    const fill = st.fit ? "#7fbf6e" : dense ? "var(--bad)" : "none";
-    const stroke = dense ? "none" : st.fit ? "#0a0a0b" : "var(--bad)";
+    const rad = dense ? Math.min(2.4 * u, 0.25 * spacing) : 5 * u;
+    const red = "#ff3b45", green = "#2bff5e", outline = "#06140a";
     cells.forEach((c, b) => {
-      // (after a plane fit, the patterns it left out are hollow red rings)
-      const out = st.fit?.used && !st.fit.used[b];
-      over.append(svg("circle", { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad, fill: out ? "none" : fill, "fill-opacity": dense ? 0.75 : 1, stroke: out ? "var(--bad)" : stroke, "stroke-width": out ? 1.5 * u : u }));
+      const marker = { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad };
+      // (after a fit, its patterns filled green; those a plane fit left out, like the lattice before a fit, hollow red rings)
+      if (st.fit && (!st.fit.used || st.fit.used[b])) {
+        over.append(svg("circle", { ...marker, fill: green, stroke: outline, "stroke-width": dense ? Math.min(0.6 * u, rad / 3) : 1.5 * u }));
+      } else {
+        const ring = (stroke, width) => svg("circle", { ...marker, fill: "none", stroke, "stroke-width": width });
+        const width = dense ? Math.min(u, rad / 2) : 2 * u;
+        over.append(ring(outline, 2 * width), ring(red, width));
+      }
     });
   }
   if (st.cell >= 0) {

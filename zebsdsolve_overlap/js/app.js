@@ -1520,13 +1520,13 @@ function drawMapOverlay() {
     const cells = st.fit ? st.fit.cells : fitLattice();
     const spacing = Math.sqrt((rows * cols) / Math.max(cells.length, 1));
     const dense = cells.length > 150;
-    const rad = dense ? Math.min(2.3 * u, 0.29 * spacing) : 5 * u;
-    const red = "#ff474d", green = "#7fbf6e", outline = "#160b0b";
+    const rad = dense ? Math.min(2.4 * u, 0.25 * spacing) : 5 * u;
+    const red = "#ff3b45", green = "#2bff5e", outline = "#06140a";
     cells.forEach((c, b) => {
       const marker = { cx: (c % cols) + 0.5, cy: Math.floor(c / cols) + 0.5, r: rad };
       // (after a fit, its patterns filled green; those a plane fit left out, like the lattice before a fit, hollow red rings)
       if (st.fit && (!st.fit.used || st.fit.used[b])) {
-        over.append(svg("circle", { ...marker, fill: green, stroke: outline, "stroke-width": dense ? Math.min(0.7 * u, rad / 2) : 1.5 * u }));
+        over.append(svg("circle", { ...marker, fill: green, stroke: outline, "stroke-width": dense ? Math.min(0.6 * u, rad / 3) : 1.5 * u }));
       } else {
         const ring = (stroke, width) => svg("circle", { ...marker, fill: "none", stroke, "stroke-width": width });
         const width = dense ? Math.min(u, rad / 2) : 2 * u;
