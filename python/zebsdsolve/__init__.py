@@ -837,7 +837,8 @@ class Solver:
         GPU joint nonnegative projection fitting. residual_method can override the
         search for residuals. Hybrid and Dictionary PCA return one candidate per phase.
 
-        Arrays are cell-major, with a component axis (n, K[, 4]). Amplitudes and
+        Arrays are cell-major, with a component axis (n, K[, 4]). Quaternions are wxyz,
+        sample to crystal, in the engine's frame (X on a, Z on c*), as the .ang's. Amplitudes and
         fractions describe the fixed, once-prepared pattern domain; they are not
         physical phase fractions or the legacy GUI blur/gain objective. Correlated
         templates (|rho| >= .995) retain identities but have NaN fractions. Proposal

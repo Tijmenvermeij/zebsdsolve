@@ -153,6 +153,7 @@ assert.deepEqual(requestOptions.at(-1).minStageImprovement,[0.01,null,null]);
 assert.deepEqual(ui.result.metadata.requested_min_stage_improvement,[0.01,null,null]);
 assert.deepEqual(ui.result.metadata.stage_gate.minimum,[0.01,null,null]);
 assert.equal(ui.result.metadata.stop_reasons[13],'Insufficient ΔSSE');
+assert.equal(ui.result.metadata.quaternion_frame,'X +x Y +y Z +z, passive, X||a Z||c*');
 $('overlap-stage-2').value='0.02';$('overlap-stage-2').listeners.change();
 assert.ok(!$('overlap-readout').textContent.startsWith('Context changed'),'a next-search gate must not stale the completed run');
 assert.deepEqual(ui.result.metadata.stage_gate.minimum,[0.01,null,null]);

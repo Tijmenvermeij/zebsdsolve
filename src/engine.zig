@@ -2149,7 +2149,7 @@ pub const Engine = struct {
         return self.placeWithSigns(geo, cell, lv, self.scanSigns());
     }
 
-    fn placeWithSigns(self: *const Engine, geo: *const Geometry, cell: u64, lv: Level, signs: [2]i32) !rot.Vec3 {
+    pub fn placeWithSigns(self: *const Engine, geo: *const Geometry, cell: u64, lv: Level, signs: [2]i32) !rot.Vec3 {
         const i = try self.info();
         const sz = try self.sizeOf(lv);
         const row: f64 = @floatFromInt(cell / i.cols);
@@ -3458,7 +3458,7 @@ pub const Engine = struct {
         const key = self.resultsKey();
         if (self.res.key != 0 and self.res.key != key) {
             self.res.clear();
-            self.events.log("index: the geometry or the phases differ from those the map was indexed under: its results are replaced", .{});
+            self.events.log("index: the geometry, the scan's signs or the phases differ from those the map was indexed under: its results are replaced", .{});
         }
         self.res.key = key;
         const cells = try self.regionCells();

@@ -12,6 +12,8 @@ notes.
 
 ### Overlap indexing
 
+- The exported `_overlap.json` names its orientations' frame (`quaternion_frame`):
+  the engine's, as the `.ang`'s.
 - Keep one overlap model: `ze_overlap_cells`, `ze_overlap_inspect` and `ze_overlap_fit`
   replace the v1–v6 entry points and their version queries. The source-DC gain
   (`gain_domain` / `gainDomain`) and the greedy V4/V5 discovery are gone; every
@@ -92,6 +94,9 @@ notes.
   their convention clearly, Oxford's CS1 is written if it is the best found or
   none could be found, and `/zebsdsolve/Convention Source` says which; if the
   best is another convention the export is refused, naming it. Python's `engine_to_cs1` and `phase_id_map` are no longer taken.
+- `.h5oina` writes the geometry its orientations were indexed with. A geometry or
+  scan signs changed after indexing were written beside them until re-indexing;
+  the other formats already kept the indexed ones.
 - `.ang` and EMSphInx `.h5` orientations are always written in the engine's
   frame (X ∥ a, Z ∥ c*), whatever convention was identified or set, and the
   `.ctf`'s crystal axes are always X ∥ a*, Z ∥ c: what each format's readers

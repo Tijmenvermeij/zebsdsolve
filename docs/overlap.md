@@ -429,7 +429,12 @@ Component maps keep slots stable; selecting a pixel regenerates the
 prepared-domain inspection images above. Result batches commit only on successful
 completion; cancelled or stale work does not become a partial result tile.
 Component export is versioned results JSON with provenance/arrays and nested
-metadata, distinct from settings-project JSON. There is no component-result
+metadata, distinct from settings-project JSON. Its orientations, like those
+`overlap_cells` returns, are in the engine's frame (X ∥ a, Z ∥ c\*;
+`metadata.quaternion_frame`), which is also the `.ang`'s and the EMSphInx
+`.h5`'s: compare them with those, not with a `.ctf` or `.h5oina`, which can be
+in another frame. The first component is usually the stored primary, but the
+order is not guaranteed. There is no component-result
 reimport yet. The result context is frozen against real input, preprocessing,
 geometry and phase-asset changes before inspection/export.
 
