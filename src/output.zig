@@ -140,11 +140,12 @@ fn tslSymmetry(laue: sym.Laue) u32 {
 }
 
 /// The results as text (caller frees): kind 0 EDAX/TSL .ang, 1 HKL .ctf. Orientations are
-/// Bunge angles of the stored quaternions (each in its phase's fundamental zone), written in
-/// the engine's convention (`Engine.convention`, convention.zig): its own frame (kikuchipy's: x
-/// on the surface toward the detector, z out of it, each master's crystal axes) unless one was
-/// identified from the maker's own orientations or set. The .ctf of an Oxford acquisition is in
-/// Oxford's CS1 as AZtec writes it (`h5oina.cs1`) while that convention is the engine's own.
+/// Bunge angles of the stored quaternions (each in its phase's fundamental zone). Neither format
+/// can say how its crystal axes sit on the lattice, so each is written with its maker's on a
+/// hexagonal cell. The .ang is always in the engine's own frame (kikuchipy's: x on the surface
+/// toward the detector, z out of it, X ∥ a, Z ∥ c*), whatever convention is in use. The .ctf is
+/// X ∥ a*, Z ∥ c, its sample axes the convention's in use (`Engine.convention`), or for an Oxford
+/// acquisition while that is the engine's own, Oxford's CS1 as AZtec writes it (`h5oina.cs1`).
 /// X, Y and the cells' order are the raster's as acquired in both. The headers name the frame
 /// and where the map lies in it (`Frame.mapAxes`: the MTEX setting that reads it), which
 /// changes nothing written. Cells not indexed carry the formats' own markers.
@@ -159,7 +160,11 @@ pub fn exportText(e: *Engine, kind: u32) ![]u8 {
         .file => |s| s.format == .h5_oxford,
         else => false,
     };
-    const frame: convention.Frame = if (kind == 1 and oxford and e.convention.isEngine()) h5oina.cs1 else e.convention;
+    var frame: convention.Frame = .{};
+    if (kind == 1) {
+        frame = if (oxford and e.convention.isEngine()) h5oina.cs1 else e.convention;
+        frame.crystal = .x_astar_z_c;
+    }
     var mapped: [96]u8 = undefined;
     var mw = std.Io.Writer.fixed(&mapped);
     try frame.mapAxes(signs).describe(&mw);
