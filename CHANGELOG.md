@@ -9,6 +9,9 @@ notes.
 - Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
   128 frequencies, and refinement of 8 iterations with steps of at most 1°.
 - The band pass's fine sigma defaults to 0.5 px (was 1 px).
+- The Geometry tab's fit patterns are easier to see on the map: bright green for
+  those a fit used, red rings for those it left out. **Fit PC** and **Fit plane**
+  sit with their own settings, under PC search and Plane.
 
 ### Overlap indexing
 

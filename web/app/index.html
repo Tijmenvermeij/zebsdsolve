@@ -136,10 +136,6 @@
           <div class="row">
             <button type="button" class="primary act" id="btn-fit-auto" title="From the geometry as it was given (by the file, or typed in): the vote for the pattern centre, then the simplest model of how the source moves over the scan that the map supports (one centre, a tilt line, the plane).">Auto fit geometry</button>
           </div>
-          <div class="row">
-            <button type="button" class="act" id="btn-fit-pc" title="One pattern centre for the whole map: tiers of candidates (PC search below), the fit patterns voting with their best correlation over all orientations.">Fit PC</button>
-            <button type="button" class="act" id="btn-fit-plane" title="The plane of source points, from the geometry as it stands: every fit pattern fitted by itself (orientation and source), then the affine or projective map of the scan's rows and columns through those points (Winkelmann et al. 2020; kikuchipy's fit_pc).">Fit plane</button>
-          </div>
           <dl class="kv" id="fit-readout"></dl>
           <details class="sub" id="plane-said-box" hidden>
             <summary>Fit details</summary>
@@ -155,6 +151,9 @@
 
           <h4>PC search</h4>
           <div class="fields" data-group="pcrange"></div>
+          <div class="row">
+            <button type="button" class="act" id="btn-fit-pc" title="One pattern centre for the whole map: tiers of candidates (the settings here), the fit patterns voting with their best correlation over all orientations. Patterns with no crystal (off the specimen, pores) vote too: keep the region on the specimen. Auto fit geometry leaves them out.">Fit PC</button>
+          </div>
           <details class="sub" id="pc-plan-box">
             <summary id="pc-plan-sum">Tiers</summary>
             <pre class="readout" id="pc-plan" title="What Fit PC searches, from the pattern centre in use: each tier's range and step, about the last tier's winner"></pre>
@@ -178,6 +177,9 @@
             <button type="button" class="mini" id="btn-geo-plane" disabled title="Back to one pattern centre and the scan's steps">drop</button>
           </div>
           <div class="fields" data-group="plane"></div>
+          <div class="row">
+            <button type="button" class="act" id="btn-fit-plane" title="The plane of source points, from the geometry as it stands: every fit pattern fitted by itself (orientation and source), then the affine or projective map of the scan's rows and columns through those points (Winkelmann et al. 2020; kikuchipy's fit_pc).">Fit plane</button>
+          </div>
           <details class="sub">
             <summary>Advanced</summary>
             <div class="fields" data-group="planemore"></div>
