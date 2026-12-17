@@ -17,7 +17,7 @@ try {
     document.getElementById('btn-example').click();
     await waitFor(()=>ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');
     await ze.idle;
-    ze.configure({static_background:'none',dynamic_background:'none',bandwidth:8,fit_bandwidth:8,master_smooth:0,refine_iters:1,batch:2,roi_x:0,roi_y:0,roi_w:4,roi_h:2});
+    ze.configure({method:'spherical',static_background:'none',dynamic_background:'none',bandwidth:8,fit_bandwidth:8,master_smooth:0,refine_iters:1,batch:2,roi_x:0,roi_y:0,roi_w:12,roi_h:8});
     const {FIELDS}=await import('/web/app/js/fields.js');
     const i=FIELDS.indexmore.findIndex(f=>f.key==='batch');
     if(i<0)throw Error('Missing batch field');
@@ -68,7 +68,7 @@ try {
     const exported=Array.from(f.get('Scan 1/EBSD/Data/Phase').value).filter(v=>v!==255).length;
     f.close();h.FS.unlink('/after-loss.h5');
     await new Promise(r=>setTimeout(r,250));
-    return {same,retained:actual.phase.filter(p=>p>=0).length,exported,ang:ang.length,h5:bytes.length,
+    return {same,total:12*8,committed:committed.phase.filter(p=>p>=0).length,retained:actual.phase.filter(p=>p>=0).length,exported,ang:ang.length,h5:bytes.length,
       probe,loss:ze.deviceLost,status:document.getElementById('status').textContent,
       readout:document.getElementById('index-readout').textContent,
       indexDisabled:document.getElementById('btn-index').disabled,
@@ -76,11 +76,13 @@ try {
       done:document.getElementById('tab-index').dataset.done,barHidden:document.getElementById('index-progress').hidden};
   `);
   assert.ok(result.same,'Every committed result field must survive loss unchanged');
-  assert.equal(result.retained,4);assert.equal(result.exported,4);
+  // The loss falls between the first committed batches and the end of the region.
+  assert.ok(result.committed>0&&result.committed<result.total,`Loss must interrupt a partly indexed region: ${result.committed} of ${result.total}`);
+  assert.equal(result.retained,result.committed);assert.equal(result.exported,result.committed);
   assert.ok(result.ang>100&&result.h5>1000&&result.exportEnabled);
   assert.ok(result.indexDisabled&&result.barHidden);assert.notEqual(result.done,'1');
-  assert.match(result.status,/GPU device lost.*4 indexed results retained/);
-  assert.match(result.readout,/Interrupted.*4 indexed results retained/);
+  assert.match(result.status,new RegExp(`GPU device lost.*(?<!\\d)${result.committed} indexed results retained`));
+  assert.match(result.readout,new RegExp(`Interrupted.*(?<!\\d)${result.committed} indexed results retained`));
   assert.doesNotMatch(result.status,/pattern_shape/);
   assert.equal(result.probe.nativePatternCalls,result.probe.atLoss.patterns);
   assert.equal(result.probe.nativeShapeCalls,result.probe.atLoss.shapes);

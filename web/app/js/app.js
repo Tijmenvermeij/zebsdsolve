@@ -294,6 +294,12 @@ const sweepLabel = (p) => (p.method === "spherical" ? `spherical ${p.bandwidth}`
 
 async function applySetting(key, value) {
   if (!gpuAvailable()) return;
+  if (st.busy) { // (the keyboard still reaches a field then)
+    fields.show(st.settings);
+    $("ipf-key").value = st.settings.ipf_colors;
+    $("bin-choices").value = String(st.settings.binning);
+    return;
+  }
   if (key === "stored_patterns" && st.scan?.storedKinds.length === 2 && st.sourceFiles.length) {
     const hints = { ...st.sourceOpenHints };
     if (isOxfordH5(st.scan.format)) hints.oxford_patterns = value;
@@ -865,17 +871,30 @@ function phasesChanged() {
   showAngle();
 }
 
+/** Add each file's phase; a refused one leaves the others loaded. Whether all were taken. */
 async function addPhases(files) {
-  if (!gpuAvailable()) return;
+  if (!gpuAvailable()) return false;
+  let taken = false;
   await busy("reading master pattern…", async () => {
-    for (const f of files) { await st.ze.addPhase(f); st.phaseFiles.push({ file: f, on: true, info: null }); }
+    const refused = [];
+    for (const f of files) {
+      try { await st.ze.addPhase(f); st.phaseFiles.push({ file: f, on: true, info: null }); }
+      catch (e) {
+        if (st.gpuLost) throw e;
+        refused.push(`${f.name}: ${String(e.message || e).replace(/^(add_phase: )+/, "")}`);
+      }
+    }
+    if (refused.length === files.length) throw new Error(refused.join("; "));
     // the one just added is looked at (with no scan open, in the master view that takes the window)
     st.phase = st.masterSrc = st.ze.phases.length - 1;
     st.half = null;
     phasesChanged();
     if (!st.scan) selectTab("simulate");
     selectDock("master");
+    if (refused.length) throw new Error(refused.join("; "));
+    taken = true;
   });
+  return taken;
 }
 
 /** Remove one phase: the engine drops them all and takes the others again. */
@@ -2329,7 +2348,8 @@ function isMaster(f) {
  *  side files, master patterns. The project's settings go in before the scan opens (they may
  *  say how to read it) and its geometry after (over what the scan's file gives). */
 async function takeFiles(files) {
-  if (!gpuAvailable() || st.busy || st.batchRunning) return;
+  if (!gpuAvailable()) return;
+  if (st.busy || st.batchRunning) { log(`busy, not opened: ${files.map((f) => f.name).join(", ")}`, true); return; }
   const cifs = files.filter((f) => /\.cif$/i.test(f.name));
   if (cifs.length) {
     loadCif(await cifs[0].text(), cifs[0].name);
@@ -2381,7 +2401,7 @@ async function takeFiles(files) {
     }
   }
   if (scans.length && !await openScan(scans, project?.settings, project?.opening_hints, project?.source_files)) return;
-  if (masters.length) await addPhases(masters);
+  const phasesTaken = !masters.length || await addPhases(masters);
   if (project && !st.gpuLost) {
     if (project.geometry && !acceptsGeometryConvention(st.scan, project.geometry_convention)) {
       const message = "This project was saved with the former Oxford geometry. Its settings and phases are loaded, not its geometry or frame. Fit, index and save it again.";
@@ -2394,7 +2414,7 @@ async function takeFiles(files) {
     }
     const taken = [project.settings && "settings", project.geometry && "geometry", project.frame && "frame"].filter(Boolean).join(" and ");
     log(`project ${projects[0].name}: ${taken} taken`);
-    if (!st.busy) status(`${projects[0].name}: ${taken} taken`);
+    if (!st.busy && phasesTaken) status(`${projects[0].name}: ${taken} taken`);
     updateEnabled();
   }
 }

@@ -9,6 +9,18 @@ notes.
 - Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
   128 frequencies, and refinement of 8 iterations with steps of at most 1°.
 - The band pass's fine sigma defaults to 0.5 px (was 1 px).
+- A master pattern that does not show the symmetry it declares is refused, with the
+  reason; it was indexed under a lower symmetry without a word. So are masters with
+  values that are not numbers, an empty hemisphere, hemispheres of different size
+  (a crash before) or an incomplete sector. Use a better master, or declare the
+  symmetry the master has. Cubic masters on a coarse grid, the app's own included, are
+  no longer taken for tetragonal.
+- The first origin choice of space groups 50, 133, 134, 137, 138 and 142 had wrong
+  operators, so a crystal given in it was read as another one. A CIF's ":1" next to an IT
+  number is no longer ignored, and a CIF that puts atoms on top of each other is
+  refused. A site of occupancy 0 is empty; it was taken as fully occupied.
+- Adding several masters loads the good ones and names the refused ones. A project
+  no longer hides a refused master, and settings cannot change while indexing.
 - The Geometry tab's fit patterns are easier to see on the map: bright green for
   those a fit used, red rings for those it left out. **Fit PC** and **Fit plane**
   sit with their own settings, under PC search and Plane.

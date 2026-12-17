@@ -47,7 +47,7 @@ try {
     require(ze.geometry.stepXUm===.025 && ze.geometry.stepYUm===.05,'ANG scan steps missing');
     require(ze.scan.hasPc,'ANG PC was not imported');
     require(ze.geometry.pc.every((v,i)=>Math.abs(v-[.43,.28,.61][i])<1e-12),'EDAX ANG PC convention was wrong on rectangular detector');
-    const pcFact=[...document.querySelectorAll('#scan-facts dt')].find(el=>el.textContent==='pattern centre');require(pcFact?.nextElementSibling.textContent==='from the file','Imported PC not reported in GUI');
+    const pcFact=[...document.querySelectorAll('#scan-facts dt')].find(el=>el.textContent==='PC');require(pcFact?.nextElementSibling.textContent.trim().split(/\\s+/).join()==='0.4300,0.2800,0.6100','Imported PC not reported in GUI');
     await waitFor(()=>document.querySelector('#map-kind [data-kind=quality]').textContent.toLowerCase().includes('image quality'));
   `);
   console.error('UP1 + ANG: second chooser, grid, scan steps and stored IQ passed');
