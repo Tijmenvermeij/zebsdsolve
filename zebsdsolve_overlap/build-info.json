@@ -1,10 +1,10 @@
 {
-  "source_revision": "f034b086e82901a1a9a2a66774d7d293ec7b9399",
+  "source_revision": "340804ed2607f9c1242c8226f65f06dc42ad251f",
   "source_dirty": false,
   "sha256": {
-    "index.html": "a97e706d75812ceb76516ee297eb219ac11021dc967c7798e036acc686f829ac",
-    "js/app.js": "0e63f3d4cba34ecc2b1cf9f1653c5e6fa786ba1cd34ee9f445e39fd0b6820534",
+    "index.html": "bcc7a9b078f78774b2bf23ede938447e86182b06874c5fccd47b71fc94d7a24e",
+    "js/app.js": "e46141faad6486092f108f61ad20003ca51e0a8e113fcf6e6c266a3ad3f27ba5",
     "zebsdsolve/zebsdsolve.js": "05c90e19f5c502acda92a031c15fda9a1681d06a09c557fc53b0bbdb3af2b891",
-    "zebsdsolve/zebsdsolve.wasm": "567788548960793b4331715e52af430922bf39c1f2a97fe114e38550c9c3cc79"
+    "zebsdsolve/zebsdsolve.wasm": "219b5c3496ed618c34aed0fc718912ceeaedbdbcece383cf5536f75baba5cabc"
   }
 }
