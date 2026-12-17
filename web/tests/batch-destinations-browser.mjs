@@ -33,7 +33,7 @@ try {
       await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0'&&document.getElementById('scan-meta').textContent.startsWith('same-scan.h5'));await ze.idle;
     };
     window.addSource=async(index,count)=>{
-      await loadSource(index);ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});
+      await loadSource(index);ze.configure({method:'spherical',bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});
       await ze.index();expected.push(ze.exportSnapshot());document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===count);
     };
     await addSource(0,1);await addSource(1,2);

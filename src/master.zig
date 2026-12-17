@@ -34,6 +34,15 @@ pub const CrystalFrame = enum {
     }
 };
 
+/// Why the last master was refused (error.MasterRefused).
+pub var last_why: []const u8 = "";
+var why_buf: [320]u8 = undefined;
+
+fn refuse(comptime fmt: []const u8, args: anytype) error{MasterRefused} {
+    last_why = std.fmt.bufPrint(&why_buf, fmt, args) catch "the master pattern is not usable";
+    return error.MasterRefused;
+}
+
 pub const Master = struct {
     gpa: Allocator,
     name: []u8,
@@ -63,6 +72,8 @@ pub const Master = struct {
     /// its symmetry as measured, in its own crystal frame: the rotations every orientation is
     /// reduced by, and the frame they are about (`measureSymmetry`)
     setting: sym.Setting = .{},
+    /// unfolded from a sector by `ops`, which therefore hold by construction
+    unfolded: bool = false,
 
     /// File headers retain the declared phase class independently of the symmetry
     /// measured for native indexing. This derives metadata only; no operators change.
@@ -92,6 +103,44 @@ pub const Master = struct {
         return lambert.sample(if (v[2] >= 0) self.north(self.raw) else self.south(self.raw), self.side, uv[0], uv[1]);
     }
 
+    /// The raw master averaged over a round Gaussian cap of 1.5 grid steps about `v`. It commutes
+    /// with every rotation, and drops the detail too fine for the grid, which no two directions share.
+    fn capAt(self: *const Master, v: rot.Vec3) f64 {
+        const n = 32;
+        const sigma = 1.5 * @sqrt(2 * std.math.pi) / @as(f64, @floatFromInt(self.side - 1));
+        const a = rot.normalize(rot.cross(v, if (@abs(v[2]) < 0.9) .{ 0, 0, 1 } else .{ 1, 0, 0 }));
+        const b = rot.cross(v, a);
+        var sum: f64 = 0;
+        for (0..n) |j| {
+            const r = sigma * @sqrt(-2 * @log(1 - (@as(f64, @floatFromInt(j)) + 0.5) / n));
+            const ph = @as(f64, @floatFromInt(j)) * 2.399963229728653; // the golden angle
+            var w = v;
+            for (&w, a, b) |*x, ak, bk| x.* += r * (@cos(ph) * ak + @sin(ph) * bk);
+            sum += self.rawAt(rot.normalize(w));
+        }
+        return sum / n;
+    }
+
+    /// Correlation of the master with itself turned by `g`, over `dirs`.
+    fn selfCorrelation(self: *const Master, dirs: []const rot.Vec3, g: rot.Mat3, comptime at_: fn (*const Master, rot.Vec3) f64) f64 {
+        var sa: f64 = 0;
+        var sb: f64 = 0;
+        var saa: f64 = 0;
+        var sbb: f64 = 0;
+        var sab: f64 = 0;
+        for (dirs) |d| {
+            const a = at_(self, d);
+            const b = at_(self, rot.matVec(g, d));
+            sa += a;
+            sb += b;
+            saa += a * a;
+            sbb += b * b;
+            sab += a * b;
+        }
+        const n: f64 = @floatFromInt(dirs.len);
+        return (sab - sa * sb / n) / @sqrt(@max((saa - sa * sa / n) * (sbb - sb * sb / n), 1e-300));
+    }
+
     /// Find which point-group operators leave the raw master unchanged, by correlating it with
     /// itself over random directions, and from them its symmetry in its own setting. The
     /// candidates are the operators its file gives or its crystal implies (`ops` as loaded: in
@@ -99,7 +148,8 @@ pub const Master = struct {
     /// Laue class in the standard setting, each rotation and each with an inversion; only
     /// those the intensities obey are kept. A filter that does not commute with the crystal's
     /// symmetry is followed by an average over exactly these, and orientations are reduced by
-    /// their proper rotations. When they make no crystallographic group, nothing is reduced.
+    /// their proper rotations. A master that shows less than the symmetry it declares is refused:
+    /// it is not that crystal's, or not a good one.
     pub fn measureSymmetry(self: *Master) !void {
         const gpa = self.gpa;
         var found: std.ArrayList(rot.Mat3) = .empty;
@@ -109,21 +159,17 @@ pub const Master = struct {
         const n = 1500;
         const dirs = try gpa.alloc(rot.Vec3, n);
         defer gpa.free(dirs);
-        const base = try gpa.alloc(f64, n);
-        defer gpa.free(base);
-        var mean: f64 = 0;
-        for (0..n) |i| {
+        for (dirs) |*d| {
             // uniform on the sphere
             const z = 2 * r.float(f64) - 1;
             const phi = 2 * std.math.pi * r.float(f64);
             const st = @sqrt(@max(0.0, 1 - z * z));
-            dirs[i] = .{ st * @cos(phi), st * @sin(phi), z };
-            base[i] = self.rawAt(dirs[i]);
-            mean += base[i];
+            d.* = .{ st * @cos(phi), st * @sin(phi), z };
         }
-        mean /= n;
-        var var0: f64 = 0;
-        for (base) |b| var0 += (b - mean) * (b - mean);
+        const n_own = self.ops.len;
+        const declares = self.point_group != 0 or n_own != 0;
+        const want_laue = self.laue;
+        const want_rotation = self.rotation;
         var cands: std.ArrayList(rot.Mat3) = .empty;
         defer cands.deinit(gpa);
         try cands.appendSlice(gpa, self.ops);
@@ -135,7 +181,7 @@ pub const Master = struct {
                 try cands.append(gpa, g);
             }
         }
-        for (cands.items) |g| {
+        for (cands.items, 0..) |g, ci| {
             var dup = false;
             for (found.items) |f| {
                 var d: f64 = 0;
@@ -143,17 +189,12 @@ pub const Master = struct {
                 dup = dup or d < 1e-6;
             }
             if (dup) continue;
-            var cov: f64 = 0;
-            var var1: f64 = 0;
-            var m1: f64 = 0;
-            for (dirs) |d| m1 += self.rawAt(rot.matVec(g, d));
-            m1 /= n;
-            for (dirs, base) |d, b| {
-                const v = self.rawAt(rot.matVec(g, d)) - m1;
-                cov += v * (b - mean);
-                var1 += v * v;
-            }
-            if (cov / @sqrt(@max(var0 * var1, 1e-300)) > 0.97) try found.append(gpa, g);
+            // (its own operators also without the finest detail, which a coarse grid does not repeat
+            // in equivalent directions; no other, so that a polar crystal gains none)
+            const own = ci < n_own;
+            const holds = (own and self.unfolded) or self.selfCorrelation(dirs, g, rawAt) > 0.97 or
+                (own and self.selfCorrelation(dirs, g, capAt) > 0.97);
+            if (holds) try found.append(gpa, g);
         }
         gpa.free(self.ops);
         self.ops = try found.toOwnedSlice(gpa);
@@ -161,6 +202,31 @@ pub const Master = struct {
         self.setting = sym.settingOf(self.ops) orelse .{};
         self.laue = self.setting.laue;
         self.rotation = self.setting.rotation;
+        // (more than it declares is no fault: a crystal may be close to a higher symmetry)
+        const order = sym.operators(self.laue).len;
+        const want_order = sym.operators(want_laue).len;
+        const less = order < want_order or (order == want_order and self.laue != want_laue) or self.setting.n < sym.operators(want_rotation).len;
+        if (declares and less) {
+            const by_laue = self.laue != want_laue;
+            return refuse("master {s} ({d} px) declares {s} but shows only {s}: use a better master, or declare the symmetry it has", .{
+                self.name,                                                       self.side,
+                if (by_laue) want_laue.name() else want_rotation.rotationName(), if (by_laue) self.laue.name() else self.rotation.rotationName(),
+            });
+        }
+    }
+
+    /// Refuse sheets with values that are no numbers, or with a hemisphere that has no pattern.
+    fn checkSheets(self: *const Master) !void {
+        for ([_][]const f32{ self.north(self.raw), self.south(self.raw) }, [_][]const u8{ "northern", "southern" }) |sheet, which| {
+            var lo = std.math.inf(f32);
+            var hi = -std.math.inf(f32);
+            for (sheet) |v| {
+                if (!std.math.isFinite(v)) return refuse("master {s} holds values that are not numbers", .{self.name});
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            if (!(hi - lo > 1e-3)) return refuse("master {s} has no pattern in its {s} hemisphere", .{ self.name, which });
+        }
     }
 
     pub fn north(self: *const Master, sheets: []const f32) []const f32 {
@@ -216,6 +282,7 @@ pub fn load(gpa: Allocator, path: []const u8) !Master {
     gpa.free(m.name);
     m.name = &.{};
     m.name = try baseName(gpa, path);
+    try m.checkSheets();
     try m.measureSymmetry();
     return m;
 }
@@ -534,7 +601,8 @@ fn fromSectorBy(gpa: Allocator, vals: []const f64, kij: []const [3]i32, hw: usiz
         }
         const south = rep[2] < 0 and needs_south;
         const uv = lambert.sphereToSquare(rep);
-        sheets[hemi * plane + row * side + col] = sampleStored(sec[(if (south) plane else 0)..][0..plane], has[(if (south) plane else 0)..][0..plane], side, uv[0], uv[1]);
+        sheets[hemi * plane + row * side + col] = sampleStored(sec[(if (south) plane else 0)..][0..plane], has[(if (south) plane else 0)..][0..plane], side, uv[0], uv[1]) orelse
+            return refuse("the master's stored directions and operators leave part of the sphere empty", .{});
     };
     // the rest from the first pixel of their orbit under those operators (looked up above)
     if (n_grid > 0) for (0..2) |hemi| for (0..side) |row| for (0..side) |col| {
@@ -565,12 +633,14 @@ fn fromSectorBy(gpa: Allocator, vals: []const f64, kij: []const [3]i32, hw: usiz
     // the operators the sector was unfolded with: the master's own, in its own frame (what
     // measureSymmetry tests)
     m.ops = try gpa.dupe(rot.Mat3, ops);
+    m.unfolded = normals.len != 0;
     return m;
 }
 
 /// Bilinear over the stored pixels only (weights renormalized), so the sector's edge does not
-/// blend with pixels outside it; the nearest stored pixel when none of the four is stored.
-fn sampleStored(sheet: []const f32, has: []const bool, side: usize, x: f64, y: f64) f32 {
+/// blend with pixels outside it; the nearest stored pixel when none of the four is stored;
+/// null when there is none near.
+fn sampleStored(sheet: []const f32, has: []const bool, side: usize, x: f64, y: f64) ?f32 {
     const last: f64 = @floatFromInt(side - 1);
     const fj = @min(@max((x + 1) * 0.5 * last, 0.0), last);
     const fi = @min(@max((y + 1) * 0.5 * last, 0.0), last);
@@ -606,7 +676,7 @@ fn sampleStored(sheet: []const f32, has: []const bool, side: usize, x: f64, y: f
             }
         }
     }
-    return 0;
+    return null;
 }
 
 /// The Laue class from a point group's matrices, when its number is not given: by the order of
@@ -701,6 +771,7 @@ fn loadEmsoft(gpa: Allocator, f: *File) !Master {
     for ([_]u64{ nh_addr, sh_addr }, 0..) |addr, hemi| {
         var ds = try h.dataset(addr);
         defer ds.deinit(gpa);
+        if (ds.elements() != nh.elements()) return refuse("the master's two hemispheres differ in size", .{});
         const es: usize = ds.dtype.size;
         const raw = try gpa.alloc(u8, @intCast(ds.elements() * es));
         defer gpa.free(raw);
@@ -739,9 +810,40 @@ fn loadEmsoft(gpa: Allocator, f: *File) !Master {
     // the point group's operators as the crystal's own axes have them (EMsoft's frame: a along x,
     // c* along z), for measureSymmetry to test; the standard tables' alone when the cell is not known
     if (m.lattice) |cell| if (m.space_group != 0) {
-        m.ops = crystal.pointGroupOps(gpa, m.space_group, cell) catch &.{};
+        // (a monoclinic or orthorhombic group given to another crystal's cell keeps its own axes)
+        const axes = if (m.space_group >= 3 and m.space_group <= 74) crystal.constrained(m.space_group, cell) else cell;
+        if (m.space_group >= 143 and m.space_group <= 167 and cell[3] == cell[5] and cell[5] != 90)
+            return refuse("the master's trigonal crystal is on rhombohedral axes: simulate it on hexagonal axes", .{});
+        m.ops = crystal.pointGroupOps(gpa, m.space_group, axes) catch &.{};
+        errdefer gpa.free(m.ops);
+        try checkAtoms(gpa, &h, m.space_group, cell);
     };
     return m;
+}
+
+/// Refuse an EMsoft master simulated with atoms on top of each other: coordinates of the other
+/// origin choice or of another space group, which give a pattern of a crystal that is not there.
+fn checkAtoms(gpa: Allocator, h: *hdf5.Hdf5, space_group: u32, cell: [6]f64) !void {
+    const max_sites = 64;
+    const z_addr = (try h.find("CrystalData/Atomtypes")) orelse return;
+    const xyz_addr = (try h.find("CrystalData/AtomData")) orelse return;
+    var z: [max_sites]f64 = undefined;
+    const n = h.numbers(z_addr, &z) catch return;
+    // x, y, z, occupancy and B, a row each
+    var data: [5 * max_sites]f64 = undefined;
+    var ds = h.dataset(xyz_addr) catch return;
+    defer ds.deinit(gpa);
+    if (n == 0 or ds.rank != 2 or ds.dims[0] != 5 or ds.dims[1] != n) return;
+    if ((h.numbers(xyz_addr, &data) catch return) != 5 * n) return;
+    var sites: [max_sites]crystal.Site = undefined;
+    for (sites[0..n], 0..) |*s, i| s.* = .{
+        .z = if (z[i] >= 1 and z[i] < 120) @intFromFloat(z[i]) else return,
+        .xyz = .{ data[i], data[n + i], data[2 * n + i] },
+        .occupancy = data[3 * n + i],
+    };
+    const second = if (try h.find("CrystalData/SpaceGroupSetting")) |a| (h.number(a) catch 1) == 2 else false;
+    const near = (crystal.closestPair(gpa, space_group, second, cell, sites[0..n]) catch return) orelse return;
+    if (near.distance < crystal.closest_atoms) return refuse("the master's crystal is wrong: atoms {d:.2} Å apart (space group {d}, setting {d})", .{ near.distance, space_group, @as(u32, if (second) 2 else 1) });
 }
 
 // ── harmonics ──
@@ -882,6 +984,54 @@ test "a master whose arrays disagree in shape is refused" {
         defer f.close();
         try testing.expectError(error.NotAMasterPattern, loadEbsdsimBy(gpa, &f, true));
     }
+}
+
+test "a master that shows less than it declares, or has no usable values, is refused" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const side = 65;
+    var m: Master = .{ .gpa = gpa, .name = try gpa.dupe(u8, "m"), .side = side, .raw = try gpa.alloc(f32, 2 * side * side), .point_group = 32, .space_group = 225, .laue = .o, .rotation = .o };
+    defer m.deinit();
+    // x⁴ + y⁴ + c·z⁴: m-3m for c = 1, 4/mmm for any other
+    const fill = struct {
+        fn f(sheets: []f32, c: f64) void {
+            for (0..2) |h| for (0..side) |i| for (0..side) |j| {
+                const l: f64 = side - 1;
+                const v = lambert.squareToSphere(2 * @as(f64, @floatFromInt(j)) / l - 1, 2 * @as(f64, @floatFromInt(i)) / l - 1, h == 1);
+                sheets[(h * side + i) * side + j] = @floatCast(v[0] * v[0] * v[0] * v[0] + v[1] * v[1] * v[1] * v[1] + c * v[2] * v[2] * v[2] * v[2]);
+            };
+            _ = normalize(sheets);
+        }
+    }.f;
+    fill(m.raw, 1);
+    try m.checkSheets();
+    try m.measureSymmetry();
+    try testing.expectEqual(sym.Laue.o, m.laue);
+    fill(m.raw, 3);
+    try testing.expectError(error.MasterRefused, m.measureSymmetry());
+    try testing.expect(std.mem.indexOf(u8, last_why, "declares m-3m but shows only 4/mmm") != null);
+    // the same sheets, declared as what they are
+    gpa.free(m.ops);
+    m.ops = &.{};
+    m.point_group = 15;
+    m.space_group = 123;
+    m.laue = .d4;
+    m.rotation = .d4;
+    try m.measureSymmetry();
+    try testing.expectEqual(sym.Laue.d4, m.laue);
+    m.raw[7] = std.math.nan(f32);
+    try testing.expectError(error.MasterRefused, m.checkSheets());
+    @memset(m.raw[side * side ..], 0);
+    m.raw[7] = 0;
+    try testing.expectError(error.MasterRefused, m.checkSheets());
+    try testing.expect(std.mem.indexOf(u8, last_why, "southern") != null);
+}
+
+test "a sector that leaves part of the sphere empty is refused" {
+    const eye: rot.Mat3 = .{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const vals = [_]f64{ 1, 2 };
+    const kij = [_][3]i32{ .{ 0, 0, 1 }, .{ 1, 0, 1 } };
+    try std.testing.expectError(error.MasterRefused, fromSector(std.testing.allocator, &vals, &kij, 32, &.{eye}, &.{}, .{}));
 }
 
 test "GaN's master is reduced by its own six rotations about c" {

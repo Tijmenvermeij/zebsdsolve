@@ -380,6 +380,79 @@ fn inverse(m: [9]f64) ?[9]f64 {
     };
 }
 
+/// No two fully occupied atoms are closer than this in a crystal, hydrogen aside (Å).
+pub const closest_atoms = 1.0;
+
+/// The closest two atoms of a crystal that cannot share their place (occupancies over 1
+/// together; hydrogen left out), with the space group's second origin choice or its first; null
+/// when there are none or its operators do not suit the cell.
+pub fn closestPair(gpa: std.mem.Allocator, space_group: u32, second_origin: bool, cell: [6]f64, sites: []const Site) !?struct { distance: f64, sites: [2]usize } {
+    if (space_group < 1 or space_group > 230) return error.BadSpaceGroup;
+    const first = if (second_origin) null else @import("cif.zig").origin1Hall(space_group);
+    const ops_list = try group.hallOps(first orelse tables.std_hall[space_group - 1]);
+    const ca = @cos(std.math.degreesToRadians(cell[3]));
+    const cb = @cos(std.math.degreesToRadians(cell[4]));
+    const cg = @cos(std.math.degreesToRadians(cell[5]));
+    // (a group that does not keep the cell's lengths and angles is on other axes, or stands for
+    // another crystal's symmetry: its sites say nothing)
+    const metric: [9]f64 = .{ cell[0] * cell[0], cell[0] * cell[1] * cg, cell[0] * cell[2] * cb, cell[0] * cell[1] * cg, cell[1] * cell[1], cell[1] * cell[2] * ca, cell[0] * cell[2] * cb, cell[1] * cell[2] * ca, cell[2] * cell[2] };
+    for (ops_list.slice()) |o| for (0..3) |i| for (0..3) |j| {
+        var m: f64 = 0;
+        for (0..3) |k| for (0..3) |l| {
+            m += @as(f64, @floatFromInt(o.W[k * 3 + i] * o.W[l * 3 + j])) * metric[k * 3 + l];
+        };
+        if (@abs(m - metric[i * 3 + j]) > 0.01 * @sqrt(metric[i * 4] * metric[j * 4])) return null;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const orbits = try arena.alloc([][3]f64, sites.len);
+    for (sites, orbits) |s, *o| o.* = try orbit(arena, ops_list.slice(), s.xyz);
+    var best: f64 = std.math.inf(f64);
+    var pair: [2]usize = .{ 0, 0 };
+    for (sites, orbits, 0..) |s, o, i| for (sites[i..], orbits[i..], i..) |t, q, j| {
+        if (s.z == 1 or t.z == 1 or s.occupancy + t.occupancy <= 1.05) continue;
+        // (one atom of the first suffices: the others stand to their neighbours alike)
+        for (q, 0..) |x, k| {
+            if (i == j and k == 0) continue;
+            var d: [3]f64 = undefined;
+            for (0..3) |c| d[c] = x[c] - o[0][c] - @round(x[c] - o[0][c]);
+            const v: [3]f64 = .{ d[0] * cell[0], d[1] * cell[1], d[2] * cell[2] };
+            const sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + 2 * (v[0] * v[1] * cg + v[0] * v[2] * cb + v[1] * v[2] * ca);
+            const r = @sqrt(@max(sq, 0));
+            if (r < best) {
+                best = r;
+                pair = .{ i, j };
+            }
+        }
+    };
+    return if (std.math.isFinite(best)) .{ .distance = best, .sites = pair } else null;
+}
+
+test "coordinates of the other origin choice put atoms on top of each other" {
+    const a = 10.806;
+    const sites = [_]Site{
+        .{ .z = 26, .xyz = .{ 0.21402, 0.21402, 0.21402 } },
+        .{ .z = 13, .xyz = .{ 0.42756, 0.125, 0.125 } },
+        .{ .z = 14, .xyz = .{ 0, 0, 0 } },
+    };
+    const cell: [6]f64 = .{ a, a, a, 90, 90, 90 };
+    const gpa = std.testing.allocator;
+    const wrong = (try closestPair(gpa, 227, false, cell, &sites)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.673), wrong.distance, 0.002);
+    const right = (try closestPair(gpa, 227, true, cell, &sites)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 2.377), right.distance, 0.01);
+    // two elements sharing a place, and hcp's nearest neighbour across the cell's edge
+    const shared = [_]Site{ .{ .z = 28, .xyz = .{ 0, 0, 0 }, .occupancy = 0.5 }, .{ .z = 26, .xyz = .{ 0, 0, 0 }, .occupancy = 0.5 } };
+    const fcc = (try closestPair(gpa, 225, false, .{ 3.6, 3.6, 3.6, 90, 90, 90 }, &.{shared[0]}));
+    try std.testing.expect(fcc == null); // (half-occupied places may be close)
+    const hcp = (try closestPair(gpa, 194, false, .{ 2.95, 2.95, 4.68, 90, 90, 120 }, &.{.{ .z = 22, .xyz = .{ 1.0 / 3.0, 2.0 / 3.0, 0.25 } }})).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 2.89), hcp.distance, 0.02);
+    // an orthorhombic group on a hexagonal cell (a twin composite's reduced symmetry)
+    const re: Site = .{ .z = 75, .xyz = .{ 1.0 / 3.0, 2.0 / 3.0, 0.25 } };
+    try std.testing.expect(try closestPair(gpa, 16, false, .{ 2.76, 2.76, 4.458, 90, 90, 120 }, &.{re}) == null);
+}
+
 /// The point group of space group `space_group` (its standard setting, as the CIF reader takes
 /// it) in the Cartesian frame of a cell `cell` (a, b, c in Å, α, β, γ in degrees): a along x,
 /// c* along z, as EMsoft's and ebsdsim's master patterns are written. For a master whose file

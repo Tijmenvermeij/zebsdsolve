@@ -176,9 +176,9 @@ class Exports(unittest.TestCase):
             s.export(self.out/'refused.h5oina', reference=other)
         self.assertFalse((self.out/'refused.h5oina').exists())
 
-    def test_declared_monoclinic_export_header_survives_native_c1_measurement(self):
-        # An asymmetric scalar sphere isolates the writer contract. Its nominal SG3
-        # metadata declares C2, while the native intensity measurement keeps only C1.
+    def test_master_short_of_its_declared_monoclinic_symmetry_is_refused(self):
+        # An asymmetric scalar sphere whose SG3 metadata declares C2: its intensities keep
+        # only C1, so it is refused, with the reason, rather than indexed under C1.
         path = self.out/'declared-c2-native-c1.h5'
         sheets = np.random.default_rng(91).normal(size=(2, 33, 33)).astype(np.float32)
         with h5py.File(path, 'w') as f:
@@ -187,29 +187,9 @@ class Exports(unittest.TestCase):
             f.create_dataset('CrystalData/LatticeParameters', data=[.35, .45, .55, 90, 105, 90])
             f.create_dataset('CrystalData/SpaceGroupNumber', data=[3])
         with Solver() as s:
-            s.configure(master_smooth=0, bandwidth=16, refine_iters=1,
-                        static_background='none', dynamic_background='none',
-                        toy_rows=1, toy_cols=2, toy_height=24, toy_width=24, toy_counts=0)
-            s.add_phase(path)
-            self.assertEqual(s.phases[0]['laue'], '-1')
-            s.synthesize(); s.index()
-            snapshot = s.export_snapshot()
-            self.assertEqual(snapshot['phases'][0]['space_group'], 3)
-            self.assertEqual(snapshot['phases'][0]['laue'], 2)
-            ang = self.out/'declared-c2-native-c1.ang'
-            ctf = self.out/'declared-c2-native-c1.ctf'
-            output = self.out/'declared-c2-native-c1-export.h5'
-            s.export(ang); s.export(ctf); s.export(output)
-            symmetry = next(line for line in ang.read_text().splitlines() if line.startswith('# Symmetry'))
-            self.assertEqual(int(symmetry.split()[-1]), 2)
-            phase = next(line for line in ctf.read_text().splitlines() if '\tdeclared-c2-native-c1\t' in line)
-            self.assertEqual(phase.split('\t')[3:5], ['2', '3'])
-            with h5py.File(output) as f:
-                group = f['Scan 1/EBSD/Header/Phase/1']
-                self.assertEqual(int(group['Symmetry'][()]), 2)
-                self.assertEqual(int(group['Space Group'][()]), 3)
-            # Writers preserve metadata without changing the engine's C1 setting.
-            self.assertEqual(s.phases[0]['laue'], '-1')
+            with self.assertRaisesRegex(Error, 'declares 2/m but shows only -1'):
+                s.add_phase(path)
+            self.assertEqual(len(s.phases), 0)
 
     def test_ebsdsim_v3_crystal_frame_is_supported(self):
         s = self.oxford_solver(masters=[ROOT/'testdata/gan/GaN_master_20kV.npz'])

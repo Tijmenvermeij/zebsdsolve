@@ -21,7 +21,7 @@ try {
     await clickExample(); check(bg(), ['file','subtract'], 'example');
     const selects = [...document.querySelectorAll('label.field')];
     const value = name => selects.find(e => e.querySelector('span')?.textContent === name)?.querySelector('select')?.value;
-    check([value('static background'), value('dynamic background')], ['file','subtract'], 'controls');
+    check([value('static'), value('dynamic')], ['file','subtract'], 'controls');
     const result = await ze.indexCells([0], {method:'spherical', bandwidth:8});
     if (!result || !result.length) throw Error('indexing returned no result');
     await clickExample(); check(bg(), ['file','subtract'], 'repeat');

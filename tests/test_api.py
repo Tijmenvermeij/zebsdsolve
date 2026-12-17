@@ -1210,7 +1210,7 @@ def main():
     G2 = P.T @ G @ P
     ln = np.sqrt(np.diag(G2))
     ang = lambda i, j: np.degrees(np.arccos(G2[i, j] / (ln[i] * ln[j])))
-    sites = [("Al", (0.0, 0.0, 0.0)), ("O", (0.31, 0.0, 0.27)), ("O", (0.12, 0.41, 0.66))]
+    sites = [("Al", (0.0, 0.0, 0.0)), ("O", (0.31, 0.0, 0.27)), ("O", (0.37, 0.25, 0.62))]
     cif = "data_c2_nonstandard\n" + "".join(f"_cell_length_{k} {v:.6f}\n" for k, v in zip("abc", ln)) + f"_cell_angle_alpha {ang(1, 2):.6f}\n_cell_angle_beta {ang(0, 2):.6f}\n_cell_angle_gamma {ang(0, 1):.6f}\n"
     cif += "loop_\n_space_group_symop_operation_xyz\n" + "".join(f"'{xyz(np.rint(Pi @ np.array(W).reshape(3, 3) @ P).astype(int), Pi @ np.array(w))}'\n" for W, w in c2)
     cif += "loop_\n_atom_site_label\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n" + "".join(f"{e}{i} {x:.6f} {y:.6f} {z:.6f}\n" for i, (e, p0) in enumerate(sites) for x, y, z in [(Pi @ np.array(p0)) % 1])

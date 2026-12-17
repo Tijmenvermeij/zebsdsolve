@@ -26,6 +26,8 @@ fn failed(e: *Engine, what: []const u8, err: anyerror) i32 {
         e.fail("{s}: this HDF5 file uses a feature the reader does not cover: {s}", .{ what, scan_mod.last_why });
     } else if (err == error.ConventionUnclearAndNotOxfords) {
         e.fail("{s}: the acquisition's orientations tell no convention clearly, and the best, {s}, is not Oxford's (CS1); set one (frame) to write it", .{ what, @import("h5oina.zig").last_found });
+    } else if (err == error.MasterRefused) {
+        e.fail("{s}: {s}", .{ what, @import("master.zig").last_why });
     } else e.fail("{s}: {s}", .{ what, @errorName(err) });
     return -1;
 }
@@ -214,6 +216,11 @@ export fn ze_sim_read_cif(e: *Engine, text: [*]const u8, len: usize, source: [*]
         }
         b.* = .{ .z = a.z, .xyz = a.xyz, .occupancy = a.occupancy, .b_iso = a.u_iso * 8 * std.math.pi * std.math.pi };
     }
+    // atoms on top of each other: coordinates of another origin or group than the file names
+    if (crystal_mod.closestPair(e.gpa, s.number, true, s.cell, sites) catch null) |near| if (near.distance < crystal_mod.closest_atoms) {
+        e.fail("sim_read_cif: the crystal has atoms {d:.2} Å apart: its coordinates do not suit its space group or origin choice", .{near.distance});
+        return -1;
+    };
     var cell = crystal_mod.Cell.init(e.gpa, s.number, s.cell, sites) catch |err| return failed(e, "sim_read_cif", err);
     cell.reading = cif_mod.account(&s, e.gpa) catch |err| {
         cell.deinit();

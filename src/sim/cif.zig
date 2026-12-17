@@ -123,7 +123,7 @@ fn systemOf(n: u32) System {
     return if (n <= 2) .triclinic else if (n <= 15) .monoclinic else if (n <= 74) .orthorhombic else if (n <= 142) .tetragonal else if (n <= 167) .trigonal else if (n <= 194) .hexagonal else .cubic;
 }
 
-fn origin1Hall(n: u32) ?[]const u8 {
+pub fn origin1Hall(n: u32) ?[]const u8 {
     for (tables.origin1_hall) |e| if (e.sg == n) return e.hall;
     return null;
 }
@@ -137,14 +137,14 @@ fn rhombHall(n: u32) ?[]const u8 {
 
 /// the tags read; the rest are skipped
 const wanted = [_][]const u8{
-    "_cell_length_a",                  "_cell_length_b",                    "_cell_length_c",
-    "_cell_angle_alpha",               "_cell_angle_beta",                  "_cell_angle_gamma",
-    "_space_group_it_number",          "_symmetry_int_tables_number",       "_space_group_name_hall",
-    "_symmetry_space_group_name_hall", "_space_group_name_h-m_alt",         "_symmetry_space_group_name_h-m",
-    "_space_group_name_h-m_ref",       "_space_group_name_h-m_full",        "_space_group_symop_operation_xyz",
-    "_symmetry_equiv_pos_as_xyz",      "_space_group_symop.operation_xyz",  "_atom_site_label",
-    "_atom_site_type_symbol",          "_atom_site_fract_x",                "_atom_site_fract_y",
-    "_atom_site_fract_z",              "_atom_site_occupancy",              "_atom_site_u_iso_or_equiv",
+    "_cell_length_a",                  "_cell_length_b",                   "_cell_length_c",
+    "_cell_angle_alpha",               "_cell_angle_beta",                 "_cell_angle_gamma",
+    "_space_group_it_number",          "_symmetry_int_tables_number",      "_space_group_name_hall",
+    "_symmetry_space_group_name_hall", "_space_group_name_h-m_alt",        "_symmetry_space_group_name_h-m",
+    "_space_group_name_h-m_ref",       "_space_group_name_h-m_full",       "_space_group_symop_operation_xyz",
+    "_symmetry_equiv_pos_as_xyz",      "_space_group_symop.operation_xyz", "_atom_site_label",
+    "_atom_site_type_symbol",          "_atom_site_fract_x",               "_atom_site_fract_y",
+    "_atom_site_fract_z",              "_atom_site_occupancy",             "_atom_site_u_iso_or_equiv",
     "_atom_site_b_iso_or_equiv",
 };
 
@@ -1435,6 +1435,10 @@ pub const Reader = struct {
                 return .{ .ops = try r.stdOps(n), .it = n, .provenance = try std.fmt.allocPrint(r.arena, "H-M symbol '{s}' (trivial)", .{hm}), .useful = false };
             }
             // an IT number is the group's identity: trusted over a (slow) H-M setting search
+            // (its ":1" still says which origin: the sites alone fit both)
+            if (it) |n| if (std.mem.endsWith(u8, compact[0..nc], ":1")) if (origin1Hall(n)) |h| {
+                return .{ .ops = try r.hallSlice(h), .it = n, .provenance = try std.fmt.allocPrint(r.arena, "H-M '{s}' + IT {d} (origin choice 1)", .{ hm, n }), .useful = false };
+            };
             if (it) |n| return .{ .ops = null, .it = n, .provenance = try std.fmt.allocPrint(r.arena, "H-M '{s}' + IT {d}", .{ hm, n }), .useful = false };
             const h = try r.hmToOps(hm, it);
             return .{ .ops = h.ops, .it = h.n, .provenance = try std.fmt.allocPrint(r.arena, "H-M symbol '{s}' -> SG{d}{s}{s}{s}", .{ hm, h.n, if (h.note.len > 0) " (" else "", h.note, if (h.note.len > 0) ")" else "" }), .useful = false };
@@ -1478,9 +1482,10 @@ pub const Reader = struct {
                 const s = col.?[i];
                 a.coords[i][k] = (parseNumber(s) catch return r.fail("cannot read the coordinate '{s}' of atom '{s}'", .{ s, labels.?[i] })) orelse return r.fail("atom '{s}' has no coordinate", .{labels.?[i]});
             }
-            // (an occupancy of 0, like none, is 1)
+            // (an occupancy of 0 is an empty site, one element of a mixed site that is not there;
+            // all of them 0 say nothing, below)
             const o = if (occs != null and i < occs.?.len) parseNumber(occs.?[i]) catch return r.fail("cannot read the occupancy '{s}'", .{occs.?[i]}) else null;
-            a.occ[i] = if (o) |v| (if (v == 0) 1 else v) else 1;
+            a.occ[i] = o orelse 1;
             if (uiso != null and uiso.?.len > 0) {
                 if (i >= uiso.?.len) return r.fail("the U_iso column is shorter than the labels", .{});
                 a.u[i] = (parseNumber(uiso.?[i]) catch return r.fail("cannot read U_iso '{s}'", .{uiso.?[i]})) orelse 0;
@@ -1489,6 +1494,7 @@ pub const Reader = struct {
                 a.u[i] = ((parseNumber(biso.?[i]) catch return r.fail("cannot read B_iso '{s}'", .{biso.?[i]})) orelse 0) / eight_pi2;
             } else a.u[i] = 0;
         }
+        for (a.occ) |o| if (o != 0) break else @memset(a.occ, 1);
         return a;
     }
 
@@ -1514,12 +1520,12 @@ pub const Reader = struct {
         if (origin1Hall(n)) |h| try add(r, &out, &seen, &fp, try r.hallSlice(h));
         if (rhombHall(n)) |h| try add(r, &out, &seen, &fp, try r.hallSlice(h));
         const mono = [_]Mat{
-            .{ 0, 0, 1, 0, 1, 0, -1, 0, 0 },  .{ 0, 1, 0, 0, 0, 1, 1, 0, 0 },
+            .{ 0, 0, 1, 0, 1, 0, -1, 0, 0 },   .{ 0, 1, 0, 0, 0, 1, 1, 0, 0 },
             .{ 0, -1, 0, -1, 0, 0, 0, 0, -1 }, .{ -1, 0, 0, 0, 0, -1, 0, -1, 0 },
-            .{ 1, 0, 1, 0, 1, 0, 0, 0, 1 },   .{ 1, 0, -1, 0, 1, 0, 0, 0, 1 },
+            .{ 1, 0, 1, 0, 1, 0, 0, 0, 1 },    .{ 1, 0, -1, 0, 1, 0, 0, 0, 1 },
         };
         const ortho = [_]Mat{
-            .{ 0, 1, 0, 0, 0, 1, 1, 0, 0 },  .{ 0, 0, 1, 1, 0, 0, 0, 1, 0 }, .{ 0, 1, 0, 1, 0, 0, 0, 0, -1 },
+            .{ 0, 1, 0, 0, 0, 1, 1, 0, 0 },  .{ 0, 0, 1, 1, 0, 0, 0, 1, 0 },  .{ 0, 1, 0, 1, 0, 0, 0, 0, -1 },
             .{ 1, 0, 0, 0, 0, 1, 0, -1, 0 }, .{ 0, 0, 1, 0, 1, 0, -1, 0, 0 },
         };
         const qs: []const Mat = switch (systemOf(n)) {

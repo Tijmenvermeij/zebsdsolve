@@ -38,7 +38,7 @@ try {
     await waitFor(()=>ze.scan.rows===55&&ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     window.exampleSource=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     for(const [index,bandwidth] of [16,24].entries()){
-      ze.configure({bandwidth,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===index+1);
+      ze.configure({method:'spherical',bandwidth,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===index+1);
     }
     document.getElementById('batch-downloads').checked=true;document.getElementById('batch-downloads').dispatchEvent(new Event('change'));
     require([...document.querySelectorAll('#batch-jobs tr')].every(row=>row.children[1].textContent==='Downloads'),'After-queue mode toggle did not apply');
@@ -50,7 +50,9 @@ try {
     Engine.create=async function(...args){const engine=await create.apply(this,args);let begins=0,held=false;const begin=engine.indexBegin.bind(engine),step=engine.indexStep.bind(engine);
       engine.indexBegin=async(...args)=>{begins++;return begin(...args);};engine.indexStep=async(...args)=>{if(begins===2&&!held){held=true;await new Promise(resolve=>window.releaseSecondStep=resolve);}return step(...args);};return engine;};
     document.getElementById('btn-batch-run').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr[data-status=complete]').length===1&&!!window.releaseSecondStep);
-    window.firstArchiveLink=document.querySelector('a.batch-download');require(!!firstArchiveLink,'Missing manual archive link');firstArchiveLink.focus();
+    window.firstArchiveLink=document.querySelector('a.batch-download');require(!!firstArchiveLink,'Missing manual archive link');
+    // A running batch shows the Index tab; its links are on the Batch tab.
+    document.getElementById('tab-batch').click();firstArchiveLink.focus();require(document.activeElement===firstArchiveLink,'Manual ZIP link cannot take focus');
     releaseSecondStep();await waitFor(()=>document.querySelectorAll('#batch-jobs tr[data-status=complete]').length===2&&document.getElementById('app').dataset.batchRunning==='0');restoreCreate();
     require(firstArchiveLink.isConnected&&firstArchiveLink===document.querySelector('a.batch-download')&&document.activeElement===firstArchiveLink,'Progress destroyed/focused manual ZIP link');
     require(autoDownloads===2,'Automatic archive dispatch not attempted once per scan');
@@ -61,7 +63,7 @@ try {
   // A trusted Enter activates the focused persistent anchor, bypassing the simulated auto block.
   await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13},sessionId);await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13},sessionId);
   await waitDownloads(1);
-  async function clickArchive(index){const point=await evaluate(`const element=document.querySelectorAll('a.batch-download')[${index}],rect=element.getBoundingClientRect();return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};`);await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point},sessionId);await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point},sessionId);}
+  async function clickArchive(index){const point=await evaluate(`document.getElementById('tab-batch').click();const element=document.querySelectorAll('a.batch-download')[${index}];element.scrollIntoView({block:'nearest'});const rect=element.getBoundingClientRect();require(rect.width>0&&rect.height>0,'Manual ZIP link is hidden');return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};`);await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point},sessionId);await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point},sessionId);}
   await clickArchive(1);await waitDownloads(2);
   await evaluate(`
     // Individual file opening and Downloads do not request directory access.
@@ -71,7 +73,7 @@ try {
     window.showOpenFilePicker=async()=>[input];
     const generation=ze._scanGeneration;document.getElementById('btn-open').click();await waitFor(()=>ze._scanGeneration>generation&&document.getElementById('app').dataset.busy==='0');
     require(document.getElementById('btn-batch-setup').disabled,'Downloads enabled output setup');
-    ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===3);
+    ze.configure({method:'spherical',bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:10,roi_y:10,roi_w:1,roi_h:1});document.getElementById('btn-batch-current').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr').length===3);
     window.showDirectoryPicker=async()=>{throw Error('Batch tried to upgrade a read-only source grant');};document.getElementById('btn-batch-run').click();await waitFor(()=>document.querySelectorAll('#batch-jobs tr[data-status=complete]').length===3&&document.getElementById('app').dataset.batchRunning==='0');
     require(autoDownloads===3,'Read-only source archive not prepared');
   `);
@@ -83,7 +85,7 @@ try {
     await inputFiles('#file-phase',[master]);
     const reference=await evaluate(`
       await waitFor(()=>ze.phases.length===1&&document.getElementById('app').dataset.busy==='0');
-      ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:165,roi_y:284,roi_w:1,roi_h:1,static_background:'none',dynamic_background:'subtract'});
+      ze.configure({method:'spherical',bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:165,roi_y:284,roi_w:1,roi_h:1,static_background:'none',dynamic_background:'subtract'});
       ze.frame={axes:[2,-1,3],active:false,crystal:'x_astar_z_c'};
       await ze.index();const bytes=await ze.exportH5oina(),cell=284*293+165;
       const h=await import('/web/app/js/vendor/h5wasm/hdf5_hl.js');await h.ready;h.FS.writeFile('/p6-reference.h5oina',bytes);const out=new h.File('/p6-reference.h5oina','r');

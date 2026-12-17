@@ -32,7 +32,7 @@ try {
     window.fixtureSource=ze.state.files.find(file=>file?.name==='patterns_v2.h5');
     window.addConfigured=async(settings,geometry=null)=>{
       await ze.openScan([fixtureSource]);
-      ze.configure(settings);if(geometry)ze.setGeometry(geometry);
+      ze.configure({method:"spherical",...settings});if(geometry)ze.setGeometry(geometry);
       document.getElementById('btn-batch-current').click();
       await waitBatch(()=>document.querySelectorAll('#batch-jobs tr').length===expected.length+1);
       const row=[...document.querySelectorAll('#batch-jobs tr')].at(-1);
@@ -142,6 +142,7 @@ try {
   console.error('batch: job load and launch guards passed');
   await inputFiles('#file-phase',[join(root,'testdata/nickel/Ni_master_20kV.npz')]);
   const failedLoad=await evaluate(`
+    await waitBatch(()=>ze.phases.length>=2&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     require(ze.phases.length===2,'Second master fixture missing');
     window.dropFixture=async file=>{const dt=new DataTransfer();dt.items.add(file);window.dispatchEvent(new DragEvent('drop',{dataTransfer:dt}));await pause(100);await waitBatch(()=>document.getElementById('app').dataset.busy==='0');await ze.idle;};
     const other=new File([await fixtureSource.arrayBuffer()],'other-acquisition.h5');
@@ -162,8 +163,10 @@ try {
   `);
   console.error('batch: failed master load leaves coherent new acquisition');
   await inputFiles('#file-scan',[acquisition]);
+  await evaluate(`await waitBatch(()=>ze.scan.rows===415&&document.getElementById('app').dataset.busy==='0');await ze.idle;`);
   await inputFiles('#file-phase',[master]);
   await evaluate(`
+    await waitBatch(()=>ze.phases.length>=1&&document.getElementById('app').dataset.busy==='0');await ze.idle;
     require(ze.scan.rows===415 && ze.phases.length===1,'P6 acquisition fixture failed');
     ze.configure({bandwidth:16,fit_bandwidth:16,refine_iters:1,roi_x:165,roi_y:284,roi_w:1,roi_h:1,static_background:'none',dynamic_background:'subtract'});
     const originalPC=ze.geometry.pc;
