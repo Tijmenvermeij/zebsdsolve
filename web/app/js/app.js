@@ -64,7 +64,7 @@ const st = {
   pcStart: null,       // where that search started, and the pattern centre the file gave
   pcFile: null,
   geoOpened: null,     // the geometry as the scan was opened
-  geoBefore: null,     // pattern centre and rotation before the last fit (or after it, once put back)
+  geoBefore: null,     // the geometry before the last fit (or after it, once put back)
   geoIsBefore: false,
   phaseRun: 0,
   phaseChanging: false,
@@ -410,7 +410,7 @@ function showGeometry() {
   $("btn-geo-undo").textContent = st.geoIsBefore ? "redo fit" : "undo fit";
   $("btn-geo-file").disabled = !st.geoOpened || !!st.gpuLost;
   // (with a plane in use, it says where the beam stood for each map cell: the steps and the pixel size do not)
-  $("plane-state").textContent = g.planeKind ? planeName(g.planeKind, g.plane) : "none";
+  $("plane-state").textContent = g.planeKind ? planeName(g) : "none";
   const [src, why] = pixelSource();
   $("px-src").textContent = src;
   $("px-src").title = why;
@@ -442,9 +442,9 @@ function geometryChanged(byFit = false) {
   showMaster();
 }
 
-/** Remember the pattern centre and rotation a fit is about to change. */
+/** Remember the geometry (`g`) that a fit, or what else replaces it, changed or is about to. */
 function beforeFit(g = st.ze.geometry) {
-  st.geoBefore = { pc: g.pc, rot: g.rot, pxUm: g.pxUm, plane: g.plane, planeKind: g.planeKind };
+  st.geoBefore = g;
   st.geoIsBefore = false;
 }
 
@@ -1865,11 +1865,12 @@ async function fitPc() {
   });
 }
 
-/** What a geometry's plane of source points is: a tilt line (PCx fixed, PCy and PCz along the
- *  rows: an affine plane with no slope across the columns and none in PCx) or a plane. */
-function planeName(kind, P) {
-  if (kind === 2) return "projective plane";
-  return P && P[0] === 0 && P[1] === 0 && P[3] === 0 && P[6] === 0 ? "tilt line" : "affine plane";
+/** What a geometry's plane of source points is: the model of the fit that gave it (a tilt line, PCy and PCz
+ *  along the rows and the scan's steps across the columns, is an affine plane too), or a plane. */
+function planeName(g) {
+  if (g.planeKind === 2) return "projective plane";
+  const r = st.plane?.r;
+  return r && PLANE_MODELS[r.model] === "line" && r.plane.every((v, i) => v === g.plane[i]) ? "tilt line" : "affine plane";
 }
 
 
@@ -1925,15 +1926,18 @@ function afterPlane(r, vote = []) {
 
 async function fitPlane() {
   await busy("fitting the plane…", async () => {
-    beforeFit();
-    afterPlane(await st.ze.fitPlane());
+    const before = st.ze.geometry;
+    const r = await st.ze.fitPlane();
+    beforeFit(before);
+    afterPlane(r);
   });
 }
 
 async function fitGeometry() {
   await busy("fitting the geometry…", async () => {
-    beforeFit();
+    const before = st.ze.geometry;
     const r = await st.ze.fitGeometry();
+    beforeFit(before);
     st.votes = st.ze.pcLevels();
     // (the vote's first grid is centred on where it started)
     const mid = (a) => (a[0] + a[a.length - 1]) / 2;
@@ -2982,8 +2986,7 @@ function updateWiring() {
   $("btn-geo-undo").addEventListener("click", () => {
     if (!st.geoBefore || !gpuAvailable()) return;
     // back to before the fit, or forward to after it: the two change places
-    const g = st.ze.geometry;
-    const other = { pc: g.pc, rot: g.rot, pxUm: g.pxUm, plane: g.plane, planeKind: g.planeKind };
+    const other = st.ze.geometry;
     st.ze.setGeometry(st.geoBefore);
     st.geoBefore = other;
     st.geoIsBefore = !st.geoIsBefore;

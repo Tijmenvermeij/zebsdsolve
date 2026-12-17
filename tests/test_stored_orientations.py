@@ -194,15 +194,19 @@ class StoredOrientations(unittest.TestCase):
                 h, d = f.create_group("Scan 0/EBSD/Header"), f.create_group("Scan 0/EBSD/Data")
                 for k, v in [("NROWS", rows), ("NCOLS", cols), ("PatternHeight", 60), ("PatternWidth", 60), ("XSTEP", 1.0), ("YSTEP", 1.0), ("SampleTilt", 70.0), ("CameraTilt", 0.0), ("UnClippedPatternHeight", UNCLIPPED)]:
                     h[k] = v
-                d["RawPatterns"] = self.patterns
+                # (every value per pattern in the order acquired, some places off the map's)
+                at = np.argsort(np.arange(n) + np.random.default_rng(4).uniform(0, 8, n))
+                d["X BEAM"], d["Y BEAM"] = (at % cols).astype(np.int32), (at // cols).astype(np.int32)
+                d.create_dataset("RawPatterns", data=self.patterns[at], chunks=(4, 60, 60), compression="gzip")
+                d["RadonQuality"] = at.astype(np.float32)
                 for k, v in (("PCX", 0.45), ("PCY", PCY), ("DD", 0.52)):
                     d[k] = np.full(n, v, np.float32)
                 deg = np.degrees(e)
                 # (Bruker writes its angles from -180 to 180)
                 deg = np.where(deg > 180, deg - 360, deg)
                 for i, k in enumerate(("phi1", "PHI", "phi2")):
-                    d[k] = deg[:, i].astype(np.float32)
-                d["Phase"] = np.where(self.missing, 0, self.phase + 1).astype(np.int32)
+                    d[k] = deg[at, i].astype(np.float32)
+                d["Phase"] = np.where(self.missing, 0, self.phase + 1)[at].astype(np.int32)
             else:
                 h, d = f.create_group("Scan 1/EBSD/Header"), f.create_group("Scan 1/EBSD/Data")
                 for k, v in [("nRows", rows), ("nColumns", cols), ("Pattern Height", 60), ("Pattern Width", 60), ("Step X", 1.0), ("Step Y", 1.0), ("Sample Tilt", 70.0)]:
@@ -594,6 +598,23 @@ class StoredOrientations(unittest.TestCase):
 
     def test_bruker(self):
         self.check("bruker")
+        # each cell holds its own pattern and quality, whole and one at a time
+        s = Solver()
+        try:
+            s.open(self.write("bruker"))
+            n = self.rows * self.cols
+            np.testing.assert_array_equal(s.stored_overview()["values"].reshape(-1), np.arange(n))
+            for c in (0, 1, 13, 14, 70, n - 1):
+                np.testing.assert_array_equal(s.pattern(c, processed=False), self.patterns[c])
+            out = Path(self.tmp.name) / "raster.h5ebsd"
+            s.add_phase(NI)
+            s.set_geometry(**self.geometry)
+            s.index()
+            s.export(out)
+            with h5py.File(out) as f:
+                np.testing.assert_array_equal(f["Scan 1/EBSD/Data/patterns"][()].reshape(self.patterns.shape), self.patterns)
+        finally:
+            s.close()
 
     def test_edax(self):
         self.check("edax")
