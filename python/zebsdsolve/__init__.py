@@ -639,8 +639,8 @@ class Solver:
         `set_geometry`; what earlier fits left is not used, so the same scan and settings give
         the same fit): the vote for the pattern centre (`fit_pc`), then the fit patterns' own
         source points from there, and of the ways they may move over the scan the simplest the
-        map supports: one centre (with the scan's steps), a tilt line (PCx the same
-        everywhere, PCy and PCz along the rows) or the plane (`plane_kind`). Each is asked where
+        map supports: one centre (with the scan's steps), a tilt line (PCy and PCz
+        along the rows, the scan's steps across the columns) or the plane (`plane_kind`). Each is asked where
         a block of the map stands from the others; `models` gives each one's error so (`cv`,
         and `cv_se`, the standard error of its difference from the best), `model` the one taken.
         Otherwise the dict `fit_plane` returns; its start_pc is the vote's pattern centre."""

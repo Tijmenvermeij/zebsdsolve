@@ -21,10 +21,10 @@ const Geometry = @import("geometry.zig").Geometry;
 pub const Kind = enum(u32) { none = 0, affine = 1, projective = 2 };
 
 /// The models of how the source moves over the scan, simplest first, each inside the next:
-/// one place for every cell; a tilt line, PCx the same everywhere and PCy, PCz moving along the
-/// scan's rows (down the tilted surface: where the sample's tilt shows first) and not across
-/// them; the affine plane; the projective one. The first two are affine planes with some of
-/// their numbers held at zero.
+/// one place for every cell; a tilt line, PCy and PCz moving along the scan's rows (down the
+/// tilted surface: where the sample's tilt shows first) and nothing across them; the affine
+/// plane; the projective one. The first two are affine planes with some of their numbers held
+/// at zero; the automatic fit adds the scan's steps to them (planefit's Travel).
 pub const Model = enum(u32) {
     centre = 0,
     line = 1,
@@ -359,7 +359,8 @@ pub fn said(P: [12]f64, geo: *const Geometry, rows: u32, cols: u32, aspect: f64,
     }
     if (!(lx > 0)) return out;
     const x = rot.scale(xs, 1 / lx);
-    // (a tilt line says nothing across the rows: the sample's y is then the nominal one, made
+    // (a tilt line, as the map told it (planefit's saidOf), says nothing across the rows: the
+    // sample's y is then the nominal one, made
     // square to the x the line gives, and the scan is square)
     const R0 = geo.nominal();
     const yn = if (ly > 0) rot.scale(ys, 1 / ly) else blk: {
@@ -383,7 +384,7 @@ pub fn said(P: [12]f64, geo: *const Geometry, rows: u32, cols: u32, aspect: f64,
 
 test "each model is found again from its own points, and holds its zeros" {
     const fr = Frame.of(40, 60, 1.25);
-    // a tilt line: PCx the same everywhere, PCy and PCz moving with the row alone
+    // a tilt line as the model holds it: PCx the same everywhere, PCy and PCz moving with the row alone
     const L: [12]f64 = .{ 0, 0, 0.43, 0, -3.6e-4, 0.22, 0, 1.3e-4, 0.5, 0, 0, 1 };
     var pts: [49]Point = undefined;
     for (0..7) |i| for (0..7) |j| {

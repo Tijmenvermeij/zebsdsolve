@@ -213,6 +213,9 @@ pub const Scan = struct {
     /// Optional scalar map in the same acquisition Data group as the patterns.
     /// Discovery reads metadata only; values are fetched on request.
     overview_addr: ?u64 = null,
+    /// The pattern of the file each map cell holds, where the file keeps its patterns (and its
+    /// other values per pattern) in another order than the map's; empty where it does not.
+    file_index: []u32 = &.{},
     overview_kind: OverviewKind = .none,
     /// ANG IQ in verified UP pixel order; no pattern pixels are read to display it.
     overview_values: []f32 = &.{},
@@ -257,6 +260,7 @@ pub const Scan = struct {
         const values = try self.gpa.alloc(f64, n);
         defer self.gpa.free(values);
         if ((try self.h5.?.numbers(address, values)) != n) return error.InvalidStoredOverview;
+        try self.toRaster(values);
         for (values, out) |x, *v| v.* = if (std.math.isFinite(x) and @abs(x) <= std.math.floatMax(f32)) @floatCast(x) else std.math.nan(f32);
     }
 
@@ -302,6 +306,7 @@ pub const Scan = struct {
                     if (nm.len == 0 or got) continue;
                     const a = (try h.child(data, nm)) orelse continue;
                     if ((h.numbers(a, column) catch 0) != n) continue;
+                    try self.toRaster(column);
                     for (column, 0..) |v, i| euler[3 * i + k] = v;
                     got = true;
                 }
@@ -320,9 +325,12 @@ pub const Scan = struct {
         if (try h.child(data, "Phase")) |a| {
             const vals = try gpa.alloc(f64, n);
             defer gpa.free(vals);
-            if ((h.numbers(a, vals) catch 0) == n) for (vals, phase) |v, *p| {
-                p.* = if (std.math.isFinite(v) and @abs(v) < 1 << 30) @intFromFloat(v) else -1;
-            };
+            if ((h.numbers(a, vals) catch 0) == n) {
+                try self.toRaster(vals);
+                for (vals, phase) |v, *p| {
+                    p.* = if (std.math.isFinite(v) and @abs(v) < 1 << 30) @intFromFloat(v) else -1;
+                }
+            }
         }
         for (phase, 0..) |*p, i| {
             if (where.zero_unindexed and p.* == 0) p.* = -1;
@@ -409,6 +417,7 @@ pub const Scan = struct {
             gpa.free(self.offsets);
             gpa.free(self.background);
             gpa.free(self.overview_values);
+            gpa.free(self.file_index);
             gpa.free(self.stored_euler);
             gpa.free(self.stored_phase);
         }
@@ -444,6 +453,7 @@ pub const Scan = struct {
     pub fn close(self: *Scan) void {
         const gpa = self.gpa;
         self.ds.deinit(gpa);
+        gpa.free(self.file_index);
         gpa.free(self.offsets);
         gpa.free(self.background);
         gpa.free(self.overview_values);
@@ -477,6 +487,12 @@ pub const Scan = struct {
             },
             else => {
                 const h = &self.h5.?;
+                if (self.file_index.len != 0) {
+                    const cells = try self.gpa.alloc(u64, @intCast(n));
+                    defer self.gpa.free(cells);
+                    for (cells, 0..) |*c, i| c.* = first + i;
+                    return self.readReordered(cells, dst);
+                }
                 if (self.ds.rank == 3) return h.readRows(&self.ds, first, n, dst);
                 // (rows, cols, h, w): whole map rows through a scratch row
                 const cols: u64 = self.info.cols;
@@ -562,7 +578,9 @@ pub const Scan = struct {
             },
             else => {
                 const h = &self.h5.?;
-                if (self.ds.rank == 3) {
+                if (self.file_index.len != 0) {
+                    try self.readReordered(cells, stored);
+                } else if (self.ds.rank == 3) {
                     try h.readRowList(&self.ds, cells, stored);
                 } else {
                     // (rows, cols, h, w): each map row the cells touch, whole, through a scratch
@@ -584,6 +602,174 @@ pub const Scan = struct {
     }
 
     // ── HDF5 ──
+
+    /// The patterns of `cells`, as stored, from a file in another order than the map's
+    /// (`file_index`): read in the file's order, neighbours together, then put in place.
+    fn readReordered(self: *Scan, cells: []const u64, dst: []u8) !void {
+        const gpa = self.gpa;
+        const pb = dst.len / cells.len;
+        const At = struct {
+            row: u64,
+            slot: usize,
+            fn before(_: void, a: @This(), b: @This()) bool {
+                return a.row < b.row;
+            }
+        };
+        const order = try gpa.alloc(At, cells.len);
+        defer gpa.free(order);
+        for (order, cells, 0..) |*o, c, i| o.* = .{ .row = self.file_index[@intCast(c)], .slot = i };
+        std.mem.sort(At, order, {}, At.before);
+        const rows = try gpa.alloc(u64, cells.len);
+        defer gpa.free(rows);
+        for (rows, order) |*r, o| r.* = o.row;
+        try self.h5.?.readRowList(&self.ds, rows, dst);
+        // where each slot's pattern was read to: its cycles are followed with one pattern held
+        const from = try gpa.alloc(usize, cells.len);
+        defer gpa.free(from);
+        for (order, 0..) |o, i| from[o.slot] = i;
+        const held = try gpa.alloc(u8, pb);
+        defer gpa.free(held);
+        for (0..from.len) |start| {
+            if (from[start] == start) continue;
+            @memcpy(held, dst[start * pb ..][0..pb]);
+            var to = start;
+            while (from[to] != start) {
+                const next = from[to];
+                @memcpy(dst[to * pb ..][0..pb], dst[next * pb ..][0..pb]);
+                from[to] = to;
+                to = next;
+            }
+            @memcpy(dst[to * pb ..][0..pb], held);
+            from[to] = to;
+        }
+    }
+
+    /// Values the file keeps one per pattern, put in the map's order.
+    fn toRaster(self: *const Scan, values: []f64) !void {
+        if (self.file_index.len == 0) return;
+        const stored = try self.gpa.dupe(f64, values);
+        defer self.gpa.free(stored);
+        for (values, self.file_index) |*v, i| v.* = stored[i];
+    }
+
+    /// Bruker's patterns, and every other value it keeps per pattern, lie in the order they
+    /// were acquired, some places off the map's. Each one's column and row are beside them
+    /// twice: in the SEM group, as kikuchipy and orix read them (`SEM IX` and `SEM IY`, or `IX`
+    /// and `IY`; the group is the scan's or EBSD's), and as `X BEAM` and `Y BEAM`. They count
+    /// from the SEM image's corner, so a region of interest starts anywhere and its shape is
+    /// theirs, not NROWS by NCOLS. The first pair that puts one pattern in every cell of a
+    /// rectangle gives the map's shape and `file_index`; false where the file has no positions
+    /// (none, or one value throughout, which places nothing). Positions a step of more than one
+    /// apart are taken only where that step is the header's MapStepFactor or the rectangle is
+    /// the header's NROWS by NCOLS: else whole rows or columns between them may be missing.
+    fn placeBruker(self: *Scan, scan: u64, ebsd: u64, data: u64, n: u64, header: Grid) !bool {
+        const gpa = self.gpa;
+        const h = &self.h5.?;
+        if (n < 2 or n >= std.math.maxInt(u32)) return false;
+        const x = try gpa.alloc(f64, @intCast(n));
+        defer gpa.free(x);
+        const y = try gpa.alloc(f64, @intCast(n));
+        defer gpa.free(y);
+        const Pair = struct { group: ?u64, x: []const u8, y: []const u8 };
+        const sem = try h.child(scan, "SEM");
+        const ebsd_sem = try h.child(ebsd, "SEM");
+        var positions = false;
+        for ([_]Pair{
+            .{ .group = sem, .x = "SEM IX", .y = "SEM IY" },
+            .{ .group = sem, .x = "IX", .y = "IY" },
+            .{ .group = ebsd_sem, .x = "SEM IX", .y = "SEM IY" },
+            .{ .group = ebsd_sem, .x = "IX", .y = "IY" },
+            .{ .group = data, .x = "X BEAM", .y = "Y BEAM" },
+        }) |pair| {
+            const group = pair.group orelse continue;
+            const ax = (try h.child(group, pair.x)) orelse continue;
+            const ay = (try h.child(group, pair.y)) orelse continue;
+            const counts = .{ try elementsOf(h, ax), try elementsOf(h, ay) };
+            if (counts[0] <= 1 and counts[1] <= 1) continue;
+            if (counts[0] == n and counts[1] == n) {
+                if (try h.numbers(ax, x) != n or try h.numbers(ay, y) != n) return error.BadHdf5;
+                if (std.mem.allEqual(f64, x, x[0]) and std.mem.allEqual(f64, y, y[0])) continue;
+                if (try self.placeCells(x, y, header)) return true;
+            }
+            positions = true;
+        }
+        return if (positions) error.BrukerPositionsNotAFullGrid else false;
+    }
+
+    fn elementsOf(h: *hdf5.Hdf5, addr: u64) !u64 {
+        var ds = try h.dataset(addr);
+        defer ds.deinit(h.gpa);
+        return ds.elements();
+    }
+
+    /// The map's shape and `file_index` from each pattern's column and row, counted from
+    /// anywhere and by any step; false unless they fill a rectangle, each cell once.
+    fn placeCells(self: *Scan, x: []const f64, y: []const f64, header: Grid) !bool {
+        const ax = Axis.of(x) orelse return false;
+        const ay = Axis.of(y) orelse return false;
+        if (ax.cells * ay.cells != x.len) return false;
+        const stepped = struct {
+            fn ok(a: Axis, factor: f64) bool {
+                return a.step == 1 or @as(f64, @floatFromInt(a.step)) == factor;
+            }
+        };
+        const headers = @as(f64, @floatFromInt(ay.cells)) == header.rows and @as(f64, @floatFromInt(ax.cells)) == header.cols;
+        if (!headers and !(stepped.ok(ax, header.step) and stepped.ok(ay, header.step))) return false;
+        const empty = std.math.maxInt(u32);
+        const index = try self.gpa.alloc(u32, x.len);
+        errdefer self.gpa.free(index);
+        @memset(index, empty);
+        var raster = true;
+        for (x, y, 0..) |vx, vy, i| {
+            const cell: usize = @intCast(ay.at(vy) * ax.cells + ax.at(vx));
+            if (index[cell] != empty) {
+                self.gpa.free(index);
+                return false;
+            }
+            index[cell] = @intCast(i);
+            if (cell != i) raster = false;
+        }
+        self.info.rows = @intCast(ay.cells);
+        self.info.cols = @intCast(ax.cells);
+        // (in the map's order already: read straight through)
+        if (raster) self.gpa.free(index) else self.file_index = index;
+        return true;
+    }
+
+    /// The map as Bruker's header gives it (NaN: not given).
+    const Grid = struct { rows: f64, cols: f64, step: f64 };
+
+    /// Whole positions along one direction: the least, the step they have in common, and the
+    /// cells from the least to the greatest.
+    const Axis = struct {
+        first: i64,
+        step: i64,
+        cells: u64,
+
+        fn of(values: []const f64) ?Axis {
+            var lo: f64 = std.math.inf(f64);
+            var hi = -lo;
+            for (values) |v| {
+                if (!(@abs(v) < 1 << 30) or v != @floor(v)) return null;
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            const first: i64 = @intFromFloat(lo);
+            var step: u64 = 0;
+            for (values) |v| {
+                const off: u64 = @intCast(@as(i64, @intFromFloat(v)) - first);
+                if (off != 0) step = std.math.gcd(off, step);
+                if (step == 1) break;
+            }
+            step = @max(step, 1);
+            const span: u64 = @intCast(@as(i64, @intFromFloat(hi)) - first);
+            return .{ .first = first, .step = @intCast(step), .cells = span / step + 1 };
+        }
+
+        fn at(self: Axis, v: f64) u64 {
+            return @intCast(@divExact(@as(i64, @intFromFloat(v)) - self.first, self.step));
+        }
+    };
 
     fn selectOxfordPatterns(self: *Scan, data: u64, choice: OxfordPatternChoice, prefer_unprocessed: bool) !?u64 {
         const h = &self.h5.?;
@@ -687,6 +873,12 @@ pub const Scan = struct {
         }
         const v = vendor orelse return error.NoPatternsInFile;
         self.format = v.format;
+        if (v.format == .h5_edax) if (try h.child(header, "Grid Type")) |a| {
+            // OIM pads a hexagonal grid's short rows, so the count alone looks like a full map
+            var buf: [32]u8 = undefined;
+            const grid = h.string(a, &buf) catch "";
+            if (grid.len != 0 and !eqlIgnoreCase(grid, "SqrGrid")) return error.UnsupportedEDAXHexGrid;
+        };
         self.ds = try h.dataset(pat_addr);
         if (self.ds.rank != 3 and self.ds.rank != 4) return error.NoPatternsInFile;
         info.pat_h = @intCast(self.ds.dims[self.ds.rank - 2]);
@@ -750,7 +942,9 @@ pub const Scan = struct {
             info.rows = hints.rows;
             info.cols = hints.cols;
         }
-        if (@as(u64, info.rows) * info.cols != n_stored) {
+        // (positions in the file outrank its header's shape and the hints)
+        const placed = v.format == .h5_bruker and self.ds.rank == 3 and try self.placeBruker(scan, ebsd, data, n_stored, .{ .rows = rows, .cols = cols, .step = num.get(h, header, "MapStepFactor") });
+        if (!placed and @as(u64, info.rows) * info.cols != n_stored) {
             if (self.ds.rank == 4) {
                 info.rows = @intCast(self.ds.dims[0]);
                 info.cols = @intCast(self.ds.dims[1]);
@@ -1315,6 +1509,90 @@ test "a file's processed and unprocessed patterns, each with its own pixels and 
                 try testing.expectEqualSlices(u8, &.{ 70, 71, 72, 73 }, &all);
             }
         }
+    }
+}
+
+test "Bruker's patterns go where the beam was, and an EDAX hexagonal grid is refused" {
+    const W = @import("io/hdf5_write.zig");
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const Case = struct { x: []const u8, y: []const u8, names: [3][]const u8 = .{ "1/EBSD/Data", "X BEAM", "Y BEAM" }, want: ?[6]u8, rows: u8 = 2, cols: u8 = 3, factor: u8 = 0 };
+    const raster = [_]u8{ 10, 11, 12, 13, 14, 15 };
+    const many: [20]u8 = std.simd.iota(u8, 20);
+    for ([_]Case{
+        // acquired out of order; the same from a region of interest, and by a step of two
+        .{ .x = &.{ 0, 2, 1, 1, 0, 2 }, .y = &.{ 0, 0, 0, 1, 1, 1 }, .want = .{ 10, 12, 11, 14, 13, 15 } },
+        .{ .x = &.{ 5, 7, 6, 6, 5, 7 }, .y = &.{ 9, 9, 9, 10, 10, 10 }, .names = .{ "1/EBSD/SEM", "IX", "IY" }, .want = .{ 10, 12, 11, 14, 13, 15 } },
+        .{ .x = &.{ 1, 5, 3, 3, 1, 5 }, .y = &.{ 0, 0, 0, 2, 2, 2 }, .names = .{ "1/SEM", "SEM IX", "SEM IY" }, .want = .{ 10, 12, 11, 14, 13, 15 } },
+        .{ .x = &.{ 0, 1, 2, 0, 1, 2 }, .y = &.{ 0, 0, 0, 1, 1, 1 }, .want = raster },
+        // no positions: the file's order, as before
+        .{ .x = &.{ 1, 1, 1, 1, 1, 1 }, .y = &.{ 1, 1, 1, 1, 1, 1 }, .want = raster },
+        .{ .x = &.{1}, .y = &.{1}, .want = raster },
+        // a cell twice (and one without a pattern), one off the map, a position short
+        .{ .x = &.{ 0, 1, 1, 0, 1, 2 }, .y = &.{ 0, 0, 0, 1, 1, 1 }, .want = null },
+        .{ .x = &.{ 0, 1, 9, 0, 1, 2 }, .y = &.{ 0, 0, 0, 1, 1, 1 }, .want = null },
+        .{ .x = &.{ 0, 1, 2, 0, 1 }, .y = &.{ 0, 0, 0, 1, 1 }, .want = null },
+        // a step of two between rows or columns: the header's map step, else rows or columns missing
+        .{ .x = &.{ 4, 6, 8, 4, 6, 8 }, .y = &.{ 2, 2, 2, 4, 4, 4 }, .rows = 200, .cols = 250, .factor = 2, .want = raster },
+        .{ .x = &.{ 4, 6, 8, 4, 6, 8 }, .y = &.{ 2, 2, 2, 4, 4, 4 }, .rows = 200, .cols = 250, .want = null },
+        .{ .x = &(.{ 0, 1, 2, 3, 4 } ** 4), .y = &.{ 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6 }, .rows = 8, .cols = 5, .want = null },
+        .{ .x = &(.{ 0, 2, 4, 6, 8 } ** 4), .y = &.{ 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3 }, .rows = 4, .cols = 10, .want = null },
+        .{ .x = &(.{ 0, 1, 2, 3, 4 } ** 2), .y = &.{ 0, 0, 0, 0, 0, 9, 9, 9, 9, 9 }, .rows = 20, .cols = 5, .want = null },
+    }) |case| {
+        var f = try W.File.init(gpa);
+        defer f.deinit();
+        const data = try f.path("1/EBSD/Data");
+        const header = try f.path("1/EBSD/Header");
+        _ = try f.dataset(header, "NROWS", .{ .dtype = W.Type.u8_, .bytes = &.{case.rows} });
+        _ = try f.dataset(header, "NCOLS", .{ .dtype = W.Type.u8_, .bytes = &.{case.cols} });
+        if (case.factor != 0) _ = try f.dataset(header, "MapStepFactor", .{ .dtype = W.Type.u8_, .bytes = &.{case.factor} });
+        const pats = if (case.x.len > 6) many[0..case.x.len] else &raster;
+        _ = try f.dataset(data, "RawPatterns", .{ .dtype = W.Type.u8_, .dims = &.{ pats.len, 1, 1 }, .bytes = pats });
+        _ = try f.dataset(data, "RadonQuality", .{ .dtype = W.Type.u8_, .dims = &.{pats.len}, .bytes = pats });
+        const at = try f.path(case.names[0]);
+        _ = try f.dataset(at, case.names[1], .{ .dtype = W.Type.u8_, .dims = &.{case.x.len}, .bytes = case.x });
+        _ = try f.dataset(at, case.names[2], .{ .dtype = W.Type.u8_, .dims = &.{case.y.len}, .bytes = case.y });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "scan.h5", .data = try f.bytes(arena.allocator()) });
+        const path = try tmp.dir.realPathFileAlloc(testing.io, "scan.h5", gpa);
+        defer gpa.free(path);
+        const want = case.want orelse {
+            try testing.expectError(error.BrukerPositionsNotAFullGrid, Scan.open(gpa, &.{path}, .{}));
+            continue;
+        };
+        const scan = try Scan.open(gpa, &.{path}, .{});
+        defer scan.close();
+        try testing.expectEqual(@as(u32, 2), scan.info.rows);
+        try testing.expectEqual(@as(u32, 3), scan.info.cols);
+        // (in the map's order already: no index, and so the plain reads)
+        try testing.expectEqual(!std.mem.eql(u8, &want, &raster), scan.file_index.len != 0);
+        var all: [6]u8 = undefined;
+        try scan.read(0, 6, &all);
+        try testing.expectEqualSlices(u8, &want, &all);
+        var some: [3]u8 = undefined;
+        try scan.readCells(&.{ 1, 3, 4 }, &some);
+        try testing.expectEqualSlices(u8, &.{ want[1], want[3], want[4] }, &some);
+        var quality: [6]f32 = undefined;
+        try scan.readStoredOverview(&quality);
+        for (want, quality) |a, b| try testing.expectEqual(@as(f32, @floatFromInt(a)), b);
+    }
+    for ([_][]const u8{ "SqrGrid", "HexGrid" }) |grid| {
+        var f = try W.File.init(gpa);
+        defer f.deinit();
+        const header = try f.path("1/EBSD/Header");
+        _ = try f.dataset(header, "nRows", .{ .dtype = W.Type.u8_, .bytes = &.{2} });
+        _ = try f.dataset(header, "nColumns", .{ .dtype = W.Type.u8_, .bytes = &.{3} });
+        _ = try f.text(header, "Grid Type", grid);
+        _ = try f.dataset(try f.path("1/EBSD/Data"), "Pattern", .{ .dtype = W.Type.u8_, .dims = &.{ 6, 1, 1 }, .bytes = &raster });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "scan.oh5", .data = try f.bytes(arena.allocator()) });
+        const path = try tmp.dir.realPathFileAlloc(testing.io, "scan.oh5", gpa);
+        defer gpa.free(path);
+        if (grid[0] == 'H') {
+            try testing.expectError(error.UnsupportedEDAXHexGrid, Scan.open(gpa, &.{path}, .{}));
+        } else (try Scan.open(gpa, &.{path}, .{})).close();
     }
 }
 

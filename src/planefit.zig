@@ -96,21 +96,128 @@ pub const PlaneResult = extern struct {
     _pad: u32 = 0,
 };
 
+/// The fitted region cut into side × side blocks: what the comparison of the models and the
+/// standard errors leave out one at a time.
+const Blocks = struct {
+    const side = 6;
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    cols: u64,
+
+    fn init(e: *Engine, cols: u64) !Blocks {
+        const region = try e.regionCells();
+        defer e.gpa.free(region);
+        const first = region[0];
+        const last = region[region.len - 1];
+        return .{ .x0 = first % cols, .y0 = first / cols, .w = last % cols - first % cols + 1, .h = last / cols - first / cols + 1, .cols = cols };
+    }
+
+    fn of(self: Blocks, cell: u64) usize {
+        return @intCast((cell / self.cols - self.y0) * side / self.h * side + (cell % self.cols - self.x0) * side / self.w);
+    }
+};
+
+/// How the scan's steps move the source over the map (geometry.positionFor with no plane), in
+/// pattern-centre coordinates a row and a column from the map's middle: none without a pixel
+/// size. The simpler models keep part of it: one centre all of it, a tilt line the columns'
+/// (it tells the source's path down the rows alone); the planes none.
+const Travel = struct {
+    row: [3]f64,
+    col: [3]f64,
+    r0: f64,
+    c0: f64,
+
+    fn of(e: *const Engine, before: *const Geometry, lv: engine.Level, sz: [2]f64, rows: u32, cols: u32) Travel {
+        var flat = before.*;
+        flat.plane_kind = 0;
+        const R = flat.rotation();
+        const signs = e.scanSigns();
+        const bin = e.binOf(lv);
+        const r0 = 0.5 * @as(f64, @floatFromInt(rows - 1));
+        const c0 = 0.5 * @as(f64, @floatFromInt(cols - 1));
+        const mid = Geometry.pcOf(R, flat.positionFor(r0, c0, r0, c0, signs[0], signs[1], bin, sz[0], sz[1]), sz[0], sz[1]);
+        const down = Geometry.pcOf(R, flat.positionFor(r0 + 1, c0, r0, c0, signs[0], signs[1], bin, sz[0], sz[1]), sz[0], sz[1]);
+        const across = Geometry.pcOf(R, flat.positionFor(r0, c0 + 1, r0, c0, signs[0], signs[1], bin, sz[0], sz[1]), sz[0], sz[1]);
+        return .{ .row = rot.sub(down, mid), .col = rot.sub(across, mid), .r0 = r0, .c0 = c0 };
+    }
+
+    /// The model's share at a map cell, in the fit's coordinates (PCx · aspect, PCy, PCz); null
+    /// for the planes.
+    fn share(self: Travel, m: plane_mod.Model, row: f64, col: f64, aspect: f64) ?[3]f64 {
+        const dr: f64 = switch (m) {
+            .centre => row - self.r0,
+            .line => 0,
+            else => return null,
+        };
+        const dc = col - self.c0;
+        return .{ (self.row[0] * dr + self.col[0] * dc) * aspect, self.row[1] * dr + self.col[1] * dc, self.row[2] * dr + self.col[2] * dc };
+    }
+
+    /// A model's plane P with its share added: the plane it puts every map cell's source on.
+    fn add(self: Travel, m: plane_mod.Model, P0: [12]f64) [12]f64 {
+        return self.shifted(m, P0, 1);
+    }
+
+    /// The plane with its share taken away again: what the map itself told.
+    fn told(self: Travel, m: plane_mod.Model, P: [12]f64) [12]f64 {
+        return self.shifted(m, P, -1);
+    }
+
+    fn shifted(self: Travel, m: plane_mod.Model, P0: [12]f64, sign: f64) [12]f64 {
+        if (m != .centre and m != .line) return P0;
+        var P = P0;
+        const down: [3]f64 = if (m == .centre) self.row else @splat(0);
+        for (0..3) |k| {
+            P[3 * k] += sign * self.col[k];
+            P[3 * k + 1] += sign * down[k];
+            P[3 * k + 2] -= sign * (self.col[k] * self.c0 + down[k] * self.r0);
+        }
+        return P;
+    }
+
+    /// The points less the model's share (`buf` holds them), or the points themselves.
+    fn less(self: Travel, m: plane_mod.Model, pts: []const plane_mod.Point, fr: plane_mod.Frame, buf: []plane_mod.Point) []const plane_mod.Point {
+        if (self.share(m, 0, 0, 1) == null) return pts;
+        for (pts, buf[0..pts.len]) |p, *q| {
+            q.* = p;
+            const d = self.share(m, p.row, p.col, fr.aspect).?;
+            for (0..3) |k| q.y[k] -= d[k];
+        }
+        return buf[0..pts.len];
+    }
+
+    /// The model through the points, its share included.
+    fn fitted(self: Travel, m: plane_mod.Model, pts: []const plane_mod.Point, fr: plane_mod.Frame, buf: []plane_mod.Point) ?[12]f64 {
+        return self.add(m, plane_mod.fitModel(m, self.less(m, pts, fr, buf), fr) orelse return null);
+    }
+};
+
+/// What a model's plane says of the geometry (plane.said): of one centre, its place alone; of a
+/// tilt line, what the rows tell (the columns' travel is the steps', not measured).
+fn saidOf(m: plane_mod.Model, P: [12]f64, travel: Travel, geo: *const Geometry, rows: u32, cols: u32, aspect: f64, h_px: f64, signs: [2]i32) plane_mod.Said {
+    if (m != .centre) return plane_mod.said(travel.told(m, P), geo, rows, cols, aspect, h_px, signs[0], signs[1]);
+    const mid = plane_mod.at(P, 0.5 * @as(f64, @floatFromInt(rows - 1)), 0.5 * @as(f64, @floatFromInt(cols - 1)));
+    return .{ .pc = mid, .rot = .{ 0, 0, 0 }, .step = .{ 0, 0 }, .skew = 0 };
+}
+
 /// The models compared, block by block: each fitted without one block of the map and asked
 /// where that block's points stand, as mean rᵀ W r. The simplest model whose error is not
 /// above the best one's by more than the standard error of their difference (the "one
 /// standard error" rule, over paired blocks) is the one the map supports.
-fn choose(a: std.mem.Allocator, models: []const plane_mod.Model, pts: []plane_mod.Point, cells: []const u64, rows: u32, cols: u32, fr: plane_mod.Frame, aspect: f64, res: *PlaneResult) !plane_mod.Model {
-    const BL = 6;
+fn choose(a: std.mem.Allocator, models: []const plane_mod.Model, pts: []plane_mod.Point, cells: []const u64, region: Blocks, fr: plane_mod.Frame, aspect: f64, travel: Travel, res: *PlaneResult) !plane_mod.Model {
+    const BL = Blocks.side;
     const K = 4;
     var err: [BL * BL][K]f64 = undefined;
     var got: usize = 0;
     const was = try a.alloc(bool, pts.len);
+    const buf = try a.alloc(plane_mod.Point, pts.len);
     for (pts, 0..) |pt, b| was[b] = pt.used;
     for (0..BL * BL) |g| {
         var in_block: usize = 0;
         for (pts, 0..) |*pt, b| {
-            const at: usize = @intCast((cells[b] / cols * BL / rows) * BL + cells[b] % cols * BL / cols);
+            const at = region.of(cells[b]);
             pt.used = was[b] and at != g;
             in_block += @intFromBool(was[b] and at == g);
         }
@@ -118,13 +225,14 @@ fn choose(a: std.mem.Allocator, models: []const plane_mod.Model, pts: []plane_mo
         var row: [K]f64 = @splat(0);
         var ok = true;
         for (models) |m| {
-            const P = plane_mod.fitModel(m, pts, fr) orelse {
+            // (each with the share of the steps' travel it keeps: the model the geometry would take)
+            const P = travel.fitted(m, pts, fr, buf) orelse {
                 ok = false;
                 break;
             };
             var sum: f64 = 0;
             for (pts, 0..) |pt, b| {
-                const at: usize = @intCast((cells[b] / cols * BL / rows) * BL + cells[b] % cols * BL / cols);
+                const at = region.of(cells[b]);
                 if (was[b] and at == g) sum += plane_mod.misfit(P, pt, aspect);
             }
             row[@intFromEnum(m)] = sum / @as(f64, @floatFromInt(in_block));
@@ -135,7 +243,7 @@ fn choose(a: std.mem.Allocator, models: []const plane_mod.Model, pts: []plane_mo
     }
     for (pts, 0..) |*pt, b| pt.used = was[b];
     res.compared = 1;
-    if (got < 3) return models[models.len - 1];
+    if (got == 0) return models[0];
     const G: f64 = @floatFromInt(got);
     var best = models[0];
     for (models) |m| {
@@ -153,8 +261,10 @@ fn choose(a: std.mem.Allocator, models: []const plane_mod.Model, pts: []plane_mo
         mean /= G;
         var v: f64 = 0;
         for (err[0..got]) |e| v += (e[i] - e[bi] - mean) * (e[i] - e[bi] - mean);
-        res.cv_se[i] = @sqrt(v / (G - 1) / G);
+        res.cv_se[i] = if (got >= 2) @sqrt(v / (G - 1) / G) else std.math.nan(f64);
     }
+    // (too few blocks to compare them on: nothing supports more than the simplest)
+    if (got < 3) return models[0];
     for (models) |m| {
         const i = @intFromEnum(m);
         if (res.cv[i] - res.cv[bi] <= res.cv_se[i]) return m;
@@ -652,6 +762,14 @@ const Joint = struct {
     M: rot.Mat3,
     h: f64,
     cols: u32,
+    travel: Travel,
+
+    /// Where model `which` with its numbers `theta` puts a map cell's source (fit coordinates).
+    fn place(self: *const Joint, which: plane_mod.Model, theta: [plane_mod.N]f64, row: f64, col: f64) [3]f64 {
+        const y = plane_mod.modelAt(theta, self.fr, row, col).y;
+        const d = self.travel.share(which, row, col, self.fr.aspect) orelse return y;
+        return .{ y[0] + d[0], y[1] + d[1], y[2] + d[2] };
+    }
 
     fn cellOf(self: *const Joint, b: usize) [2]f64 {
         const c = self.fit.cells[b];
@@ -659,10 +777,10 @@ const Joint = struct {
     }
 
     /// Each pattern's source where the model puts it, as a shift from where the fit began.
-    fn sourcesOf(self: *const Joint, theta: [plane_mod.N]f64, out: []rot.Vec3) void {
+    fn sourcesOf(self: *const Joint, which: plane_mod.Model, theta: [plane_mod.N]f64, out: []rot.Vec3) void {
         for (0..self.fit.n) |b| {
             const rc = self.cellOf(b);
-            const y = plane_mod.modelAt(theta, self.fr, rc[0], rc[1]).y;
+            const y = self.place(which, theta, rc[0], rc[1]);
             const t = rot.matVec(self.R, .{ 0.5 - y[1] * self.h, 0.5 - y[0] * self.h, y[2] * self.h });
             out[b] = rot.sub(t, self.fit.base[b]);
         }
@@ -741,7 +859,7 @@ fn jointFit(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64, m
     const n = fit.n;
     const F = which.free();
     const used: f64 = @floatFromInt(@max(fit.n_used, 1));
-    j.sourcesOf(theta.*, fit.shift);
+    j.sourcesOf(which, theta.*, fit.shift);
     fit.ncc = try fit.eval(fit.q, fit.shift);
     @memcpy(fit.keep, fit.locals);
     var lam: f64 = 1e-3;
@@ -805,7 +923,7 @@ fn jointFit(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64, m
             if (lam > 1e8) break;
             continue;
         }
-        j.sourcesOf(trial, fit.shift_t);
+        j.sourcesOf(which, trial, fit.shift_t);
         for (0..n) |b| {
             fit.q_t[b] = fit.q[b];
             if (!fit.use[b] or !fit.keep[b].ok) continue;
@@ -856,11 +974,11 @@ fn jointFit(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64, m
 /// and weights the model's weighted least-squares fit is the joint fit's own Gauss–Newton
 /// step, so the comparison of models and the standard errors read them as they read measured
 /// points; they are also the points the plane's view draws.
-fn pseudoPoints(j: *const Joint, theta: [plane_mod.N]f64, pts: []plane_mod.Point) void {
+fn pseudoPoints(j: *const Joint, which: plane_mod.Model, theta: [plane_mod.N]f64, pts: []plane_mod.Point) void {
     const fit = j.fit;
     for (0..fit.n) |b| {
         const rc = j.cellOf(b);
-        const y = plane_mod.modelAt(theta, j.fr, rc[0], rc[1]).y;
+        const y = j.place(which, theta, rc[0], rc[1]);
         pts[b] = .{ .row = rc[0], .col = rc[1], .y = y, .used = false };
         const own = j.ownStep(b) orelse continue;
         pts[b].y = .{ y[0] + own.dy[0], y[1] + own.dy[1], y[2] + own.dy[2] };
@@ -882,9 +1000,10 @@ fn jointPlane(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64,
     }
     // (from one centre for every cell the projective row is not told: the fit through the
     // points keeps it at zero, and the patterns say it)
-    theta.* = plane_mod.fitTheta(which, pts, j.fr) orelse return error.TooFewFitPatterns;
+    const buf = try a.alloc(plane_mod.Point, fit.n);
+    theta.* = plane_mod.fitTheta(which, j.travel.less(which, pts, j.fr, buf), j.fr) orelse return error.TooFewFitPatterns;
     var rounds = try jointFit(j, which, theta, most);
-    pseudoPoints(j, theta.*, pts);
+    pseudoPoints(j, which, theta.*, pts);
     if (!(outlier > 0)) return rounds;
     const dist = try a.alloc(f64, fit.n);
     const sorted = try a.alloc(f64, fit.n);
@@ -894,7 +1013,7 @@ fn jointPlane(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64,
         for (pts, 0..) |pt, b| {
             dist[b] = 0;
             if (!pt.used) continue;
-            const y = plane_mod.modelAt(theta.*, j.fr, pt.row, pt.col).y;
+            const y = j.place(which, theta.*, pt.row, pt.col);
             const r: [3]f64 = .{ pt.y[0] - y[0], pt.y[1] - y[1], pt.y[2] - y[2] };
             var q: f64 = 0;
             for (0..3) |i| for (0..3) |k| {
@@ -917,7 +1036,7 @@ fn jointPlane(j: *const Joint, which: plane_mod.Model, theta: *[plane_mod.N]f64,
         }
         if (dropped == 0) break;
         rounds += try jointFit(j, which, theta, most);
-        pseudoPoints(j, theta.*, pts);
+        pseudoPoints(j, which, theta.*, pts);
     }
     return rounds;
 }
@@ -933,7 +1052,8 @@ pub fn plane(e: *Engine) !PlaneResult {
 }
 
 /// `plane`, or (`compare`) with the simpler models checked as well: the geometry takes the
-/// simplest the map supports (choose). One centre keeps the scan's steps (stepsKept).
+/// simplest the map supports (choose), each with its share of the scan's steps (Travel). Where
+/// the fit patterns tell no plane (on one row or one column), the automatic fit takes one centre.
 fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
     const s = &e.set;
     const before = e.geo;
@@ -953,8 +1073,11 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
     const M: rot.Mat3 = .{ -R[1], -R[0], R[2], -R[4], -R[3], R[5], -R[7], -R[6], R[8] };
     const kind: plane_mod.Kind = if (s.plane_kind == .projective) .projective else .affine;
     const fr = plane_mod.Frame.of(info.rows, info.cols, aspect);
-    const full = plane_mod.Model.of(kind);
-    const joint: Joint = .{ .fit = fit, .fr = fr, .R = R, .M = M, .h = sz[0], .cols = info.cols };
+    const region = try Blocks.init(e, info.cols);
+    const travel = Travel.of(e, &before, fit.lv, sz, info.rows, info.cols);
+    const buf = try a.alloc(plane_mod.Point, n);
+    var full = plane_mod.Model.of(kind);
+    const joint: Joint = .{ .fit = fit, .fr = fr, .R = R, .M = M, .h = sz[0], .cols = info.cols, .travel = travel };
     var theta: [plane_mod.N]f64 = @splat(0);
     var P: [12]f64 = undefined;
     res.method = @intFromEnum(s.plane_method);
@@ -963,50 +1086,42 @@ fn fitPlane(e: *Engine, compare: bool) !PlaneResult {
         // fitted to all the patterns at once
         _ = try fit.settle(3, 0, s.plane_iters);
         res.start_ncc = fit.ncc;
-        res.iterations = try jointPlane(&joint, full, &theta, pts, s.plane_outlier, s.plane_iters, a);
-        P = plane_mod.toPlane(full, theta, fr) orelse return error.TooFewFitPatterns;
+        res.iterations = jointPlane(&joint, full, &theta, pts, s.plane_outlier, s.plane_iters, a) catch |err| centre: {
+            if (!compare or err != error.TooFewFitPatterns) return err;
+            full = .centre;
+            break :centre try jointPlane(&joint, full, &theta, pts, s.plane_outlier, s.plane_iters, a);
+        };
+        P = travel.add(full, plane_mod.toPlane(full, theta, fr) orelse return error.TooFewFitPatterns);
     } else {
         res.iterations = try fit.settle(6, trust, s.plane_iters);
-        P = try pointsPlane(fit, pts, M, kind, fr, aspect, trust, info.cols, a);
+        P = pointsPlane(fit, pts, M, full, fr, aspect, trust, info.cols, travel, a) catch |err| centre: {
+            if (!compare or err != error.TooFewFitPatterns) return err;
+            full = .centre;
+            break :centre try pointsPlane(fit, pts, M, full, fr, aspect, trust, info.cols, travel, a);
+        };
     }
     res.ncc = fit.ncc;
     const h_px: f64 = @floatFromInt(info.pat_h);
     // the model: the full plane by itself, or in the automatic fit the simplest the map supports
-    const model = if (compare) try choose(a, &[_]plane_mod.Model{ .centre, .line, full }, pts, fit.cells, info.rows, info.cols, fr, aspect, &res) else full;
+    const model = if (compare) try choose(a, if (full == .centre) &.{.centre} else &.{ .centre, .line, full }, pts, fit.cells, region, fr, aspect, travel, &res) else full;
     res.model = @intFromEnum(model);
     if (model != full) {
         if (s.plane_method == .joint) {
             // the chosen model fitted to the patterns themselves, from its fit to the points
-            theta = plane_mod.fitTheta(model, pts, fr) orelse return error.TooFewFitPatterns;
+            theta = plane_mod.fitTheta(model, travel.less(model, pts, fr, buf), fr) orelse return error.TooFewFitPatterns;
             res.iterations += try jointFit(&joint, model, &theta, s.plane_iters);
             res.ncc = fit.ncc;
-            P = plane_mod.toPlane(model, theta, fr) orelse return error.TooFewFitPatterns;
-        } else P = plane_mod.fitModel(model, pts, fr) orelse return error.TooFewFitPatterns;
+            P = travel.add(model, plane_mod.toPlane(model, theta, fr) orelse return error.TooFewFitPatterns);
+        } else P = travel.fitted(model, pts, fr, buf) orelse return error.TooFewFitPatterns;
     }
-    const signs = e.scanSigns();
-    var said = plane_mod.said(P, &before, info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
-    if (model == .centre) said.pc = try stepsKept(fit, pts, fr, aspect, &before, said.pc, a);
-    return finishPlane(e, fit, &res, &before, P, model, full, kind, pts, fr, aspect, said, info);
-}
-
-/// One centre: the map does not tell the source's path, so the scan's steps keep it, and the
-/// pattern centre at the map's middle is the model's (`pc`: where the fit patterns stand on
-/// average) less where the steps put them on average, each weighed as in the fit.
-fn stepsKept(fit: *const Fit, pts: []const plane_mod.Point, fr: plane_mod.Frame, aspect: f64, before: *const Geometry, pc: [3]f64, a: std.mem.Allocator) ![3]f64 {
-    const R = before.rotation();
-    const by_steps = try a.dupe(plane_mod.Point, pts);
-    for (by_steps, 0..) |*pt, b| {
-        const at = Geometry.pcOf(R, fit.base[b], fit.sz[0], fit.sz[1]);
-        pt.y = .{ (at[0] - before.pc[0]) * aspect, at[1] - before.pc[1], at[2] - before.pc[2] };
-    }
-    const off = plane_mod.fitTheta(.centre, by_steps, fr) orelse return error.TooFewFitPatterns;
-    return .{ pc[0] - off[2] / aspect, pc[1] - off[5], pc[2] - off[8] };
+    const said = saidOf(model, P, travel, &before, info.rows, info.cols, aspect, h_px, e.scanSigns());
+    return finishPlane(e, fit, &res, &before, P, model, full, kind, pts, fr, aspect, said, info, region, travel);
 }
 
 /// The way of Winkelmann et al. and kikuchipy: each pattern's own source point (after `settle`
 /// over six unknowns), weighed by how sharply its pattern tells it, and the plane through
 /// them, with the points far from it left out.
-fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, kind: plane_mod.Kind, fr: plane_mod.Frame, aspect: f64, trust: f64, cols: u32, a: std.mem.Allocator) ![12]f64 {
+fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, which: plane_mod.Model, fr: plane_mod.Frame, aspect: f64, trust: f64, cols: u32, travel: Travel, a: std.mem.Allocator) ![12]f64 {
     const e = fit.e;
     const s = &e.set;
     const n = fit.n;
@@ -1062,7 +1177,8 @@ fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, kind: plane_mod.K
         pts[b].w = W;
     }
 
-    var P = plane_mod.fit(kind, pts, fr) orelse return error.TooFewFitPatterns;
+    const buf = try a.alloc(plane_mod.Point, n);
+    var P = travel.fitted(which, pts, fr, buf) orelse return error.TooFewFitPatterns;
     // the points far from the plane go, and the plane is fitted again, until none more goes
     const dist = try a.alloc(f64, n);
     const sorted = try a.alloc(f64, n);
@@ -1095,7 +1211,7 @@ fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, kind: plane_mod.K
                 }
             }
             if (dropped == 0) break;
-            P = plane_mod.fit(kind, pts, fr) orelse return error.TooFewFitPatterns;
+            P = travel.fitted(which, pts, fr, buf) orelse return error.TooFewFitPatterns;
         }
     }
     return P;
@@ -1103,7 +1219,7 @@ fn pointsPlane(fit: *Fit, pts: []plane_mod.Point, M: rot.Mat3, kind: plane_mod.K
 
 /// What follows either way of fitting: each number's standard error by blocks, the geometry
 /// taking the model, the points kept for the view, and the fit patterns' orientations.
-fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const Geometry, P: [12]f64, model: plane_mod.Model, full: plane_mod.Model, kind: plane_mod.Kind, pts: []plane_mod.Point, fr: plane_mod.Frame, aspect: f64, said: plane_mod.Said, info: anytype) !PlaneResult {
+fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const Geometry, P: [12]f64, model: plane_mod.Model, full: plane_mod.Model, kind: plane_mod.Kind, pts: []plane_mod.Point, fr: plane_mod.Frame, aspect: f64, said: plane_mod.Said, info: anytype, region: Blocks, travel: Travel) !PlaneResult {
     const s = &e.set;
     const gpa = e.gpa;
     const a = fit.arena.allocator();
@@ -1116,22 +1232,23 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
 
     // each one's standard error: the plane fitted again without the points of one block of the map, block by block
     {
-        const BL = 6;
+        const BL = Blocks.side;
         var val: [BL * BL][9]f64 = undefined;
         var mean: [9]f64 = @splat(0);
         var got: usize = 0;
         const was = try a.alloc(bool, n);
+        const buf = try a.alloc(plane_mod.Point, n);
         for (pts, 0..) |pt, b| was[b] = pt.used;
         for (0..BL * BL) |g| {
             var any = false;
             for (pts, 0..) |*pt, b| {
-                const at: usize = @intCast((fit.cells[b] / info.cols * BL / info.rows) * BL + fit.cells[b] % info.cols * BL / info.cols);
+                const at = region.of(fit.cells[b]);
                 pt.used = was[b] and at != g;
                 any = any or (was[b] and at == g);
             }
             if (!any) continue;
-            const Pg = plane_mod.fitModel(model, pts, fr) orelse continue;
-            const w = plane_mod.said(Pg, &before, info.rows, info.cols, aspect, h_px, signs[0], signs[1]);
+            const Pg = travel.fitted(model, pts, fr, buf) orelse continue;
+            const w = saidOf(model, Pg, travel, &before, info.rows, info.cols, aspect, h_px, signs);
             val[got] = .{ w.rot[0], w.rot[1], w.rot[2], w.step[0], w.step[1], w.skew, w.pc[0], w.pc[1], w.pc[2] };
             for (0..9) |i| mean[i] += val[got][i];
             got += 1;
@@ -1153,8 +1270,8 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
         }
     }
 
-    // the geometry takes the plane (a tilt line is an affine plane; one centre, its pattern
-    // centre with the scan's steps)
+    // the geometry takes the plane (a tilt line, the steps' travel across the columns with it,
+    // is an affine plane; one centre, its pattern centre with the scan's steps)
     res.kind = switch (model) {
         .centre => 0,
         .line, .affine => @intFromEnum(plane_mod.Kind.affine),
@@ -1178,10 +1295,9 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
     e.plane_points.clearRetainingCapacity();
     var sq: [3]f64 = .{ 0, 0, 0 };
     var used: f64 = 0;
-    const R_before = before.rotation();
     for (pts, 0..) |pt, b| {
-        // (one centre: where the geometry now puts the source, by the scan's steps)
-        const pc = if (model == .centre) rot.add(rot.sub(Geometry.pcOf(R_before, fit.base[b], fit.sz[0], fit.sz[1]), before.pc), said.pc) else plane_mod.at(P, pt.row, pt.col);
+        // (where the geometry now puts the source)
+        const pc = plane_mod.at(P, pt.row, pt.col);
         // (a pattern's own source: none where it had no fit of its own, its match not accepted
         // or, in the joint fit, no pull of its own or dropped from the fit)
         const measured = pt.used or (s.plane_method == .points and fit.use[b]);
@@ -1223,7 +1339,7 @@ fn finishPlane(e: *Engine, fit: *Fit, res_out: *PlaneResult, before_in: *const G
     // scientific notation, not rounded to nothing)
     if (compare) e.events.log("the source over the scan, each model asked where a block of the map stands from the others (mean misfit a point): one centre {e:.2}, a tilt line {e:.2}, the {s} plane {e:.2}; the map supports {s}", .{ res.cv[0], res.cv[1], @tagName(kind), res.cv[@intFromEnum(full)], switch (model) {
         .centre => "one centre, with the scan's steps",
-        .line => "a tilt line: PCx the same everywhere, PCy and PCz along the rows",
+        .line => "a tilt line: PCy and PCz along the rows, and across the columns the scan's steps",
         else => "the plane",
     } });
     e.events.log("plane of source points ({s}): {d} of {d} fit patterns used; about it they scatter by {d:.5} {d:.5} {d:.5} (PCx, PCy, PCz); mean NCC {d:.4} with each pattern at its own best (was {d:.4})", .{ @tagName(model), res.n_used, res.n_patterns, res.rmsd[0], res.rmsd[1], res.rmsd[2], res.ncc, res.start_ncc });
@@ -1253,4 +1369,48 @@ test "small dense solve" {
     const x = solve(3, .{ 2, 1, 0, 1, 3, 1, 0, 1, 4 }, .{ 3, 5, 5 }).?;
     for (x) |v| try std.testing.expectApproxEqAbs(@as(f64, 1), v, 1e-12);
     try std.testing.expect(solve(2, .{ 1, 2, 2, 4 }, .{ 1, 1 }) == null);
+}
+
+test "the blocks follow the region, not the map" {
+    // a 12 × 9 region in the corner of a 300-cell-wide map: 36 blocks, each with a part of it
+    const blocks: Blocks = .{ .x0 = 285, .y0 = 290, .w = 12, .h = 9, .cols = 300 };
+    var count: [Blocks.side * Blocks.side]u32 = @splat(0);
+    for (0..9) |r| for (0..12) |c| {
+        count[blocks.of((290 + r) * 300 + 285 + c)] += 1;
+    };
+    for (count) |n| try std.testing.expect(n >= 2 and n <= 4);
+    // one row: side blocks along it
+    const row: Blocks = .{ .x0 = 0, .y0 = 7, .w = 40, .h = 1, .cols = 80 };
+    try std.testing.expectEqual(@as(usize, 0), row.of(7 * 80));
+    try std.testing.expectEqual(@as(usize, 5), row.of(7 * 80 + 39));
+}
+
+test "a simpler model keeps its share of the steps' travel" {
+    const fr = plane_mod.Frame.of(30, 40, 1.2);
+    const travel: Travel = .{ .row = .{ 1e-5, -3e-4, 1e-4 }, .col = .{ -4e-4, 2e-5, -1e-5 }, .r0 = fr.r0, .c0 = fr.c0 };
+    // points one centre and the steps put where they are: one centre finds them again, all of them
+    var pts: [12]plane_mod.Point = undefined;
+    var buf: [12]plane_mod.Point = undefined;
+    const c: [3]f64 = .{ 0.46, 0.27, 0.55 };
+    for (0..12) |k| {
+        const row: f64 = @floatFromInt((k * 7) % 30);
+        const col: f64 = @floatFromInt((k * 11) % 40);
+        var y: [3]f64 = undefined;
+        for (0..3) |i| y[i] = c[i] + travel.row[i] * (row - fr.r0) + travel.col[i] * (col - fr.c0);
+        pts[k] = .{ .row = row, .col = col, .y = .{ y[0] * fr.aspect, y[1], y[2] } };
+    }
+    const P = travel.fitted(.centre, &pts, fr, &buf).?;
+    for (pts) |p| {
+        const at = plane_mod.at(P, p.row, p.col);
+        try std.testing.expectApproxEqAbs(p.y[0] / fr.aspect, at[0], 1e-12);
+        for (1..3) |i| try std.testing.expectApproxEqAbs(p.y[i], at[i], 1e-12);
+    }
+    // a tilt line keeps the columns' alone, a plane none
+    const L = travel.add(.line, @splat(0));
+    try std.testing.expectEqual(travel.col[1], L[3]);
+    try std.testing.expectEqual(@as(f64, 0), L[4]);
+    try std.testing.expect(travel.share(.affine, 3, 4, 1) == null);
+    // and what the map told comes back from the plane the geometry takes
+    const T = travel.told(.line, L);
+    for (T) |v| try std.testing.expectApproxEqAbs(@as(f64, 0), v, 1e-18);
 }

@@ -6,6 +6,16 @@ notes.
 
 ## Unreleased
 
+- **A Bruker map's patterns go in the cells they were recorded in.** Esprit writes patterns, quality and
+  orientations in the order they were acquired, some places off the map's, and they were read as if in the
+  map's. Each now goes where the file's positions (`SEM IX` and `SEM IY`, or `X BEAM` and `Y BEAM`) put it, a
+  region of interest included; a file whose positions leave a cell empty or fill one twice is refused
+  (`BrukerPositionsNotAFullGrid`).
+- **A Bruker file whose positions are fractional (µm), padded or incomplete is refused** instead of
+  opening with its patterns in the wrong cells; so is one whose positions skip evenly spaced rows or
+  columns, unless the step is the header's `MapStepFactor` or the positions fill NROWS × NCOLS.
+- **An EDAX h5ebsd on a hexagonal grid is refused** (`UnsupportedEDAXHexGrid`), as the `.up` file with an
+  `.ang` is; it opened as a square map.
 - Hybrid indexing defaults are finer: 1.5° spacing, 512 in-plane angles,
   128 frequencies, and refinement of 8 iterations with steps of at most 1°.
 - The band pass's fine sigma defaults to 0.5 px (was 1 px).
@@ -24,6 +34,11 @@ notes.
 - The Geometry tab's fit patterns are easier to see on the map: bright green for
   those a fit used, red rings for those it left out. **Fit PC** and **Fit plane**
   sit with their own settings, under PC search and Plane.
+- **Auto fit geometry** compares its models on blocks of the region, not of the whole
+  map, and with the scan's steps in one centre and the tilt line, as the geometry takes
+  them: small regions get standard errors (they were 0), a region one cell wide takes
+  one centre (it failed), and maps that follow the steps take one centre, not a plane.
+  A failed or stopped fit keeps **undo fit**, which brings back the whole geometry.
 
 ### Overlap indexing
 

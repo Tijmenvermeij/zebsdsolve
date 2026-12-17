@@ -27,6 +27,14 @@ const quantile = (sorted, q) => {
   return sorted[lo] + (sorted[hi] - sorted[lo]) * (i - lo);
 };
 
+/** The fit patterns' lattice (every stride-th cell of the region each way, row by row): its stride, from its
+ *  first two cells, a step along a row or, one pattern wide, down the column. */
+const strideOf = (cells, cols) => {
+  if (cells.length < 2) return 1;
+  const d = cells[1] - cells[0];
+  return d < cols ? d : d / cols;
+};
+
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 
 /** A point of the unit ball as a colour: OKLab about the gray L = 0.725, radius 0.12 (the largest ball
@@ -74,7 +82,7 @@ export function createPlaneView() {
     const mid = at(P, (rows - 1) / 2, (cols - 1) / 2);
     const norm = (d) => Math.hypot(asp * d[0], d[1], d[2]);
     // the fit patterns on their lattice, and each one's 5 × 5 median of the used ones about it
-    const stride = Math.max(1, Math.round(Math.sqrt((rows * cols) / Math.max(n, 1))));
+    const stride = strideOf(pts.cells, cols);
     const where = new Map();
     pts.cells.forEach((c, b) => where.set(c, b));
     const smooth = new Float64Array(3 * n).fill(NaN);
@@ -307,7 +315,7 @@ export function createPlaneView() {
     used.sort((a, b) => a - b);
     const top = Math.max(quantile(used, 0.95), 1e-12);
     // (a fit pattern stands for the cells about it: a square as wide as the lattice's stride)
-    const stride = Math.max(1, Math.round(Math.sqrt((rows * cols) / Math.max(n, 1))));
+    const stride = strideOf(pts.cells, cols);
     const wd = Math.max(1, cell * stride);
     // (the squares at the edges kept to the map)
     ctx.save();
