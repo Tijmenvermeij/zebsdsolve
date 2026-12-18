@@ -16,7 +16,7 @@ try {
     await wait(() => document.querySelector('#app').dataset.busy === '1');
     await wait(() => document.querySelector('#app').dataset.busy === '0');
     const labels = [...document.querySelectorAll('label.field span')].map(e => e.textContent);
-    for (const l of ['dead pixels', 'shadow', 'grow px']) if (!labels.includes(l)) throw Error('no control ' + l + ': ' + labels.join(','));
+    for (const l of ['dead pixels (static bg)', 'shadow (static bg)', 'grow px']) if (!labels.includes(l)) throw Error('no control ' + l + ': ' + labels.join(','));
     const [h, w] = ze.shape(true);
     const n = 16, gap = [Math.floor(h / 2) - 1, Math.floor(h / 2)], gapc = [Math.floor(w / 2) - 1, Math.floor(w / 2)];
     const make = (fill) => {
