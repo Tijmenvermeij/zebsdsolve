@@ -97,7 +97,7 @@ class PixelMask(unittest.TestCase):
     def base(self, **kw):
         st = dict(binning=1, static_background="none", dynamic_background="subtract", dynamic_sigma=0.15, clahe=False, bandpass=False,
                   noise_weights=False, noise_a=0.0, noise_b=0.0, anscombe=False, nlpar=False, mask=True, mask_radius=1.0,
-                  mask_dead=True, mask_shadow=False, mask_grow=1, refine=True, method="spherical")
+                  mask_dead=True, mask_shadow=False, mask_grow=1, mask_dead_grow=0, refine=True, method="spherical")
         st.update(kw)
         self.s.configure(**st)
 
@@ -108,6 +108,15 @@ class PixelMask(unittest.TestCase):
         # grow widens a shadow, not the dead pixels
         self.base(mask_grow=20)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
+        # the dead pixels' own grow: the rows and columns beside the gap too
+        self.base(mask_dead_grow=1)
+        grown = np.zeros((H, W), bool)
+        grown[GAP[0] - 1:GAP[1] + 2, :] = True
+        grown[:, GAP[0] - 1:GAP[1] + 2] = True
+        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~grown)
+        # a mask that would leave under half the circle is not applied
+        self.base(mask_dead_grow=20)
+        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
         # reduced by 2: stored rows 28–31 lie in reduced rows 14 and 15
         self.base(binning=2)
         red = np.zeros((30, 30), bool)

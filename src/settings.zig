@@ -229,6 +229,8 @@ pub const Settings = struct {
     mask_shadow_level: f64 = 0.5,
     /// The shadow mask grown by this many stored pixels (its edge is soft); dead pixels are not grown.
     mask_grow: u32 = 1,
+    /// The dead-pixel mask grown by this many stored pixels (the rows beside an eWarp gap read ~8 % low).
+    mask_dead_grow: u32 = 0,
 
     // ── master patterns ──
     // The master is filtered as the patterns are, on the sphere: CLAHE and the band pass are
@@ -596,7 +598,7 @@ pub const Settings = struct {
         if (self.sweep_bandwidth < 8 or self.sweep_bandwidth > 256 or self.sweep_dict_grid < 2 or self.sweep_dict_grid > 200) return error.BadSetting;
         if (self.nlpar_radius < 1 or self.nlpar_iterations < 1 or self.nlpar_radius * self.nlpar_iterations > 8 or !(self.nlpar_lambda > 0)) return error.BadSetting;
         if (@abs(self.scan_x_sign) != 1 or @abs(self.scan_y_sign) != 1) return error.BadSetting;
-        if (!(self.mask_shadow_level > 0 and self.mask_shadow_level < 1) or self.mask_grow > 32) return error.BadSetting;
+        if (!(self.mask_shadow_level > 0 and self.mask_shadow_level < 1) or self.mask_grow > 32 or self.mask_dead_grow > 32) return error.BadSetting;
         if (!(self.mask_radius > 0) or !(self.dynamic_sigma > 0) or !(self.bp_fine >= 0) or !(self.bp_coarse > self.bp_fine)) return error.BadSetting;
         if (!(self.pixel_angle_deg >= 0) or !(self.master_smooth >= 0) or !(self.accept_step_deg > 0) or !(self.accept_nmi >= 0 and self.accept_nmi <= 1)) return error.BadSetting;
         if (!(self.sim_voltage_kv > 0) or !(self.sim_bin_kev > 0) or !(self.sim_dmin_nm > 0) or !(self.sim_tilt_deg >= 0 and self.sim_tilt_deg <= 90)) return error.BadSetting;
@@ -689,6 +691,7 @@ test "pixel mask settings: defaults, provenance and an old project without them"
     try std.testing.expect(s.mask_shadow and s.mask_shadow_level == 0.4 and s.mask_grow == 2);
     try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_shadow_level\":1.5}"));
     try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_grow\":100}"));
+    try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_dead_grow\":100}"));
     const j = try s.toJson(gpa);
     defer gpa.free(j);
     var back: Settings = .{};
