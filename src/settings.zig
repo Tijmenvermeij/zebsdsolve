@@ -216,6 +216,19 @@ pub const Settings = struct {
     /// Until explicitly configured, opening a scan uses its format's default.
     mask: bool = true,
     mask_radius: f64 = 1,
+    /// A pixel mask on top of the circle (pixmask.zig), from a reference image: the scan's
+    /// stored static background when it has one, else the patterns' average. `mask_dead`: the
+    /// pixels at or below 0 there (a direct detector's gaps between its chips, dead pixels).
+    /// Until explicitly configured, opening a scan turns it on when the stored background has a
+    /// whole row or column at 0.
+    mask_dead: bool = false,
+    /// The detector's shadowed border: pixels where the reference, smoothed, lies below
+    /// `mask_shadow_level` × its 95th percentile in the circle, in regions that reach the
+    /// pattern's edge.
+    mask_shadow: bool = false,
+    mask_shadow_level: f64 = 0.5,
+    /// What either masks, grown by this many stored pixels (the rows beside a gap read low).
+    mask_grow: u32 = 1,
 
     // ── master patterns ──
     // The master is filtered as the patterns are, on the sphere: CLAHE and the band pass are
@@ -502,16 +515,35 @@ pub const Settings = struct {
     /// Apply overrides and report whether a mask choice was explicitly supplied. Only a
     /// successful transaction changes either the settings or the caller's provenance.
     pub fn applyTrackingMask(self: *Settings, gpa: std.mem.Allocator, json: []const u8) !bool {
+        return (try self.applyTracking(gpa, json)).mask;
+    }
+
+    pub fn applyObjectTrackingMask(self: *Settings, gpa: std.mem.Allocator, obj: std.json.ObjectMap) !bool {
+        return (try self.applyObjectTracking(gpa, obj)).mask;
+    }
+
+    /// Which of the choices a scan's format or file can make were supplied explicitly.
+    pub const Explicit = struct {
+        mask: bool = false,
+        mask_dead: bool = false,
+
+        pub fn merge(a: Explicit, b: Explicit) Explicit {
+            return .{ .mask = a.mask or b.mask, .mask_dead = a.mask_dead or b.mask_dead };
+        }
+    };
+
+    /// Apply overrides and report which automatic choices (`Explicit`) they supplied.
+    pub fn applyTracking(self: *Settings, gpa: std.mem.Allocator, json: []const u8) !Explicit {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
         defer parsed.deinit();
         const obj = switch (parsed.value) {
             .object => |o| o,
             else => return error.ExpectedObject,
         };
-        return self.applyObjectTrackingMask(gpa, obj);
+        return self.applyObjectTracking(gpa, obj);
     }
 
-    pub fn applyObjectTrackingMask(self: *Settings, gpa: std.mem.Allocator, obj: std.json.ObjectMap) !bool {
+    pub fn applyObjectTracking(self: *Settings, gpa: std.mem.Allocator, obj: std.json.ObjectMap) !Explicit {
         var next = self.*;
         var it = obj.iterator();
         outer: while (it.next()) |kv| {
@@ -525,7 +557,7 @@ pub const Settings = struct {
         }
         try next.check();
         self.* = next;
-        return obj.contains("mask");
+        return .{ .mask = obj.contains("mask"), .mask_dead = obj.contains("mask_dead") };
     }
 
     /// Reject values the pipeline cannot run with (rather than clamping them silently).
@@ -564,6 +596,7 @@ pub const Settings = struct {
         if (self.sweep_bandwidth < 8 or self.sweep_bandwidth > 256 or self.sweep_dict_grid < 2 or self.sweep_dict_grid > 200) return error.BadSetting;
         if (self.nlpar_radius < 1 or self.nlpar_iterations < 1 or self.nlpar_radius * self.nlpar_iterations > 8 or !(self.nlpar_lambda > 0)) return error.BadSetting;
         if (@abs(self.scan_x_sign) != 1 or @abs(self.scan_y_sign) != 1) return error.BadSetting;
+        if (!(self.mask_shadow_level > 0 and self.mask_shadow_level < 1) or self.mask_grow > 32) return error.BadSetting;
         if (!(self.mask_radius > 0) or !(self.dynamic_sigma > 0) or !(self.bp_fine >= 0) or !(self.bp_coarse > self.bp_fine)) return error.BadSetting;
         if (!(self.pixel_angle_deg >= 0) or !(self.master_smooth >= 0) or !(self.accept_step_deg > 0) or !(self.accept_nmi >= 0 and self.accept_nmi <= 1)) return error.BadSetting;
         if (!(self.sim_voltage_kv > 0) or !(self.sim_bin_kev > 0) or !(self.sim_dmin_nm > 0) or !(self.sim_tilt_deg >= 0 and self.sim_tilt_deg <= 90)) return error.BadSetting;
@@ -639,6 +672,28 @@ test "mask override provenance includes unchanged values and restored projects" 
     var restored: Settings = .{};
     try std.testing.expect(try restored.applyTrackingMask(gpa, project));
     try std.testing.expect(!restored.mask);
+}
+
+test "pixel mask settings: defaults, provenance and an old project without them" {
+    const gpa = std.testing.allocator;
+    var s: Settings = .{};
+    try std.testing.expect(!s.mask_dead and !s.mask_shadow);
+    try std.testing.expectEqual(@as(u32, 1), s.mask_grow);
+    // a project saved before these settings existed loads, and leaves them as they were
+    const old_json = "{\"mask\":true,\"mask_radius\":0.95,\"bandwidth\":64}";
+    const ex = try s.applyTracking(gpa, old_json);
+    try std.testing.expect(ex.mask and !ex.mask_dead);
+    try std.testing.expect(!s.mask_dead);
+    const ex2 = try s.applyTracking(gpa, "{\"mask_dead\":false,\"mask_shadow\":true,\"mask_shadow_level\":0.4,\"mask_grow\":2}");
+    try std.testing.expect(!ex2.mask and ex2.mask_dead);
+    try std.testing.expect(s.mask_shadow and s.mask_shadow_level == 0.4 and s.mask_grow == 2);
+    try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_shadow_level\":1.5}"));
+    try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_grow\":100}"));
+    const j = try s.toJson(gpa);
+    defer gpa.free(j);
+    var back: Settings = .{};
+    try back.apply(gpa, j);
+    try std.testing.expect(back.mask_shadow and back.mask_grow == 2);
 }
 
 test "sweeps climb to the final bandwidth and dictionary" {

@@ -24,7 +24,7 @@
 //                 record, stamped with its batch's number
 //   nmi           normalized mutual information between each item's pattern and simulation
 //   sim_norm      zero mean and unit norm of simulated patterns under the mask
-//   sim_norm_w    the same under the noise's weights as well
+//   sim_norm_w    the same under the noise's weights (or the pixel mask's 0 and 1) as well
 //   hybrid_templates the hybrid search's templates on its polar grid (hybrid.zig)
 //
 // Experimental patterns arrive already zero-mean and unit-norm under the mask (prep.wgsl) and
@@ -101,13 +101,21 @@ struct DetP {
 // per dictionary entry: its orientation's change over a third of a grid step along each of the
 // grid's three axes, two across its direction and one along its fibre (project_antialias)
 @group(0) @binding(22) var<storage, read> dict_jac: array<vec4<f32>>;
-// each pixel's weight from the noise (Engine.noiseWeights), which prep has put into the patterns
+// each pixel's weight from the noise (Engine.noiseWeights), which prep has put into the patterns,
+// or the pixel mask (Engine.pixelMask: above 0 where a pixel counts)
 @group(0) @binding(23) var<storage, read> nweights: array<f32>;
 
 fn in_mask(row: f32, col: f32) -> bool {
     let dr = row - dp.mask.x;
     let dc = col - dp.mask.y;
     return dp.mask.z <= 0.0 || dr * dr + dc * dc <= dp.mask.z;
+}
+
+// Whether pixel `pix` (at row, col) counts: inside the circle and, when dp.c0.w is 1, not
+// masked by the pixel mask in `nweights` (the kernels that take a simulation's mean and norm
+// themselves: sums, sums_rot, nmi).
+fn lit(pix: u32, row: f32, col: f32) -> bool {
+    return in_mask(row, col) && (dp.c0.w < 0.5 || nweights[pix] > 0.0);
 }
 
 // Which of the master's stacked smoothings pixel (row, col) reads. A detector pixel averages
@@ -451,7 +459,7 @@ fn rot_sums(b: u32, chunk: u32) -> RotSums {
     let step_c = nc - step_r * dp.pat_w;
     var t = RotSums(vec4<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     for (var pix = chunk; pix < hw; pix = pix + nc) {
-        if (in_mask(f32(row), f32(col))) {
+        if (lit(pix, f32(row), f32(col))) {
             let c = qrot(q, normalize(ray_of(b, row, col)));
             let m = grad_at(c, level_of(row, col));
             let d = cross(c, m.xyz);
@@ -567,7 +575,7 @@ fn sums(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     var s: array<f32, 43>;
     for (var i = 0u; i < NS; i = i + 1u) { s[i] = 0.0; }
     for (var pix = chunk; pix < hw; pix = pix + dp.n_chunks) {
-        if (in_mask(f32(row), f32(col))) {
+        if (lit(pix, f32(row), f32(col))) {
             let u = ray_of(b, row, col);
             let dist = length(u);
             let c = qrot(q, u / dist);
@@ -841,7 +849,8 @@ fn sim_norm_w(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
     if (live) {
         for (var i = lid; i < hw; i = i + 256u) {
             var v = 0.0;
-            if (in_mask(f32(i / dp.pat_w), f32(i % dp.pat_w))) { v = sims[b * hw + i] - mean; }
+            // (and 0 where the weight is: the pixel mask's pixels, kept out of the components)
+            if (in_mask(f32(i / dp.pat_w), f32(i % dp.pat_w)) && nweights[i] > 0.0) { v = sims[b * hw + i] - mean; }
             sims[b * hw + i] = v;
             ss = ss + nweights[i] * v * v;
         }
@@ -883,7 +892,7 @@ fn nmi(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l
         for (var i = lid; i < hw; i = i + 256u) {
             let row = i / dp.pat_w;
             let col = i % dp.pat_w;
-            if (!in_mask(f32(row), f32(col))) { continue; }
+            if (!lit(i, f32(row), f32(col))) { continue; }
             let e = pats[pbase + i];
             let s = master_at(qrot(q, normalize(ray_of(b, row, col))), level_of(row, col));
             ext = vec4<f32>(min(ext.x, e), max(ext.y, e), min(ext.z, s), max(ext.w, s));
@@ -908,7 +917,7 @@ fn nmi(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) l
         for (var i = lid; i < hw; i = i + 256u) {
             let row = i / dp.pat_w;
             let col = i % dp.pat_w;
-            if (!in_mask(f32(row), f32(col))) { continue; }
+            if (!lit(i, f32(row), f32(col))) { continue; }
             let e = pats[pbase + i];
             let s = master_at(qrot(q, normalize(ray_of(b, row, col))), level_of(row, col));
             let be = min(u32((e - r.x) * ke), nb - 1u);

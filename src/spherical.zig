@@ -87,6 +87,10 @@ pub const Frame = struct {
     pat_w: u32,
     /// mask centre (row, col), squared radius (≤ 0: none)
     mask: [3]f32,
+    /// the pixel mask (Engine.pixelMask: pat_h × pat_w, above 0 where a pixel counts) and a
+    /// hash of it (0: none, `pix` unused)
+    pix: Buf = .{},
+    pix_id: u64 = 0,
 };
 
 /// One pattern under one geometry: the detector position for it (pixels) and the pattern's
@@ -96,6 +100,8 @@ pub const Item = [4]f32;
 pub const FLAG_CENTER: u32 = 1;
 pub const FLAG_NORM: u32 = 2;
 pub const FLAG_WINDOW: u32 = 4;
+/// with FLAG_WINDOW: the window is the pixel mask in `pats`, read bilinearly, inside the circle
+pub const FLAG_PIXMASK: u32 = 8;
 
 pub fn fftSize(L: u32) u32 {
     var n: u32 = 16;
@@ -450,8 +456,11 @@ pub const Spherical = struct {
         const t = self.t;
         const n: u32 = @intCast(windows.len);
         const cells = ph.volumeCells(t);
-        // the pattern buffer is not read for a window, but the kernel binds one
-        self.coefficients(t.ring, windows, fr, FLAG_WINDOW, &self.w_alm, &self.w_stats);
+        // the pattern buffer is not read for a window, but the kernel binds one; with a pixel
+        // mask, the window is that mask (sphere.wgsl sample)
+        if (fr.pix_id != 0) {
+            self.coefficients(fr.pix, windows, fr, FLAG_WINDOW | FLAG_PIXMASK, &self.w_alm, &self.w_stats);
+        } else self.coefficients(t.ring, windows, fr, FLAG_WINDOW, &self.w_alm, &self.w_stats);
         g.ensure(&self.vol_f, n * cells * 4);
         g.ensure(&self.vol_f2, n * cells * 4);
         g.ensure(rden, n * cells * 4);

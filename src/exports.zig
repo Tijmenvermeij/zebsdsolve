@@ -463,6 +463,16 @@ export fn ze_pattern(e: *Engine, cell: u64, processed: u32, full: u32, out: [*]f
     return 0;
 }
 
+/// The pixels a pattern is scored under, reduced or (`full`) at stored size, as h × w bytes
+/// (ze_pattern_shape): 1 where a pixel counts, 0 where it does not: the circular mask (settings
+/// mask, mask_radius) and the pixel mask (mask_dead, mask_shadow; finding it may read
+/// patterns).
+export fn ze_score_mask(e: *Engine, full: u32, out: [*]u8, len: usize) i32 {
+    e.cancel.set(false);
+    e.scoreMask(e.viewLevel(full != 0), out[0..len]) catch |err| return failed(e, "score_mask", err);
+    return 0;
+}
+
 /// What averaging with its neighbours did to the pattern ze_pattern last returned: its noise
 /// as stored (standard deviation a pixel), the share of that noise the average keeps and the
 /// share of the average that is the pattern itself into `out`; the average's shares of the
