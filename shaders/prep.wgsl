@@ -7,10 +7,11 @@
 //              background; the dynamic background (a Gaussian blur, subtracted or divided out);
 //              CLAHE; the band pass (the difference of two blurs); the noise's weights; zero
 //              mean and unit norm under the circular mask. With a pixel mask (F_MASK: the
-//              pixels above 0 in `wts`) the blurs are normalized convolutions over the pixels
-//              that count, blur(I · m) / blur(m), CLAHE sees the others at the mean of those
-//              that count, and the others end at exactly 0: what they held never reaches a
-//              pixel that counts. Each stage goes over the image in
+//              pixels above 0 in `wts`) the blurs are first-order normalized convolutions over
+//              the pixels that count (at each pixel the plane that fits them under the blur's
+//              weights, see nc1), CLAHE sees the others at the mean of those that count, and
+//              the others end at exactly 0: what they held never reaches a pixel that counts.
+//              Each stage goes over the image in
 //              turn, and the image and its scratch stay in cache from one stage to the next,
 //              where a kernel a stage streamed the whole batch through memory each time.
 
@@ -205,82 +206,310 @@ fn pvalid(i: u32) -> bool {
     return (pp.flags & F_MASK) == 0u || wts[i] > 0.0;
 }
 
-// The direct blur under the pixel mask: as blur's direct path, but the rows' sums of g · I · m
-// and of g · m go into grid a side by side (two floats a pixel), the columns sum both, and their
-// ratio is delivered (0 where no pixel that counts is in reach). Separable, as the plain one:
-// the rows' weights do not depend on the column.
+// Under the pixel mask (F_MASK) every blur is a first-order normalized convolution: at each
+// output pixel p, the plane a + b·dx + c·dy (dx, dy: a pixel's offset from p) that fits the
+// pixels that count in the least-squares sense, each weighted by the blur's weight g, and the
+// value a it takes at p. A plain average of the pixels that count (zeroth order, blur(I · m) /
+// blur(m)) is one-sided where they end, and on a sloping background (a shadow's edge) biased
+// there; the fit reproduces a plane exactly, up to the edge. Where the window is whole and
+// symmetric its first moments vanish and the fit is the average. It takes nine windowed sums,
+// moments about p:
+//   a = Σ g m (1, dx, dy),  b = Σ g m (dx², dy², dx·dy),  f = Σ g m I (1, dx, dy).
+struct M9 {
+    a: vec3<f32>,
+    b: vec3<f32>,
+    f: vec3<f32>,
+};
+
+fn m9_zero() -> M9 {
+    return M9(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+}
+
+// acc + g · m, m's moments (about a point d to the right of the new one along x, or below it
+// along y) taken about the new point: dx → dx + d (the parallel-axis shifts). Every stage
+// carries moments about points near it, never about a far origin, so f32 loses nothing to
+// cancellation.
+fn m9_add_x(acc: M9, g: f32, d: f32, m: M9) -> M9 {
+    let gd = g * d;
+    return M9(acc.a + g * m.a + vec3<f32>(0.0, gd * m.a.x, 0.0),
+              acc.b + g * m.b + vec3<f32>(gd * (2.0 * m.a.y + d * m.a.x), 0.0, gd * m.a.z),
+              acc.f + g * m.f + vec3<f32>(0.0, gd * m.f.x, 0.0));
+}
+
+fn m9_add_y(acc: M9, g: f32, d: f32, m: M9) -> M9 {
+    let gd = g * d;
+    return M9(acc.a + g * m.a + vec3<f32>(0.0, 0.0, gd * m.a.x),
+              acc.b + g * m.b + vec3<f32>(0.0, gd * (2.0 * m.a.z + d * m.a.x), gd * m.a.y),
+              acc.f + g * m.f + vec3<f32>(0.0, 0.0, gd * m.f.x));
+}
+
+fn sget9(o: u32) -> M9 {
+    return M9(vec3<f32>(scr[o], scr[o + 1u], scr[o + 2u]), vec3<f32>(scr[o + 3u], scr[o + 4u], scr[o + 5u]),
+              vec3<f32>(scr[o + 6u], scr[o + 7u], scr[o + 8u]));
+}
+
+fn sput9(o: u32, m: M9) {
+    scr[o] = m.a.x;
+    scr[o + 1u] = m.a.y;
+    scr[o + 2u] = m.a.z;
+    scr[o + 3u] = m.b.x;
+    scr[o + 4u] = m.b.y;
+    scr[o + 5u] = m.b.z;
+    scr[o + 6u] = m.f.x;
+    scr[o + 7u] = m.f.y;
+    scr[o + 8u] = m.f.z;
+}
+
+// The fit's conditioning, both independent of the weights' scale and of the coordinates'. With
+// x̄ the pixels' mean offset and C their 2 × 2 covariance (as weighted): the fit falls back to
+// the average where C's smaller eigenvalue is under κ = 0.01 of its larger (det C ≤ NC1_RATIO ·
+// (tr C)², NC1_RATIO = κ / (1 + κ)²: the pixels that count lie near a line, a strip one or two
+// pixels wide under a wide blur, or a pixel alone), or where p lies far out from them
+// (x̄ᵀ C⁻¹ x̄ > NC1_LEVER; at a straight edge it is 1.75, in a right-angled corner 3.5).
+const NC1_RATIO: f32 = 0.0098030;
+const NC1_LEVER: f32 = 16.0;
+
+// The value at p of the fitted plane (0 where nothing counted). `pos`: a background to divide
+// by, whose fit is kept only above 0.
+fn nc1(m: M9, pos: bool) -> f32 {
+    let m0 = m.a.x;
+    if (!(m0 > 0.0)) { return 0.0; }
+    let inv = 1.0 / m0;
+    let c = m.a.yz * inv;
+    let f0 = m.f.x * inv;
+    let cxx = m.b.x * inv - c.x * c.x;
+    let cyy = m.b.y * inv - c.y * c.y;
+    let cxy = m.b.z * inv - c.x * c.y;
+    // covariances of the offsets with I
+    let rx = m.f.y * inv - c.x * f0;
+    let ry = m.f.z * inv - c.y * f0;
+    let t = cxx + cyy;
+    let det = cxx * cyy - cxy * cxy;
+    let lever = cyy * c.x * c.x - 2.0 * cxy * c.x * c.y + cxx * c.y * c.y;
+    if (!(det > NC1_RATIO * t * t) || lever > NC1_LEVER * det) { return f0; }
+    let bx = (cyy * rx - cxy * ry) / det;
+    let by = (cxx * ry - cxy * rx) / det;
+    let a = f0 - (bx * c.x + by * c.y);
+    if (pos && !(a > 0.0)) { return f0; }
+    return a;
+}
+
+// A row's sums about a pixel: Σ g m (1, dx, dx²) and Σ g m I (1, dx).
+struct R5 {
+    a: vec3<f32>,
+    f: vec2<f32>,
+};
+
+fn r5_add(acc: R5, g: f32, d: f32, v: f32) -> R5 {
+    let gd = g * d;
+    return R5(acc.a + vec3<f32>(g, gd, gd * d), acc.f + vec2<f32>(g, gd) * v);
+}
+
+// The direct blur under the pixel mask: the rows' sums about each pixel (five floats a pixel,
+// grid a), then the columns' about each pixel (all nine, the y shifts added), the fit delivered.
+// Pixels outside the image do not count. Each invocation takes four neighbouring pixels along
+// the axis, as the plain blur.
 fn blur_direct_masked(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
     let h = pp.h;
     let w = pp.w;
     let ga = sb + pp.at_a;
+    let pos = kind == 0u && (pp.flags & F_DIVIDE) != 0u;
     blur_weights(j, lid);
     let r = i32(pp.blur[j].radius);
     let wq = (w + 3u) / 4u;
     for (var q = lid; q < h * wq; q = q + 256u) {
         let line = (q / wq) * w;
         let c0 = i32((q % wq) * 4u);
-        var s0 = vec2<f32>(0.0, 0.0);
-        var s1 = vec2<f32>(0.0, 0.0);
-        var s2 = vec2<f32>(0.0, 0.0);
-        var s3 = vec2<f32>(0.0, 0.0);
+        var s0 = R5(vec3<f32>(0.0), vec2<f32>(0.0));
+        var s1 = s0;
+        var s2 = s0;
+        var s3 = s0;
         let x0 = max(c0 - r, 0);
-        var g1 = btab[x0 - c0 - 1 + BLUR_MID];
-        var g2 = btab[x0 - c0 - 2 + BLUR_MID];
-        var g3 = btab[x0 - c0 - 3 + BLUR_MID];
         for (var x = x0; x <= min(c0 + 3 + r, i32(w) - 1); x = x + 1) {
-            let ok = pvalid(line + u32(x));
-            let vm = vec2<f32>(select(0.0, img[ib + line + u32(x)], ok), select(0.0, 1.0, ok));
-            let g0 = btab[x - c0 + BLUR_MID];
-            s0 = s0 + g0 * vm;
-            s1 = s1 + g1 * vm;
-            s2 = s2 + g2 * vm;
-            s3 = s3 + g3 * vm;
-            g3 = g2;
-            g2 = g1;
-            g1 = g0;
+            if (!pvalid(line + u32(x))) { continue; }
+            let v = img[ib + line + u32(x)];
+            let d = x - c0;
+            s0 = r5_add(s0, btab[d + BLUR_MID], f32(d), v);
+            s1 = r5_add(s1, btab[d - 1 + BLUR_MID], f32(d - 1), v);
+            s2 = r5_add(s2, btab[d - 2 + BLUR_MID], f32(d - 2), v);
+            s3 = r5_add(s3, btab[d - 3 + BLUR_MID], f32(d - 3), v);
         }
-        let at = ga + 2u * (line + u32(c0));
-        sput2(at, s0);
-        if (c0 + 1 < i32(w)) { sput2(at + 2u, s1); }
-        if (c0 + 2 < i32(w)) { sput2(at + 4u, s2); }
-        if (c0 + 3 < i32(w)) { sput2(at + 6u, s3); }
+        let at = ga + 5u * (line + u32(c0));
+        sput5(at, s0);
+        if (c0 + 1 < i32(w)) { sput5(at + 5u, s1); }
+        if (c0 + 2 < i32(w)) { sput5(at + 10u, s2); }
+        if (c0 + 3 < i32(w)) { sput5(at + 15u, s3); }
     }
     storageBarrier();
     let hq = (h + 3u) / 4u;
     for (var q = lid; q < hq * w; q = q + 256u) {
         let col = q % w;
         let r0 = i32((q / w) * 4u);
-        var s0 = vec2<f32>(0.0, 0.0);
-        var s1 = vec2<f32>(0.0, 0.0);
-        var s2 = vec2<f32>(0.0, 0.0);
-        var s3 = vec2<f32>(0.0, 0.0);
+        var s0 = m9_zero();
+        var s1 = s0;
+        var s2 = s0;
+        var s3 = s0;
         let y0 = max(r0 - r, 0);
-        var g1 = btab[y0 - r0 - 1 + BLUR_MID];
-        var g2 = btab[y0 - r0 - 2 + BLUR_MID];
-        var g3 = btab[y0 - r0 - 3 + BLUR_MID];
         for (var y = y0; y <= min(r0 + 3 + r, i32(h) - 1); y = y + 1) {
-            let vm = sget2(ga + 2u * (u32(y) * w + col));
-            let g0 = btab[y - r0 + BLUR_MID];
-            s0 = s0 + g0 * vm;
-            s1 = s1 + g1 * vm;
-            s2 = s2 + g2 * vm;
-            s3 = s3 + g3 * vm;
-            g3 = g2;
-            g2 = g1;
-            g1 = g0;
+            let o = ga + 5u * (u32(y) * w + col);
+            let m = M9(vec3<f32>(scr[o], scr[o + 1u], 0.0), vec3<f32>(scr[o + 2u], 0.0, 0.0), vec3<f32>(scr[o + 3u], scr[o + 4u], 0.0));
+            let d = y - r0;
+            s0 = m9_add_y(s0, btab[d + BLUR_MID], f32(d), m);
+            s1 = m9_add_y(s1, btab[d - 1 + BLUR_MID], f32(d - 1), m);
+            s2 = m9_add_y(s2, btab[d - 2 + BLUR_MID], f32(d - 2), m);
+            s3 = m9_add_y(s3, btab[d - 3 + BLUR_MID], f32(d - 3), m);
         }
         let at = u32(r0) * w + col;
-        deliver(kind, ib, sb, at, ratio(s0));
-        if (r0 + 1 < i32(h)) { deliver(kind, ib, sb, at + w, ratio(s1)); }
-        if (r0 + 2 < i32(h)) { deliver(kind, ib, sb, at + 2u * w, ratio(s2)); }
-        if (r0 + 3 < i32(h)) { deliver(kind, ib, sb, at + 3u * w, ratio(s3)); }
+        deliver(kind, ib, sb, at, nc1(s0, pos));
+        if (r0 + 1 < i32(h)) { deliver(kind, ib, sb, at + w, nc1(s1, pos)); }
+        if (r0 + 2 < i32(h)) { deliver(kind, ib, sb, at + 2u * w, nc1(s2, pos)); }
+        if (r0 + 3 < i32(h)) { deliver(kind, ib, sb, at + 3u * w, nc1(s3, pos)); }
     }
     storageBarrier();
 }
 
-// A normalized convolution's value from its sums (0 where nothing counted).
-fn ratio(s: vec2<f32>) -> f32 {
-    return select(0.0, s.x / s.y, s.y > 0.0);
+fn sput5(o: u32, s: R5) {
+    scr[o] = s.a.x;
+    scr[o + 1u] = s.a.y;
+    scr[o + 2u] = s.a.z;
+    scr[o + 3u] = s.f.x;
+    scr[o + 4u] = s.f.y;
+}
+
+// The coarse blur's weight between cells jc and jr (the latter's centre at c) and the offset of
+// jc's centre from c, as the wide blur takes them.
+fn coarse_tap(jc: i32, jr: i32, c: f32, n: u32, s: u32, cut: bool, last: i32, kc: f32) -> vec2<f32> {
+    let d = cell(jc, n, s).x - c;
+    if (cut && (jc == last || jr == last)) { return vec2<f32>(exp(-d * d * kc), d); }
+    return vec2<f32>(ctab[jc - jr + CT_MID], d);
+}
+
+// The spread's weight from cell jr to pixel x (at m of its own cell's table) and the offset of
+// the cell's centre from x.
+fn spread_tap(jr: i32, x: u32, m: u32, n: u32, s: u32, st_ok: bool, cut: bool, last: i32, ks: f32) -> vec2<f32> {
+    let cw = cell(jr, n, s);
+    let d = cw.x - f32(x);
+    if (st_ok && !(cut && jr == last)) { return vec2<f32>(stab[m], d); }
+    return vec2<f32>(cw.y * exp(-d * d * ks), d);
+}
+
+// The wide blur under the pixel mask: as blur's wide path (the same boxes, coarse blur and
+// spread, the same weights), each stage carrying the nine sums about its own points: the boxes'
+// about their centres, the coarse cells' about theirs, the pixels' about themselves; the fit
+// delivered.
+fn blur_wide_masked(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
+    let h = pp.h;
+    let w = pp.w;
+    let s = pp.blur[j].bin;
+    let ga = sb + pp.at_a;
+    let gb = sb + pp.at_b;
+    let pos = kind == 0u && (pp.flags & F_DIVIDE) != 0u;
+    let cpad = pp.blur[j].cpad;
+    let ws = (w + s - 1u) / s;
+    let hs = (h + s - 1u) / s;
+    let wp = ws + 2u * cpad;
+    let hp = hs + 2u * cpad;
+    let reach = f32(pp.blur[j].radius);
+    let kc = pp.blur[j].k.x;
+    let ks = pp.blur[j].k.y;
+    let cut_x = (w % s) != 0u;
+    let cut_y = (h % s) != 0u;
+    let last_x = i32(ws) - 1;
+    let last_y = i32(hs) - 1;
+    let nu = 2u * cpad + 1u;
+    let st_ok = s * nu <= ST_MAX;
+    workgroupBarrier();
+    for (var i = i32(lid); i < 2 * CT_MID + 1; i = i + 256) {
+        let d = f32((i - CT_MID) * i32(s));
+        ctab[i] = exp(-d * d * kc);
+    }
+    if (st_ok) {
+        for (var i = lid; i < s * nu; i = i + 256u) {
+            let d = f32(i / nu) - (f32((i32(i % nu) - i32(cpad)) * i32(s)) + 0.5 * f32(s - 1u));
+            stab[i] = f32(s) * exp(-d * d * ks);
+        }
+    }
+    workgroupBarrier();
+    // box sums [hs][ws] into a, about each box's centre
+    for (var t = lid; t < hs * ws; t = t + 256u) {
+        let jj = t % ws;
+        let i = t / ws;
+        let r1 = min((i + 1u) * s, h);
+        let c1 = min((jj + 1u) * s, w);
+        let cx = cell(i32(jj), w, s).x;
+        let cy = cell(i32(i), h, s).x;
+        var m = m9_zero();
+        for (var y = i * s; y < r1; y = y + 1u) {
+            let v = f32(y) - cy;
+            for (var x = jj * s; x < c1; x = x + 1u) {
+                if (!pvalid(y * w + x)) { continue; }
+                let u = f32(x) - cx;
+                let o = vec3<f32>(1.0, u, v);
+                m = M9(m.a + o, m.b + vec3<f32>(u * u, v * v, u * v), m.f + img[ib + y * w + x] * o);
+            }
+        }
+        sput9(ga + 9u * t, m);
+    }
+    storageBarrier();
+    // along the rows, onto the grid with its margin: [hs][wp] into b
+    for (var t = lid; t < hs * wp; t = t + 256u) {
+        let line = t / wp;
+        let jr = i32(t % wp) - i32(cpad);
+        let c = cell(jr, w, s).x;
+        let j0 = max(i32(floor((c - reach) / f32(s))), 0);
+        let j1 = min(i32(floor((c + reach) / f32(s))), i32(ws) - 1);
+        let row = ga + 9u * line * ws;
+        var acc = m9_zero();
+        for (var jc = j0; jc <= j1; jc = jc + 1) {
+            let gd = coarse_tap(jc, jr, c, w, s, cut_x, last_x, kc);
+            acc = m9_add_x(acc, gd.x, gd.y, sget9(row + 9u * u32(jc)));
+        }
+        sput9(gb + 9u * t, acc);
+    }
+    storageBarrier();
+    // along the columns: [hp][wp] into a
+    for (var t = lid; t < hp * wp; t = t + 256u) {
+        let col = t % wp;
+        let ir = i32(t / wp) - i32(cpad);
+        let c = cell(ir, h, s).x;
+        let i0 = max(i32(floor((c - reach) / f32(s))), 0);
+        let i1 = min(i32(floor((c + reach) / f32(s))), i32(hs) - 1);
+        var acc = m9_zero();
+        for (var ic = i0; ic <= i1; ic = ic + 1) {
+            let gd = coarse_tap(ic, ir, c, h, s, cut_y, last_y, kc);
+            acc = m9_add_y(acc, gd.x, gd.y, sget9(gb + 9u * (u32(ic) * wp + col)));
+        }
+        sput9(ga + 9u * t, acc);
+    }
+    storageBarrier();
+    // spread along the rows: [hp][w] into b
+    for (var t = lid; t < hp * w; t = t + 256u) {
+        let x = t % w;
+        let base = (t / w) * wp;
+        let own = x / s;
+        let m = (x % s) * nu;
+        var acc = m9_zero();
+        for (var u = 0u; u < nu; u = u + 1u) {
+            let gd = spread_tap(i32(own + u) - i32(cpad), x, m + u, w, s, st_ok, cut_x, last_x, ks);
+            acc = m9_add_x(acc, gd.x, gd.y, sget9(ga + 9u * (base + own + u)));
+        }
+        sput9(gb + 9u * t, acc);
+    }
+    storageBarrier();
+    // and along the columns, delivered
+    for (var t = lid; t < h * w; t = t + 256u) {
+        let x = t % w;
+        let y = t / w;
+        let own = y / s;
+        let m = (y % s) * nu;
+        var acc = m9_zero();
+        for (var u = 0u; u < nu; u = u + 1u) {
+            let gd = spread_tap(i32(own + u) - i32(cpad), y, m + u, h, s, st_ok, cut_y, last_y, ks);
+            acc = m9_add_y(acc, gd.x, gd.y, sget9(gb + 9u * ((own + u) * w + x)));
+        }
+        deliver(kind, ib, sb, t, nc1(acc, pos));
+    }
+    storageBarrier();
 }
 
 // Blur j of the image (at ib; its scratch at sb), each pixel's value to deliver(kind).
@@ -305,8 +534,8 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
     let s = pp.blur[j].bin;
     let ga = sb + pp.at_a;
     let gb = sb + pp.at_b;
-    if (s == 0u && (pp.flags & F_MASK) != 0u) {
-        blur_direct_masked(j, kind, lid, ib, sb);
+    if ((pp.flags & F_MASK) != 0u) {
+        if (s == 0u) { blur_direct_masked(j, kind, lid, ib, sb); } else { blur_wide_masked(j, kind, lid, ib, sb); }
         return;
     }
     if (s == 0u) {
@@ -412,18 +641,6 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
         let i = t / ws;
         let r1 = min((i + 1u) * s, h);
         let c1 = min((jj + 1u) * s, w);
-        if ((pp.flags & F_MASK) != 0u) {
-            // (under the pixel mask: the sum and the count of the pixels that count)
-            var am = vec2<f32>(0.0, 0.0);
-            for (var y = i * s; y < r1; y = y + 1u) {
-                for (var x = jj * s; x < c1; x = x + 1u) {
-                    let ok = pvalid(y * w + x);
-                    am = am + vec2<f32>(select(0.0, img[ib + y * w + x], ok), select(0.0, 1.0, ok));
-                }
-            }
-            sput2(ga + 2u * t, am);
-            continue;
-        }
         var acc = 0.0;
         for (var y = i * s; y < r1; y = y + 1u) {
             for (var x = jj * s; x < c1; x = x + 1u) { acc = acc + img[ib + y * w + x]; }
@@ -526,12 +743,7 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
             }
             acc = acc + g * sget2(gb + 2u * ((own + u) * w + x));
         }
-        // (under the pixel mask a pixel with none that counts in reach has a count of 0)
-        if ((pp.flags & F_MASK) != 0u) {
-            deliver(kind, ib, sb, t, ratio(acc));
-        } else {
-            deliver(kind, ib, sb, t, acc.x / acc.y);
-        }
+        deliver(kind, ib, sb, t, acc.x / acc.y);
     }
     storageBarrier();
 }

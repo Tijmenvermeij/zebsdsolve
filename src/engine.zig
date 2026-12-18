@@ -2035,9 +2035,10 @@ pub const Engine = struct {
             self.mk_stored_applied = found.applied and found.masked > 0;
             self.mk_key = .{ null, null };
             const of = if (file_bg) "the stored static background" else "the patterns' average";
+            if (found.shadow_dropped) self.events.log("pixel mask: shadow left out; from {s} its {d} pixels (below {d:.1}, grown by {d}) would leave {d:.0} % of the mask's circle", .{ of, found.shadow, found.threshold, st.mask_grow, 100 * found.left_shadow });
             if (!found.applied) {
                 self.events.log("pixel mask: not applied; from {s} it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
-            } else if (st.mask_shadow) {
+            } else if (st.mask_shadow and !found.shadow_dropped) {
                 self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} in the shadow (below {d:.1}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.shadow, found.threshold, st.mask_grow, found.masked, 100 * found.left });
             } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.masked, 100 * found.left });
         }

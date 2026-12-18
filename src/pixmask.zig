@@ -11,9 +11,11 @@
 //!             detector from its border, not a dark patch inside
 //!
 //! The dead pixels are grown by `dead_grow` stored pixels (0: as they are) and the shadow by
-//! `grow` (its edge is soft), each by a disc of that radius. Where less than half of the circle would be left, nothing is
-//! masked (a reference that is not a detector's light, such as a background already divided
-//! out). A reduced level takes a pixel as valid only when every stored pixel it covers is.
+//! `grow` (its edge is soft), each by a disc of that radius. Where the shadow would leave less
+//! than half of the circle, it is dropped and the dead pixels alone are masked (a reference that
+//! is not a detector's light, such as a background already divided out, or a level set too
+//! high); where they alone would, nothing is masked. A reduced level takes a pixel as valid only
+//! when every stored pixel it covers is.
 //!
 //! The mask is the same for every pattern of a scan: 1 the pixel counts, 0 it does not.
 const std = @import("std");
@@ -43,10 +45,14 @@ pub const Found = struct {
     dead: usize = 0,
     shadow: usize = 0,
     masked: usize = 0,
-    /// the share of the circle's pixels left valid
+    /// the share of the circle's pixels left valid (or that would be, when not applied)
     left: f64 = 1,
     /// false: less than `least` of the circle would be left, and nothing is masked
     applied: bool = true,
+    /// true: with the shadow, less than `least` of the circle would be left (`left_shadow`), and
+    /// the shadow was dropped (`shadow` still counts what was found)
+    shadow_dropped: bool = false,
+    left_shadow: f64 = 1,
     /// the shadow's threshold in the reference's levels (0 without a shadow search)
     threshold: f64 = 0,
 };
@@ -139,21 +145,35 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
         }
     }
     growInto(valid, masked, h, w, o.grow);
-    var total: usize = 0;
-    var left: usize = 0;
-    for (0..h) |r| for (0..w) |c| {
-        const p = r * w + c;
-        if (valid[p] == 0) out.masked += 1;
-        if (!inCircle(o.circle, r, c)) continue;
-        total += 1;
-        left += valid[p];
-    };
-    out.left = if (total > 0) @as(f64, @floatFromInt(left)) / @as(f64, @floatFromInt(total)) else 1;
+    tally(&out, o.circle, h, w);
+    if (out.left < o.least and out.shadow > 0) {
+        // without the shadow: the dead pixels alone
+        out.shadow_dropped = true;
+        out.left_shadow = out.left;
+        @memset(valid, 1);
+        if (o.dead) growInto(valid, dead, h, w, o.dead_grow);
+        tally(&out, o.circle, h, w);
+    }
     if (out.left < o.least) {
         out.applied = false;
         @memset(valid, 1);
     }
     return out;
+}
+
+/// The pixels masked in all and the share of the circle left valid.
+fn tally(out: *Found, circle: [3]f32, h: u32, w: u32) void {
+    var total: usize = 0;
+    var left: usize = 0;
+    out.masked = 0;
+    for (0..h) |r| for (0..w) |c| {
+        const p = r * w + c;
+        if (out.valid[p] == 0) out.masked += 1;
+        if (!inCircle(circle, r, c)) continue;
+        total += 1;
+        left += out.valid[p];
+    };
+    out.left = if (total > 0) @as(f64, @floatFromInt(left)) / @as(f64, @floatFromInt(total)) else 1;
 }
 
 /// Mark invalid every pixel within a disc of `g` pixels of one set in `set`.
@@ -357,16 +377,45 @@ test "shadow: a dark patch on a gap is not reached along the gap" {
     try testing.expectEqual(@as(u8, 0), f.valid[0]);
 }
 
-test "a mask that leaves less than half the circle is not applied" {
+test "a shadow that leaves less than half the circle is dropped, the dead pixels kept" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
+    const circle: [3]f32 = .{ 31.5, 31.5, 32 * 32 };
+    const dead = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .circle = circle });
+    defer gpa.free(dead.valid);
     // the shadow grown by 20 takes most of the circle
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.9, .grow = 20, .circle = .{ 31.5, 31.5, 32 * 32 } });
+    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .shadow = true, .level = 0.9, .grow = 20, .circle = circle });
     defer gpa.free(f.valid);
-    try testing.expect(!f.applied);
-    try testing.expect(f.left < 0.5);
-    for (f.valid) |v| try testing.expectEqual(@as(u8, 1), v);
+    try testing.expect(f.applied);
+    try testing.expect(f.shadow_dropped);
+    try testing.expect(f.shadow > 0);
+    try testing.expect(f.left_shadow < 0.5);
+    try testing.expect(f.left >= 0.5);
+    try testing.expectEqual(dead.masked, f.masked);
+    try testing.expectEqual(dead.left, f.left);
+    try testing.expectEqualSlices(u8, dead.valid, f.valid);
+    // a shadow that leaves enough is kept
+    const k = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 1, .circle = circle });
+    defer gpa.free(k.valid);
+    try testing.expect(k.applied and !k.shadow_dropped);
+    try testing.expectEqual(@as(f64, 1), k.left_shadow);
+}
+
+test "dead pixels alone that leave less than half the circle: nothing is masked" {
+    const gpa = testing.allocator;
+    const ref = try synthetic(gpa, false);
+    defer gpa.free(ref);
+    const circle: [3]f32 = .{ 31.5, 31.5, 32 * 32 };
+    // the cross grown by 12 takes most of the circle, with the shadow or without it
+    for ([_]bool{ false, true }) |shadow| {
+        const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 12, .shadow = shadow, .level = 0.9, .grow = 20, .circle = circle });
+        defer gpa.free(f.valid);
+        try testing.expect(!f.applied);
+        try testing.expectEqual(shadow, f.shadow_dropped);
+        try testing.expect(f.left < 0.5);
+        for (f.valid) |v| try testing.expectEqual(@as(u8, 1), v);
+    }
 }
 
 test "binning: a reduced pixel is valid only when all it covers is" {

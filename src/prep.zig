@@ -70,13 +70,14 @@ const SCRATCH_BYTES: u64 = 64 << 20;
 
 /// A blur of deviation `sigma` pixels on images of h × w, and the scratch floats its two grids
 /// take. A wide one (sigma of 12 pixels or more) is computed from sums over boxes of sigma / 6
-/// pixels (prep.wgsl says how, and how close it comes). `masked`: a normalized convolution under
-/// the pixel mask, whose direct blur carries sums and weights side by side (twice the grid).
+/// pixels (prep.wgsl says how, and how close it comes). `masked`: a first-order normalized
+/// convolution under the pixel mask (prep.wgsl nc1), whose direct blur carries five sums a pixel
+/// between its passes and whose wide one nine a cell or pixel, where the sums and counts took two.
 fn blurOf(sigma: f64, h: u32, w: u32, masked: bool) struct { p: BlurP, a: u64, b: u64 } {
     const s: u32 = @intFromFloat(@floor(sigma / 6));
     if (s < 2) return .{
         .p = .{ .radius = @intFromFloat(@max(1.0, @ceil(3 * sigma))), .k = .{ @floatCast(1.0 / (2 * sigma * sigma)), 0, 0, 0 } },
-        .a = @as(u64, h) * w * @as(u64, if (masked) 2 else 1),
+        .a = @as(u64, h) * w * @as(u64, if (masked) 5 else 1),
         .b = 0,
     };
     // the variances add: the box's, the coarse blur's and the spread's (deviation s)
@@ -94,9 +95,9 @@ fn blurOf(sigma: f64, h: u32, w: u32, masked: bool) struct { p: BlurP, a: u64, b
             .cpad = cpad,
             .k = .{ @floatCast(1.0 / (2 * coarse_sigma * coarse_sigma)), @floatCast(1.0 / (2 * sf * sf)), 0, 0 },
         },
-        // (sums and counts side by side)
-        .a = 2 * @max(hs * ws, hp * wp),
-        .b = 2 * @max(hs * wp, hp * w),
+        // (sums and counts side by side; under the pixel mask the fit's nine sums)
+        .a = @as(u64, if (masked) 9 else 2) * @max(hs * ws, hp * wp),
+        .b = @as(u64, if (masked) 9 else 2) * @max(hs * wp, hp * w),
     };
 }
 
@@ -126,8 +127,9 @@ pub const Options = struct {
     weights: ?Buf = null,
     /// the pixels that count: those above 0 in this image (the pixel mask, or `weights` when
     /// they are its product with it: Engine.pixelMask; null: every pixel). The blurs are then
-    /// normalized convolutions over them, CLAHE sees the others at their mean, and the others
-    /// end at exactly 0, whatever they held.
+    /// first-order normalized convolutions over them (a plane fitted under the blur's weights,
+    /// prep.wgsl nc1), CLAHE sees the others at their mean, and the others end at exactly 0,
+    /// whatever they held.
     valid: ?Buf = null,
 };
 
