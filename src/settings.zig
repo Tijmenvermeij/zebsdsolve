@@ -227,7 +227,7 @@ pub const Settings = struct {
     /// pattern's edge.
     mask_shadow: bool = false,
     mask_shadow_level: f64 = 0.5,
-    /// What either masks, grown by this many stored pixels (the rows beside a gap read low).
+    /// The shadow mask grown by this many stored pixels (its edge is soft); dead pixels are not grown.
     mask_grow: u32 = 1,
 
     // ── master patterns ──

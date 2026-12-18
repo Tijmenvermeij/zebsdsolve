@@ -5,7 +5,8 @@ A toy scan of nickel patterns simulated under a known geometry, laid on a hump o
 cross of zeros two pixels wide through the middle of every pattern (a direct detector's gaps
 between its chips) and the rows and columns beside it reading 8 % low:
 
-- the mask is the cross grown by a pixel, and a reduced level masks every pixel that covers it;
+- the mask is the cross itself (grow widens the shadow only), and a reduced level masks every
+  pixel that covers it;
 - whatever the masked pixels hold changes no processed pattern (dynamic background subtracted
   or divided, by the direct and the wide blur, the band pass, CLAHE, the noise's weights), and
   they end at exactly 0;
@@ -84,9 +85,6 @@ class PixelMask(unittest.TestCase):
         gap[:, GAP[0]:GAP[1] + 1] = True
         cls.gap = gap
         cls.garbage[:, gap] = g[:, gap]
-        cls.grown = np.zeros((H, W), bool)
-        cls.grown[GAP[0] - 1:GAP[1] + 2, :] = True
-        cls.grown[:, GAP[0] - 1:GAP[1] + 2] = True
 
     @classmethod
     def tearDownClass(cls):
@@ -103,13 +101,12 @@ class PixelMask(unittest.TestCase):
         st.update(kw)
         self.s.configure(**st)
 
-    def test_mask_is_the_gap_grown(self):
+    def test_mask_is_the_gap(self):
         self.use(self.gapped)
         self.base()
-        m = self.s.score_mask(full=True)
-        np.testing.assert_array_equal(m, circle(H, W) & ~self.grown)
-        # grown by none: the gap alone
-        self.base(mask_grow=0)
+        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
+        # grow widens a shadow, not the dead pixels
+        self.base(mask_grow=20)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
         # reduced by 2: stored rows 28–31 lie in reduced rows 14 and 15
         self.base(binning=2)
@@ -117,9 +114,6 @@ class PixelMask(unittest.TestCase):
         red[14:16, :] = True
         red[:, 14:16] = True
         np.testing.assert_array_equal(self.s.score_mask(full=False), circle(30, 30) & ~red)
-        # a mask that would leave under half the circle is not applied
-        self.base(mask_grow=20)
-        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
         self.base(mask_dead=False)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
 
@@ -152,7 +146,7 @@ class PixelMask(unittest.TestCase):
                 self.assertLessEqual(float(np.abs(a - b).max()), 1e-6, name)
                 self.assertTrue((a[:, ~mask] == 0).all(), name)
                 if full:
-                    self.assertTrue((a[:, self.grown] == 0).all(), name)
+                    self.assertTrue((a[:, self.gap] == 0).all(), name)
                 if not kw.get("noise_weights"):
                     for p in a:
                         self.assertLess(abs(float(p[mask].mean())), 1e-4, name)
