@@ -873,6 +873,18 @@ export class Zebsdsolve {
     }));
   }
 
+  /** The pixels a pattern is scored under, as Uint8Array(h·w) (1 counts, 0 not) at the reduced
+   *  size or (full) the stored one: the circular mask (mask, mask_radius) and the pixel mask
+   *  (mask_dead, mask_shadow; finding it may read patterns). */
+  scoreMask(full = false) {
+    return this._serial(() => this._frame(async (f) => {
+      const [h, w] = this.shape(full);
+      const p = f.alloc(h * w);
+      this._check(await this.x.ze_score_mask(this.e, full ? 1 : 0, p, h * w), "score_mask");
+      return new Uint8Array(this.mem, p, h * w).slice();
+    }));
+  }
+
   /** What averaging with its neighbours did to the pattern last read: { noise (as stored,
    *  standard deviation a pixel), left (the share of it the average keeps), own (the share of
    *  the average that is the pattern itself), side, shares (side², the pattern in the middle,
