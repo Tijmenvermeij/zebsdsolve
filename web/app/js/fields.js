@@ -92,9 +92,9 @@ export const FIELDS = {
   mask: [
     { key: "mask", label: "circular mask", type: "bool", hint: "Last: score only the pixels inside a circle." },
     { key: "mask_radius", label: "radius", type: "num", step: 0.05, min: 0.1, when: (s) => s.mask, hint: "The mask's radius as a fraction of half the pattern's smaller side." },
-    { key: "mask_dead", label: "dead pixels", type: "bool", hint: "Leave out the pixels at 0 in the stored static background (else the patterns' average): a direct detector's gaps between its chips, dead pixels. On when a scan's stored background has a whole row or column at 0." },
+    { key: "mask_dead", label: "dead pixels (static bg)", type: "bool", hint: "Leave out the pixels at 0 in the stored static background (else the patterns' average): a direct detector's gaps between its chips, dead pixels. On when a scan's stored background has a whole row or column at 0." },
     { key: "mask_dead_grow", label: "grow px", type: "int", min: 0, max: 32, when: (s) => s.mask_dead, hint: "Grow the dead pixels by this many stored pixels." },
-    { key: "mask_shadow", label: "shadow", type: "bool", hint: "Leave out the shadow on the detector: where the stored static background (else the patterns' average), smoothed, lies below the level × its 95th percentile in the circle, in regions that reach the pattern's edge." },
+    { key: "mask_shadow", label: "shadow (static bg)", type: "bool", hint: "Leave out the shadow on the detector: where the stored static background (else the patterns' average), smoothed, lies below the level × its 95th percentile in the circle, in regions that reach the pattern's edge." },
     { key: "mask_shadow_level", label: "level", type: "num", step: 0.05, min: 0.05, max: 0.95, when: (s) => s.mask_shadow, hint: "The shadow's threshold as a fraction of the background's 95th percentile." },
     { key: "mask_grow", label: "grow px", type: "int", min: 0, max: 32, when: (s) => s.mask_shadow, hint: "Grow the shadow by this many stored pixels." },
   ],
