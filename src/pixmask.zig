@@ -10,8 +10,8 @@
 //!             in regions that reach the pattern's edge (dead pixels pass): a shadow cast on the
 //!             detector from its border, not a dark patch inside
 //!
-//! The dead pixels are masked as they are; the shadow is grown by `grow` stored pixels (a disc
-//! of that radius: its edge is soft). Where less than half of the circle would be left, nothing is
+//! The dead pixels are grown by `dead_grow` stored pixels (0: as they are) and the shadow by
+//! `grow` (its edge is soft), each by a disc of that radius. Where less than half of the circle would be left, nothing is
 //! masked (a reference that is not a detector's light, such as a background already divided
 //! out). A reduced level takes a pixel as valid only when every stored pixel it covers is.
 //!
@@ -26,6 +26,8 @@ pub const Options = struct {
     level: f64 = 0.5,
     /// stored pixels the shadow is grown by
     grow: u32 = 1,
+    /// stored pixels the dead pixels are grown by
+    dead_grow: u32 = 0,
     /// the circular mask: centre (row, col) and squared radius in stored pixels (≤ 0: none)
     circle: [3]f32 = .{ 0, 0, 0 },
     /// the smoothing's deviation, pixels
@@ -37,7 +39,7 @@ pub const Options = struct {
 pub const Found = struct {
     /// h × w: 1 the pixel counts, 0 masked (all 1 when not applied); the caller frees
     valid: []u8,
-    /// pixels found dead, in the shadow (not dead), and masked in all after the shadow's growing
+    /// pixels found dead, in the shadow (not dead), and masked in all after growing
     dead: usize = 0,
     shadow: usize = 0,
     masked: usize = 0,
@@ -72,12 +74,10 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
     const masked = try gpa.alloc(bool, n);
     defer gpa.free(masked);
     @memset(masked, false);
-    if (o.dead) for (dead, valid) |d, *v| {
-        if (d) {
-            v.* = 0;
-            out.dead += 1;
-        }
-    };
+    if (o.dead) {
+        for (dead) |d| out.dead += @intFromBool(d);
+        growInto(valid, dead, h, w, o.dead_grow);
+    }
     if (o.shadow) {
         const sm = try smooth(gpa, ref, dead, h, w, o.sigma);
         defer gpa.free(sm);
@@ -138,22 +138,7 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
             }
         }
     }
-    // the shadow grown by a disc of `grow` pixels
-    const g: i64 = o.grow;
-    for (0..h) |r| for (0..w) |c| {
-        if (!masked[r * w + c]) continue;
-        var dr: i64 = -g;
-        while (dr <= g) : (dr += 1) {
-            var dc: i64 = -g;
-            while (dc <= g) : (dc += 1) {
-                if (dr * dr + dc * dc > g * g) continue;
-                const rr = @as(i64, @intCast(r)) + dr;
-                const cc = @as(i64, @intCast(c)) + dc;
-                if (rr < 0 or cc < 0 or rr >= h or cc >= w) continue;
-                valid[@intCast(rr * w + cc)] = 0;
-            }
-        }
-    };
+    growInto(valid, masked, h, w, o.grow);
     var total: usize = 0;
     var left: usize = 0;
     for (0..h) |r| for (0..w) |c| {
@@ -169,6 +154,25 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
         @memset(valid, 1);
     }
     return out;
+}
+
+/// Mark invalid every pixel within a disc of `g` pixels of one set in `set`.
+fn growInto(valid: []u8, set: []const bool, h: u32, w: u32, g_: u32) void {
+    const g: i64 = g_;
+    for (0..h) |r| for (0..w) |c| {
+        if (!set[r * w + c]) continue;
+        var dr: i64 = -g;
+        while (dr <= g) : (dr += 1) {
+            var dc: i64 = -g;
+            while (dc <= g) : (dc += 1) {
+                if (dr * dr + dc * dc > g * g) continue;
+                const rr = @as(i64, @intCast(r)) + dr;
+                const cc = @as(i64, @intCast(c)) + dc;
+                if (rr < 0 or cc < 0 or rr >= h or cc >= w) continue;
+                valid[@intCast(rr * w + cc)] = 0;
+            }
+        }
+    };
 }
 
 /// The reference smoothed by a Gaussian of `sigma` pixels with the dead pixels left out
@@ -275,6 +279,13 @@ test "dead pixels: the cross of zeros, exactly" {
     const g = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 3 });
     defer gpa.free(g.valid);
     try testing.expectEqualSlices(u8, f.valid, g.valid);
+    // their own growing by one: the rows and columns beside the cross go too, and nothing else
+    const d = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1 });
+    defer gpa.free(d.valid);
+    for (0..64) |r| for (0..64) |c| {
+        const near = (r >= 30 and r <= 33) or (c >= 30 and c <= 33);
+        try testing.expectEqual(@as(u8, if (near) 0 else 1), d.valid[r * 64 + c]);
+    };
 }
 
 test "shadow: the 0.5 contour from the border, not a dark island inside" {
