@@ -2017,7 +2017,7 @@ pub const Engine = struct {
             .file => |s| s.background.len == @as(usize, i.pat_h) * i.pat_w,
             else => false,
         };
-        var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = st.mask_grow, .circle = st.mask, .radius = st.mask_radius, .file = file_bg, .avg_n = if (file_bg) 0 else st.static_patterns };
+        var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = if (st.mask_shadow) st.mask_grow else 0, .circle = st.mask, .radius = st.mask_radius, .file = file_bg, .avg_n = if (file_bg) 0 else st.static_patterns };
         if (self.mk_stored_key == null or !std.meta.eql(self.mk_stored_key.?, key)) {
             const ref = try self.maskReference();
             const found = try pixmask.detect(self.gpa, ref, i.pat_h, i.pat_w, .{
@@ -2036,8 +2036,8 @@ pub const Engine = struct {
             if (!found.applied) {
                 self.events.log("pixel mask: not applied; from {s} it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
             } else if (st.mask_shadow) {
-                self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} in the shadow (below {d:.1}), {d} masked in all, grown by {d}; {d:.0} % of the circle left", .{ of, found.dead, found.shadow, found.threshold, found.masked, st.mask_grow, 100 * found.left });
-            } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} masked in all, grown by {d}; {d:.0} % of the circle left", .{ of, found.dead, found.masked, st.mask_grow, 100 * found.left });
+                self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} in the shadow (below {d:.1}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, found.shadow, found.threshold, st.mask_grow, found.masked, 100 * found.left });
+            } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, found.masked, 100 * found.left });
         }
         if (!self.mk_stored_applied) {
             self.mk_key[k] = null;

@@ -95,7 +95,7 @@ export const FIELDS = {
     { key: "mask_dead", label: "dead pixels", type: "bool", hint: "Leave out the pixels at 0 in the stored static background (else the patterns' average): a direct detector's gaps between its chips, dead pixels. On when a scan's stored background has a whole row or column at 0." },
     { key: "mask_shadow", label: "shadow", type: "bool", hint: "Leave out the shadow on the detector: where the stored static background (else the patterns' average), smoothed, lies below the level × its 95th percentile in the circle, in regions that reach the pattern's edge." },
     { key: "mask_shadow_level", label: "level", type: "num", step: 0.05, min: 0.05, max: 0.95, when: (s) => s.mask_shadow, hint: "The shadow's threshold as a fraction of the background's 95th percentile." },
-    { key: "mask_grow", label: "grow px", type: "int", min: 0, max: 32, when: (s) => s.mask_dead || s.mask_shadow, hint: "Grow what is left out by this many stored pixels." },
+    { key: "mask_grow", label: "grow px", type: "int", min: 0, max: 32, when: (s) => s.mask_shadow, hint: "Grow the shadow by this many stored pixels." },
   ],
   master: [
     { key: "master_antialias", label: "anti-alias", type: "bool", hint: "A detector pixel averages the master over its footprint, k × k master pixels: largest at the pattern centre, smaller towards the edges. Each pixel reads the master smoothed by the Gaussian whose spread is that box's, less a master pixel's own (sigma² = (k² − 1) / 12): none where a pixel is no larger than a master pixel. Smoothings a factor √2 apart are kept, and each pixel reads the nearest. Off: the master sampled at pixel centres, which aliases where pixels are large." },

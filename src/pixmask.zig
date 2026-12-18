@@ -10,8 +10,8 @@
 //!             in regions that reach the pattern's edge (dead pixels pass): a shadow cast on the
 //!             detector from its border, not a dark patch inside
 //!
-//! Their union is grown by `grow` stored pixels (a disc of that radius: the rows beside an
-//! eWarp gap read some 8 % low). Where less than half of the circle would be left, nothing is
+//! The dead pixels are masked as they are; the shadow is grown by `grow` stored pixels (a disc
+//! of that radius: its edge is soft). Where less than half of the circle would be left, nothing is
 //! masked (a reference that is not a detector's light, such as a background already divided
 //! out). A reduced level takes a pixel as valid only when every stored pixel it covers is.
 //!
@@ -24,7 +24,7 @@ pub const Options = struct {
     shadow: bool = false,
     /// the shadow's threshold, a fraction of the smoothed reference's 95th percentile
     level: f64 = 0.5,
-    /// stored pixels the union is grown by
+    /// stored pixels the shadow is grown by
     grow: u32 = 1,
     /// the circular mask: centre (row, col) and squared radius in stored pixels (≤ 0: none)
     circle: [3]f32 = .{ 0, 0, 0 },
@@ -37,7 +37,7 @@ pub const Options = struct {
 pub const Found = struct {
     /// h × w: 1 the pixel counts, 0 masked (all 1 when not applied); the caller frees
     valid: []u8,
-    /// pixels found dead, in the shadow (not dead), and masked in all after growing
+    /// pixels found dead, in the shadow (not dead), and masked in all after the shadow's growing
     dead: usize = 0,
     shadow: usize = 0,
     masked: usize = 0,
@@ -72,9 +72,9 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
     const masked = try gpa.alloc(bool, n);
     defer gpa.free(masked);
     @memset(masked, false);
-    if (o.dead) for (dead, masked) |d, *m| {
+    if (o.dead) for (dead, valid) |d, *v| {
         if (d) {
-            m.* = true;
+            v.* = 0;
             out.dead += 1;
         }
     };
@@ -138,7 +138,7 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
             }
         }
     }
-    // grown by a disc of `grow` pixels
+    // the shadow grown by a disc of `grow` pixels
     const g: i64 = o.grow;
     for (0..h) |r| for (0..w) |c| {
         if (!masked[r * w + c]) continue;
@@ -271,13 +271,10 @@ test "dead pixels: the cross of zeros, exactly" {
         const cross = r == 31 or r == 32 or c == 31 or c == 32;
         try testing.expectEqual(@as(u8, if (cross) 0 else 1), f.valid[r * 64 + c]);
     };
-    // grown by one: the rows and columns beside the cross go too, and nothing else
-    const g = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 1 });
+    // the shadow's growing leaves the dead pixels as they are
+    const g = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 3 });
     defer gpa.free(g.valid);
-    for (0..64) |r| for (0..64) |c| {
-        const near = (r >= 30 and r <= 33) or (c >= 30 and c <= 33);
-        try testing.expectEqual(@as(u8, if (near) 0 else 1), g.valid[r * 64 + c]);
-    };
+    try testing.expectEqualSlices(u8, f.valid, g.valid);
 }
 
 test "shadow: the 0.5 contour from the border, not a dark island inside" {
@@ -314,6 +311,25 @@ test "shadow: the 0.5 contour from the border, not a dark island inside" {
     try testing.expectEqual(@as(u8, 0), f.valid[0]);
 }
 
+test "grow widens the shadow alone" {
+    const gpa = testing.allocator;
+    const ref = try synthetic(gpa, false);
+    defer gpa.free(ref);
+    const a = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 0 });
+    defer gpa.free(a.valid);
+    const b = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 2 });
+    defer gpa.free(b.valid);
+    try testing.expect(b.masked > a.masked);
+    // beside the cross, far from the shadow, nothing changes
+    for (40..64) |r| for (40..64) |c| try testing.expectEqual(a.valid[r * 64 + c], b.valid[r * 64 + c]);
+    // the shadow's edge moves out along the diagonal
+    var ea: usize = 0;
+    var eb: usize = 0;
+    while (a.valid[ea * 64 + ea] == 0) ea += 1;
+    while (b.valid[eb * 64 + eb] == 0) eb += 1;
+    try testing.expect(eb > ea);
+}
+
 test "shadow: a dark patch on a gap is not reached along the gap" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
@@ -334,8 +350,8 @@ test "a mask that leaves less than half the circle is not applied" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
-    // grown by 20, the cross takes nearly everything
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 20, .circle = .{ 31.5, 31.5, 32 * 32 } });
+    // the shadow grown by 20 takes most of the circle
+    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.9, .grow = 20, .circle = .{ 31.5, 31.5, 32 * 32 } });
     defer gpa.free(f.valid);
     try testing.expect(!f.applied);
     try testing.expect(f.left < 0.5);
