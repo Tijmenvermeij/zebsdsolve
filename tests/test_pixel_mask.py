@@ -15,6 +15,14 @@ between its chips) and the rows and columns beside it reading 8 % low:
 - asking for a mask the scan has nothing for changes nothing, bit for bit;
 - overlap fits refuse a pixel mask.
 
+And on patterns of their own (class FirstOrder), the blurs being first-order normalized
+convolutions (a plane fitted under the blur's weights):
+
+- a plane under the patterns is taken away exactly, up to a curved mask's edge and the image's;
+- the processed pattern near a shadow's edge stays level whatever the shadow's threshold, where
+  the plain average (zeroth order) leaves a band along it;
+- far from any edge the masked blurs give what the unmasked ones give.
+
     python tests/test_pixel_mask.py     (a checkout after `zig build`)
 """
 import os
@@ -117,6 +125,10 @@ class PixelMask(unittest.TestCase):
         # a mask that would leave under half the circle is not applied
         self.base(mask_dead_grow=20)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
+        # a shadow that would: it is left out, and the gap stays masked
+        self.base(mask_shadow=True, mask_shadow_level=0.99, mask_grow=10)
+        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
+        self.assertTrue(any("shadow left out" in e.get("text", "") for e in self.s.events()))
         # reduced by 2: stored rows 28–31 lie in reduced rows 14 and 15
         self.base(binning=2)
         red = np.zeros((30, 30), bool)
@@ -206,6 +218,149 @@ class PixelMask(unittest.TestCase):
             res.append((pats, r["quaternions"], r["ncc"], r["nmi"]))
         for a, b in zip(*res):
             np.testing.assert_array_equal(a, b)
+
+
+def _blur1(a, sigma, axis, power, trunc):
+    """Correlation along an axis with g(d)·d^power, g the Gaussian of sigma out to trunc·sigma,
+    zero outside the image."""
+    r = int(max(1, np.ceil(trunc * sigma)))
+    d = np.arange(-r, r + 1, dtype=np.float64)
+    k = (np.exp(-d * d / (2 * sigma * sigma)) * d ** power)[::-1]
+    return np.apply_along_axis(lambda v: np.convolve(v, k)[r:r + len(v)], axis, a)
+
+
+def nc0(f, m, sigma, trunc=3.0):
+    """The zeroth-order normalized convolution, blur(f · m) / blur(m) (the blurs before)."""
+    b = lambda a: _blur1(_blur1(a, sigma, 1, 0, trunc), sigma, 0, 0, trunc)
+    return b(np.where(m, f, 0.0)) / np.maximum(b(m.astype(np.float64)), 1e-300)
+
+
+def chain0(p, m, dynamic, fine, coarse):
+    """The processed pattern as the zeroth-order blurs made it (dynamic subtract, band pass,
+    normalized over m)."""
+    r = p.astype(np.float64)
+    if dynamic:
+        r = r - nc0(r, m, dynamic, 4.0)
+    if coarse:
+        r = nc0(r, m, fine) - nc0(r, m, coarse)
+    r = np.where(m, r - r[m].mean(), 0.0)
+    return r / np.sqrt((r * r).sum())
+
+
+def near(invalid, r):
+    """The pixels within r (Euclidean) of one in `invalid`."""
+    h, w = invalid.shape
+    out = np.zeros_like(invalid)
+    pad = np.pad(invalid, r)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dy * dy + dx * dx <= r * r:
+                out |= pad[r + dy:r + dy + h, r + dx:r + dx + w]
+    return out
+
+
+class FirstOrder(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.s = ze.Solver()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+
+    def run_on(self, pats, **kw):
+        n, h, w = pats.shape
+        self.s.set_patterns(pats.reshape(1, n, h, w))
+        st = dict(binning=1, static_background="none", dynamic_background="none", dynamic_sigma=0.1, clahe=False, bandpass=False,
+                  noise_weights=False, anscombe=False, nlpar=False, mask=False, mask_radius=1.0, mask_dead=True, mask_shadow=False,
+                  mask_grow=1, mask_dead_grow=0)
+        st.update(kw)
+        self.s.configure(**st)
+        return self.s.score_mask(full=True), np.stack([self.s.pattern(c, processed=True) for c in range(n)]).astype(np.float64)
+
+    def test_a_plane_is_taken_away_exactly(self):
+        # a plane plus noise, and the same noise on a level: what the blurs leave of either is
+        # the same, up to a curved edge and a straight one at a slant (dead: 0 in every pattern)
+        n = 100
+        yy, xx = np.mgrid[:n, :n].astype(np.float64)
+        dead = (xx ** 2 + (1.3 * yy) ** 2 < 45 ** 2) | (xx + 0.6 * (n - 1 - yy) < 25)
+        noise = np.random.default_rng(1).normal(size=(n, n))
+        pats = np.stack([1000 + 3 * xx - 2 * yy + noise, 1000 + noise])
+        pats[:, dead] = 0
+        pats = pats.astype(np.float32)
+        band = ~dead & near(dead, 4)
+        for name, kw in {"dynamic subtract (direct)": dict(dynamic_background="subtract", dynamic_sigma=0.05),
+                         "dynamic subtract (wide)": dict(dynamic_background="subtract", dynamic_sigma=0.2),
+                         "band pass (direct)": dict(bandpass=True, bp_fine=0.5, bp_coarse=6.0),
+                         "band pass (wide)": dict(bandpass=True, bp_fine=1.0, bp_coarse=14.0)}.items():
+            with self.subTest(name):
+                m, (a, b) = self.run_on(pats, **kw)
+                np.testing.assert_array_equal(m, ~dead)
+                rms = float(np.sqrt((b[m] ** 2).mean()))
+                diff = float(np.abs(a - b)[m].max()) / rms
+                # the plain average, for the record: a band along the edges
+                dyn = 100 * kw.get("dynamic_sigma", 0) if kw.get("dynamic_background") else 0
+                z = [chain0(p, m, dyn, kw.get("bp_fine", 0), kw.get("bp_coarse", 0)) for p in pats]
+                zd = float(np.abs(z[0] - z[1])[band].mean()) / rms
+                print(f"  {name}: plane vs level, max |difference| {diff:.1e} of the rms (zeroth order: {zd:.2f} on average along the edges)", flush=True)
+                self.assertLess(diff, 5e-3, name)
+                self.assertGreater(zd, 0.05, name)
+
+    def test_the_edge_stays_level_whatever_the_threshold(self):
+        # a hump of light with Kikuchi-like bands and noise, shadowed softly over the top-left
+        n = 100
+        yy, xx = np.mgrid[:n, :n].astype(np.float64)
+        rng = np.random.default_rng(3)
+        hump = 1000 * np.exp(-((xx - 60) ** 2 + (yy - 60) ** 2) / (2 * 45.0 ** 2))
+        lit = 0.15 + 0.85 / (1 + np.exp(-(np.hypot(xx, 1.2 * yy) - 30) / 8))
+        pats = []
+        for _ in range(4):
+            t = np.zeros((n, n))
+            for _ in range(6):
+                th, off = rng.uniform(0, np.pi), rng.uniform(-50, 50)
+                t += np.exp(-((xx - 50) * np.cos(th) + (yy - 50) * np.sin(th) - off) ** 2 / 8)
+            pats.append(hump * lit * (1 + 0.1 * t) + rng.normal(scale=10, size=(n, n)))
+        pats = np.stack(pats).astype(np.float32)
+        chain = dict(dynamic_background="subtract", dynamic_sigma=0.3, bandpass=True, bp_fine=0.5, bp_coarse=6.0, mask_dead=False, mask_shadow=True)
+        first, zeroth = [], []
+        for level in (0.3, 0.4, 0.5, 0.6):
+            m, out = self.run_on(pats, mask_shadow_level=level, **chain)
+            self.assertGreater(int((~m).sum()), 500)
+            band = m & near(~m, 4)
+            inner = m & ~near(~m, 12)
+            f = np.mean([p[band].mean() / p[inner].std() for p in out])
+            z = np.mean([(q := chain0(p, m, 30, 0.5, 6))[band].mean() / q[inner].std() for p in pats])
+            print(f"  level {level}: {(~m).sum()} masked; mean within 4 px of the edge / interior std: first order {f:+.2f}, zeroth {z:+.2f}", flush=True)
+            first.append(f)
+            zeroth.append(z)
+        self.assertLess(max(abs(f) for f in first), 0.35)
+        self.assertLess(max(abs(f) for f in first), 0.25 * min(abs(z) for z in zeroth))
+
+    def test_far_from_any_edge_as_unmasked(self):
+        # dead corners outside a circle of 85 pixels; scored in a circle of 19 about the middle,
+        # beyond every blur's reach of the corners and the image's edge
+        n = 160
+        yy, xx = np.mgrid[:n, :n].astype(np.float64)
+        rng = np.random.default_rng(5)
+        dead = (yy - 79.5) ** 2 + (xx - 79.5) ** 2 > 85 ** 2
+        hump = 500 + 800 * np.exp(-((xx - 70) ** 2 + (yy - 90) ** 2) / (2 * 50.0 ** 2))
+        pats = np.stack([hump * (1 + 0.05 * rng.normal(size=(n, n))) for _ in range(2)])
+        pats[:, dead] = 0
+        pats = pats.astype(np.float32)
+        # (the wide blur's spread stops 3 cells either side of a pixel, which leaves its weights a
+        # mean offset of some 0.002 pixels the plain average carries and the fit takes away: there
+        # the two differ by the background's slope times that)
+        for name, kw, most in (("dynamic subtract (wide)", dict(dynamic_background="subtract", dynamic_sigma=0.08), 1e-4),
+                               ("dynamic divide (direct)", dict(dynamic_background="divide", dynamic_sigma=0.05), 1e-5),
+                               ("band pass (direct)", dict(bandpass=True, bp_fine=0.5, bp_coarse=6.0), 1e-5),
+                               ("band pass (wide)", dict(bandpass=True, bp_fine=1.0, bp_coarse=12.5), 1e-4)):
+            with self.subTest(name):
+                m, on = self.run_on(pats, mask=True, mask_radius=0.24, **kw)
+                self.assertEqual(int((~dead & m).sum()), int(m.sum()))
+                _, off = self.run_on(pats, mask=True, mask_radius=0.24, mask_dead=False, **kw)
+                d = float(np.abs(on - off).max())
+                print(f"  {name}: masked vs unmasked in the middle, max |difference| {d:.1e} (values ~{np.abs(off[:, m]).mean():.1e})", flush=True)
+                self.assertLess(d, most, name)
 
 
 if __name__ == "__main__":
