@@ -46,6 +46,7 @@ pub const overlap_profile = @import("overlap_profile.zig");
 const convention_mod = @import("convention.zig");
 const toy_mod = @import("toy.zig");
 const noise_mod = @import("noise.zig");
+const pixmask = @import("pixmask.zig");
 
 const Gpu = gpu_mod.Gpu;
 const Buf = gpu_mod.Buf;
@@ -169,6 +170,23 @@ const RdenKey = struct {
     h: u32,
     w: u32,
     mask: [3]f32,
+    /// the pixel mask's (spherical.Frame.pix_id; 0: none)
+    pix: u64 = 0,
+};
+
+/// What a pixel mask (pixmask.zig) was found from: the settings, the circle, the reference
+/// (the file's stored background, else the patterns' average over avg_n) and, for a level,
+/// its reduction.
+const MaskKey = struct {
+    dead: bool,
+    shadow: bool,
+    level: f64,
+    grow: u32,
+    circle: bool,
+    radius: f64,
+    file: bool,
+    avg_n: u32,
+    bin: f64 = 1,
 };
 
 const BgKey = struct {
@@ -188,6 +206,8 @@ const WtKey = struct {
     bin: f64,
     anscombe: bool,
     divide: bool,
+    /// the pixel mask's hash they were multiplied by (0: none)
+    mask: u64 = 0,
 };
 
 fn qdot4(a: rot.Quat, b: rot.Quat) f64 {
@@ -688,6 +708,8 @@ pub const Engine = struct {
     /// Manual and restored project mask choices persist across scans; automatic choices
     /// are recalculated from every newly opened format and never become explicit.
     mask_explicit: bool = false,
+    /// the same for settings.mask_dead: when not explicit, a scan's stored background decides
+    mask_dead_explicit: bool = false,
     geo: Geometry = .{},
     phase_generation: u64 = 0,
     /// the geometry in use while `cellUnder` runs under another (reading and setting the
@@ -738,6 +760,16 @@ pub const Engine = struct {
     wt_key: [2]?WtKey = .{ null, null },
     /// the same on the host (the hybrid search's template norms take them)
     wt_host: [2][]f32 = .{ &.{}, &.{} },
+    /// the pixel mask (pixmask.zig) per level, on the device and on the host (1 the pixel
+    /// counts, 0 not; f32), what it was made for, and a hash of it (0: no mask in use); and
+    /// at stored size, as found
+    mk_gpu: [2]Buf = .{ .{}, .{} },
+    mk_host: [2][]f32 = .{ &.{}, &.{} },
+    mk_key: [2]?MaskKey = .{ null, null },
+    mk_hash: [2]u64 = .{ 0, 0 },
+    mk_stored: []u8 = &.{},
+    mk_stored_key: ?MaskKey = null,
+    mk_stored_applied: bool = false,
     /// noise fits made on this scan (the weights follow the last)
     noise_fits: u32 = 0,
     /// a geometry fit is running: its patterns go unweighted (noiseWeights)
@@ -881,8 +913,10 @@ pub const Engine = struct {
         gpa.free(self.avg_var);
         for (self.peaks.items) |*b| self.g.release(b);
         self.peaks.deinit(gpa);
-        for (0..2) |k| inline for (.{ "raw", "pats", "items_gpu", "bg_gpu", "wt_gpu" }) |f| self.g.release(&@field(self, f)[k]);
+        for (0..2) |k| inline for (.{ "raw", "pats", "items_gpu", "bg_gpu", "wt_gpu", "mk_gpu" }) |f| self.g.release(&@field(self, f)[k]);
         for (self.wt_host) |w| gpa.free(w);
+        for (self.mk_host) |m| gpa.free(m);
+        gpa.free(self.mk_stored);
         self.g.release(&self.records);
         self.g.release(&self.chance);
         gpa.free(self.chance_med);
@@ -938,8 +972,14 @@ pub const Engine = struct {
     // ── settings ──
 
     pub fn configure(self: *Engine, json: []const u8) !void {
-        const explicit = try self.set.applyTrackingMask(self.gpa, json);
-        self.mask_explicit = self.mask_explicit or explicit;
+        const explicit = try self.set.applyTracking(self.gpa, json);
+        self.mask_explicit = self.mask_explicit or explicit.mask;
+        self.mask_dead_explicit = self.mask_dead_explicit or explicit.mask_dead;
+    }
+
+    /// Which automatic choices are explicit (settings.Explicit).
+    fn explicitNow(self: *const Engine) settings_mod.Settings.Explicit {
+        return .{ .mask = self.mask_explicit, .mask_dead = self.mask_dead_explicit };
     }
 
     // ── scan ──
@@ -982,6 +1022,9 @@ pub const Engine = struct {
         self.avg_taken = 0;
         self.bg_key = .{ null, null };
         self.wt_key = .{ null, null };
+        self.mk_key = .{ null, null };
+        self.mk_hash = .{ 0, 0 };
+        self.mk_stored_key = null;
         self.told_no_background = false;
         self.gpa.free(self.noise_map);
         self.noise_map = &.{};
@@ -1049,7 +1092,7 @@ pub const Engine = struct {
     pub fn openScan(self: *Engine, paths: []const []const u8) !void {
         var settings = self.set;
         wholeMap(&settings);
-        try self.openScanPrepared(paths, settings, settings, self.mask_explicit, .auto);
+        try self.openScanPrepared(paths, settings, settings, self.explicitNow(), .auto);
     }
 
     /// Project/read patches are prospective until parsing and result allocation succeed.
@@ -1057,9 +1100,9 @@ pub const Engine = struct {
     pub fn openScanConfigured(self: *Engine, paths: []const []const u8, settings_json: []const u8, hints_json: []const u8) !void {
         var read_settings = self.set;
         wholeMap(&read_settings);
-        var explicit = self.mask_explicit;
-        const project_mask = try read_settings.applyTrackingMask(self.gpa, settings_json);
-        explicit = explicit or project_mask;
+        var explicit = self.explicitNow();
+        const project_mask = try read_settings.applyTracking(self.gpa, settings_json);
+        explicit = explicit.merge(project_mask);
         var hints = try std.json.parseFromSlice(std.json.Value, self.gpa, hints_json, .{});
         defer hints.deinit();
         if (hints.value != .object) return error.ExpectedObject;
@@ -1071,14 +1114,14 @@ pub const Engine = struct {
             }
         else
             .auto;
-        const hints_mask = try read_settings.applyObjectTrackingMask(self.gpa, hints_obj.*);
-        explicit = explicit or hints_mask;
+        const hints_mask = try read_settings.applyObjectTracking(self.gpa, hints_obj.*);
+        explicit = explicit.merge(hints_mask);
         var final_settings = read_settings;
         _ = try final_settings.applyTrackingMask(self.gpa, settings_json);
         try self.openScanPrepared(paths, read_settings, final_settings, explicit, oxford_patterns);
     }
 
-    fn openScanPrepared(self: *Engine, paths: []const []const u8, read_settings: Settings, final_settings: Settings, explicit: bool, oxford_patterns: scan_mod.OxfordPatternChoice) !void {
+    fn openScanPrepared(self: *Engine, paths: []const []const u8, read_settings: Settings, final_settings: Settings, explicit: settings_mod.Settings.Explicit, oxford_patterns: scan_mod.OxfordPatternChoice) !void {
         const s = try scan_mod.Scan.open(self.gpa, paths, .{
             .rows = read_settings.map_rows,
             .cols = read_settings.map_cols,
@@ -1098,8 +1141,15 @@ pub const Engine = struct {
         self.source = .{ .file = s };
         self.res = replacement;
         self.set = final_settings;
-        self.mask_explicit = explicit;
+        self.mask_explicit = explicit.mask;
+        self.mask_dead_explicit = explicit.mask_dead;
         if (!self.mask_explicit) self.set.mask = s.format.defaultMask();
+        // (a whole row or column of the stored background at 0: a direct detector's gap
+        // between its chips, which every pattern has too)
+        if (!self.mask_dead_explicit) {
+            self.set.mask_dead = pixmask.hasDeadLine(s.background, s.info.pat_h, s.info.pat_w);
+            if (self.set.mask_dead) self.events.log("the stored static background has whole rows or columns at 0 (a detector's gaps): those pixels are masked (mask_dead)", .{});
+        }
         self.adoptInfo(s.info, read_settings.detector_width_mm);
         self.geo_given = self.geo;
         self.events.log("opened {s}: {d} × {d} patterns of {d} × {d}", .{ s.formatName(), s.info.rows, s.info.cols, s.info.pat_h, s.info.pat_w });
@@ -1195,6 +1245,7 @@ pub const Engine = struct {
         self.source = .{ .memory = .{ .data = data, .info = .{ .rows = rows, .cols = cols, .pat_h = h, .pat_w = w, .pixel = pixel } } };
         wholeMap(&self.set);
         if (!self.mask_explicit) self.set.mask = true;
+        if (!self.mask_dead_explicit) self.set.mask_dead = false;
         // (patterns from memory come with no geometry: a pixel size set by hand stays)
         if (!(self.geo.px_um > 0)) self.geo.px_um = self.defaultPx();
     }
@@ -1852,6 +1903,8 @@ pub const Engine = struct {
         // away: with none taken, the patterns' own hump would be weighed)
         if (self.set.static_background == .none and self.set.dynamic_background == .none) return null;
         const ab = self.noiseModel() orelse return null;
+        // (the pixel mask first: it may read patterns for the average, as below)
+        _ = try self.pixelMask(lv);
         try self.ensureAverage();
         const i = try self.info();
         if (self.avg.len != @as(usize, i.pat_h) * i.pat_w) return null;
@@ -1859,7 +1912,8 @@ pub const Engine = struct {
         const f = self.binOf(lv);
         const gat = self.set.anscombe;
         const divide = self.set.dynamic_background == .divide;
-        const key: WtKey = .{ .ab = ab, .n = self.avg_n, .fits = self.noise_fits, .bin = f, .anscombe = gat, .divide = divide };
+        const pm: ?[]const f32 = if (self.mk_hash[k] != 0) self.mk_host[k] else null;
+        const key: WtKey = .{ .ab = ab, .n = self.avg_n, .fits = self.noise_fits, .bin = f, .anscombe = gat, .divide = divide, .mask = self.mk_hash[k] };
         if (self.wt_key[k] != null and std.meta.eql(self.wt_key[k].?, key)) return self.wt_gpu[k];
         const gpa = self.gpa;
         const hw = try self.patternShape(lv);
@@ -1884,7 +1938,8 @@ pub const Engine = struct {
             const line = a * u + b;
             const r_: f64 = @as(f64, @floatFromInt(p / hw[1])) - m[0];
             const c_: f64 = @as(f64, @floatFromInt(p % hw[1])) - m[1];
-            const inside = m[2] <= 0 or r_ * r_ + c_ * c_ <= m[2];
+            // (the pixel mask's pixels count as outside: an eWarp gap is 0 in the average)
+            const inside = (m[2] <= 0 or r_ * r_ + c_ * c_ <= m[2]) and (if (pm) |q| q[p] > 0 else true);
             // (patterns that are not a detector's counts, light above an offset with a positive
             // noise variance everywhere in the mask, get none: the line says nothing of them)
             if (inside and !(u > d and line > 0)) counts = false;
@@ -1901,6 +1956,11 @@ pub const Engine = struct {
         if (!counts or !(sum > 0)) return null;
         const norm: f32 = @floatCast(cnt / sum);
         for (wts) |*w| w.* *= norm;
+        // times the pixel mask: 0 where it masks; where it does not, never 0 (prep takes a weight
+        // above 0 for a pixel that counts: pixelMask)
+        if (pm) |q| for (wts, q) |*w, v| {
+            w.* = if (v > 0) @max(w.*, 1e-30) else 0;
+        };
         self.g.ensure(&self.wt_gpu[k], px * 4);
         self.g.writeSlice(self.wt_gpu[k], 0, f32, wts);
         gpa.free(self.wt_host[k]);
@@ -1910,15 +1970,124 @@ pub const Engine = struct {
         return self.wt_gpu[k];
     }
 
-    /// What the weights `wt` at a level (noiseWeights') are, for the keys of what is built
-    /// under them: a hash of their values (0: none).
-    fn weightsHash(self: *const Engine, lv: Level, wt: ?Buf) u64 {
-        if (wt == null) return 0;
-        return std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(self.wt_host[@intFromEnum(lv)]));
+    /// The weights the correlation takes at a level, on the device and on the host, with a hash
+    /// of their values for the keys of what is built under them: the noise's (noiseWeights,
+    /// times the pixel mask), else the pixel mask's 0 and 1 (pixelMask; also in the geometry
+    /// fits, which go without the noise's), else none.
+    const Weights = struct { buf: Buf, host: []const f32, hash: u64 };
+
+    fn weightsFor(self: *Engine, lv: Level) !?Weights {
+        const k = @intFromEnum(lv);
+        if (try self.noiseWeights(lv)) |b| return .{ .buf = b, .host = self.wt_host[k], .hash = std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(self.wt_host[k])) };
+        if (try self.pixelMask(lv)) |b| return .{ .buf = b, .host = self.mk_host[k], .hash = self.mk_hash[k] };
+        return null;
     }
 
-    /// The pattern filters at a level; the band pass keeps its size on the detector.
-    pub fn prepOptions(self: *const Engine, lv: Level, hw: [2]u32, static: ?Buf, weights: ?Buf) prep_mod.Options {
+    fn weightsHash(wt: ?Weights) u64 {
+        return if (wt) |w| w.hash else 0;
+    }
+
+    /// The pixel mask's reference: the stored static background, else the patterns' average
+    /// (stored size).
+    fn maskReference(self: *Engine) ![]const f32 {
+        const i = try self.info();
+        const px = @as(usize, i.pat_h) * i.pat_w;
+        switch (self.source) {
+            .file => |s| if (s.background.len == px) return s.background,
+            else => {},
+        }
+        try self.ensureAverage();
+        return self.avg;
+    }
+
+    /// The pixel mask at a level on the device (settings mask_dead, mask_shadow; pixmask.zig),
+    /// 1 where a pixel counts and 0 where it does not; null when none is asked for, or what was
+    /// found was not applied (it masked too much). Its hash is mk_hash (0: none).
+    pub fn pixelMask(self: *Engine, lv: Level) !?Buf {
+        const k = @intFromEnum(lv);
+        const st = &self.set;
+        if (!st.mask_dead and !st.mask_shadow) {
+            // (the level's mask is made again when it is asked for again: its hash with it)
+            self.mk_key[k] = null;
+            self.mk_hash[k] = 0;
+            return null;
+        }
+        const i = try self.info();
+        const file_bg = switch (self.source) {
+            .file => |s| s.background.len == @as(usize, i.pat_h) * i.pat_w,
+            else => false,
+        };
+        var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = st.mask_grow, .circle = st.mask, .radius = st.mask_radius, .file = file_bg, .avg_n = if (file_bg) 0 else st.static_patterns };
+        if (self.mk_stored_key == null or !std.meta.eql(self.mk_stored_key.?, key)) {
+            const ref = try self.maskReference();
+            const found = try pixmask.detect(self.gpa, ref, i.pat_h, i.pat_w, .{
+                .dead = st.mask_dead,
+                .shadow = st.mask_shadow,
+                .level = st.mask_shadow_level,
+                .grow = st.mask_grow,
+                .circle = self.maskOf(i.pat_h, i.pat_w),
+            });
+            self.gpa.free(self.mk_stored);
+            self.mk_stored = found.valid;
+            self.mk_stored_key = key;
+            self.mk_stored_applied = found.applied and found.masked > 0;
+            self.mk_key = .{ null, null };
+            const of = if (file_bg) "the stored static background" else "the patterns' average";
+            if (!found.applied) {
+                self.events.log("pixel mask: not applied; from {s} it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
+            } else if (st.mask_shadow) {
+                self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} in the shadow (below {d:.1}), {d} masked in all, grown by {d}; {d:.0} % of the circle left", .{ of, found.dead, found.shadow, found.threshold, found.masked, st.mask_grow, 100 * found.left });
+            } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below, {d} masked in all, grown by {d}; {d:.0} % of the circle left", .{ of, found.dead, found.masked, st.mask_grow, 100 * found.left });
+        }
+        if (!self.mk_stored_applied) {
+            self.mk_key[k] = null;
+            self.mk_hash[k] = 0;
+            return null;
+        }
+        key.bin = self.binOf(lv);
+        if (self.mk_key[k] == null or !std.meta.eql(self.mk_key[k].?, key)) {
+            const hw = try self.patternShape(lv);
+            const px = @as(usize, hw[0]) * hw[1];
+            const m = try self.gpa.alloc(f32, px);
+            errdefer self.gpa.free(m);
+            if (key.bin == 1) {
+                for (m, self.mk_stored) |*o, v| o.* = @floatFromInt(v);
+            } else try pixmask.reduceTo(self.gpa, self.mk_stored, i.pat_h, i.pat_w, key.bin, m);
+            self.gpa.free(self.mk_host[k]);
+            self.mk_host[k] = m;
+            self.g.ensure(&self.mk_gpu[k], px * 4);
+            self.g.writeSlice(self.mk_gpu[k], 0, f32, m);
+            self.mk_hash[k] = std.hash.Wyhash.hash(2, std.mem.sliceAsBytes(m)) | 1;
+            self.mk_key[k] = key;
+        }
+        return self.mk_gpu[k];
+    }
+
+    /// Whether a pixel mask is in use (settings mask_dead, mask_shadow, and what they found was
+    /// applied).
+    pub fn pixelMaskActive(self: *Engine) !bool {
+        return (try self.pixelMask(.full)) != null;
+    }
+
+    /// The pixels a pattern is scored under at a level, as shown (1 counts, 0 not): the circle
+    /// and the pixel mask.
+    pub fn scoreMask(self: *Engine, lv: Level, out: []u8) !void {
+        const hw = try self.patternShape(lv);
+        if (out.len != @as(usize, hw[0]) * hw[1]) return error.BadLength;
+        const m = self.maskOf(hw[0], hw[1]);
+        const pm: ?[]const f32 = if (try self.pixelMask(lv) != null) self.mk_host[@intFromEnum(lv)] else null;
+        for (out, 0..) |*o, p| {
+            const r_: f64 = @as(f64, @floatFromInt(p / hw[1])) - m[0];
+            const c_: f64 = @as(f64, @floatFromInt(p % hw[1])) - m[1];
+            const inside = m[2] <= 0 or r_ * r_ + c_ * c_ <= m[2];
+            o.* = @intFromBool(inside and (if (pm) |q| q[p] > 0 else true));
+        }
+    }
+
+    /// The pattern filters at a level; the band pass keeps its size on the detector. `valid`:
+    /// a buffer whose values above 0 are the pixels that count (the pixel mask, or the noise's
+    /// weights times it; null: every pixel).
+    pub fn prepOptions(self: *const Engine, lv: Level, hw: [2]u32, static: ?Buf, weights: ?Buf, valid: ?Buf) prep_mod.Options {
         const s = &self.set;
         const f = self.binOf(lv);
         return .{
@@ -1935,6 +2104,7 @@ pub const Engine = struct {
             .mask = self.maskOf(hw[0], hw[1]),
             .anscombe = self.anscombeAt(lv),
             .weights = weights,
+            .valid = valid,
         };
     }
 
@@ -2019,8 +2189,9 @@ pub const Engine = struct {
         const bytes: u64 = @as(u64, n) * hw[0] * hw[1] * @sizeOf(f32);
         self.g.ensure(target, bytes);
         self.g.copy(img, 0, target.*, 0, bytes);
-        self.prep.normalize(target.*, n, hw[0], hw[1], o.mask);
-        self.prep.filter(img, n, hw[0], hw[1], .{ .mask = o.mask, .weights = weight });
+        // (both normalized under the same pixels: the pixel mask's, when there is one)
+        self.prep.normalize(target.*, n, hw[0], hw[1], o.mask, o.valid);
+        self.prep.filter(img, n, hw[0], hw[1], .{ .mask = o.mask, .weights = weight, .valid = o.valid });
     }
 
     pub fn uploadCellsAs(self: *Engine, cells: []const u64, levels: []const Level, how: Upload) !void {
@@ -2035,10 +2206,14 @@ pub const Engine = struct {
         // the backgrounds first: averaging reads patterns through the same host buffer
         var bg: [2]?Buf = .{ null, null };
         var wt: [2]?Buf = .{ null, null };
+        var valid: [2]?Buf = .{ null, null };
         for (0..2) |k| {
             if (need[k] and how.filter) {
+                // (the pixel mask is no weighting: unweighted uploads keep it too)
+                const pm = try self.pixelMask(@enumFromInt(k));
                 bg[k] = try self.staticBackground(@enumFromInt(k));
                 if (how.weighted) wt[k] = try self.noiseWeights(@enumFromInt(k));
+                if (pm) |m| valid[k] = wt[k] orelse m;
             }
         }
         if (!self.set.nlpar) {
@@ -2046,7 +2221,7 @@ pub const Engine = struct {
             for (0..2) |k| {
                 if (!need[k]) continue;
                 const lv: Level = @enumFromInt(k);
-                try self.uploadLevel(lv, cells, bytes, if (how.filter) self.prepOptions(lv, try self.patternShape(lv), bg[k], wt[k]) else null, how.unweighted_copy);
+                try self.uploadLevel(lv, cells, bytes, if (how.filter) self.prepOptions(lv, try self.patternShape(lv), bg[k], wt[k], valid[k]) else null, how.unweighted_copy);
             }
             return;
         }
@@ -2103,7 +2278,7 @@ pub const Engine = struct {
             if (!need[k]) continue;
             const lv: Level = @enumFromInt(k);
             const hw = try self.patternShape(lv);
-            const o = self.prepOptions(lv, hw, bg[k], wt[k]);
+            const o = self.prepOptions(lv, hw, bg[k], wt[k], valid[k]);
             self.prep.filter(self.pats[k], n, hw[0], hw[1], beforeWeighting(o, how.unweighted_copy));
             self.copyUnweighted(self.pats[k], n, hw, o, how.unweighted_copy);
         }
@@ -2111,7 +2286,20 @@ pub const Engine = struct {
 
     // ── geometry on the device ──
 
-    pub fn frame(self: *const Engine, lv: Level) !spherical.Frame {
+    /// The detector's attitude and mask at a level, with the pixel mask (pixelMask) when one is
+    /// in use: what the scores and the searches take.
+    pub fn frame(self: *Engine, lv: Level) !spherical.Frame {
+        var fr = try self.geoFrame(lv);
+        if (try self.pixelMask(lv)) |m| {
+            fr.pix = m;
+            fr.pix_id = self.mk_hash[@intFromEnum(lv)];
+        }
+        return fr;
+    }
+
+    /// The detector's attitude and circular mask at a level alone (no pixel mask): for the
+    /// geometry, the simulations and what takes no score.
+    pub fn geoFrame(self: *const Engine, lv: Level) !spherical.Frame {
         const hw = try self.patternShape(lv);
         const R = self.geo.rotation();
         return .{
@@ -2275,7 +2463,7 @@ pub const Engine = struct {
     /// detector point nearest the source, and the source's distance from the detector (null
     /// without a scan).
     fn patternCentrePx(self: *const Engine, lv: Level) ?[3]f32 {
-        const fr = self.frame(lv) catch return null;
+        const fr = self.geoFrame(lv) catch return null;
         const t = self.translationOf(&self.geo, lv) catch return null;
         var d: [3]f64 = .{ 0, 0, 0 };
         for (0..3) |a| {
@@ -2290,7 +2478,7 @@ pub const Engine = struct {
     /// geometry's (1 without it).
     fn pixelScale(self: *const Engine, lv: Level) f64 {
         if (!(self.set.pixel_angle_deg > 0)) return 1;
-        const fr = self.frame(lv) catch return 1;
+        const fr = self.geoFrame(lv) catch return 1;
         const t = self.translationOf(&self.geo, lv) catch return 1;
         const dist = @abs(fr.c2[0] * t[0] + fr.c2[1] * t[1] + fr.c2[2] * t[2]);
         const r = self.pixelAngle(lv) * dist;
@@ -2303,7 +2491,7 @@ pub const Engine = struct {
     /// (settings.master_smooth). Taken on a lattice of pixels that holds the pattern's edges,
     /// and at the pixel nearest the source point.
     pub fn smoothingRange(self: *const Engine, side: u32, lv: Level) !Footprints {
-        const fr = try self.frame(lv);
+        const fr = try self.geoFrame(lv);
         const t = try self.translationOf(&self.geo, lv);
         const probe: Probe = .{ .fr = fr, .t = t, .side = side, .antialias = self.set.master_antialias, .extra = self.set.master_smooth, .scale = self.pixelScale(lv) };
         const h: f64 = @floatFromInt(fr.pat_h);
@@ -2597,7 +2785,7 @@ pub const Engine = struct {
     fn prepareDenominators(self: *Engine, b: *Band, lv: Level, fr: spherical.Frame) !void {
         const t64 = try self.translationOf(&self.geo, lv);
         const t: [3]f32 = .{ @floatCast(t64[0]), @floatCast(t64[1]), @floatCast(t64[2]) };
-        const key: RdenKey = .{ .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .t = t, .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask };
+        const key: RdenKey = .{ .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .t = t, .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .pix = fr.pix_id };
         for (b.ph.items) |*slot| {
             const x = &slot.*.?;
             if (x.rden_key != null and std.meta.eql(x.rden_key.?, key)) continue;
@@ -2689,10 +2877,12 @@ pub const Engine = struct {
         try self.prepareDictionary(p, N);
         const total: u32 = @intCast(p.dict.len / 4);
         const px: u32 = fr.pat_h * fr.pat_w;
-        // the patterns' dimension: the pixels under the mask
+        // the patterns' dimension: the pixels under the mask (and the pixel mask)
+        const pm: ?[]const f32 = if (fr.pix_id != 0) self.mk_host[@intFromEnum(lv)] else null;
         var lit: u32 = 0;
         for (0..fr.pat_h) |r| for (0..fr.pat_w) |c| {
-            if (inMask(fr.mask, @floatFromInt(r), @floatFromInt(c))) lit += 1;
+            const valid = if (pm) |q| q[r * fr.pat_w + c] > 0 else true;
+            if (valid and inMask(fr.mask, @floatFromInt(r), @floatFromInt(c))) lit += 1;
         };
         const auto = s.pca_components == 0;
         const room: u64 = @min(g.lim.max_storage_binding, g.lim.max_buffer) / (@as(u64, total) * 4);
@@ -2704,9 +2894,11 @@ pub const Engine = struct {
         // the sample: 8192 entries, or 8 per component when more (about what the learned
         // components need to be those of the whole dictionary)
         const sample: u32 = @min(total, @max(8192, 8 * k));
-        // (the entries' norms under the noise's weights, which the patterns carry)
-        const wt = if (residual) null else try self.noiseWeights(lv);
-        const key: PcaKey = .{ .sample = sample, .grid = N, .k = k, .auto = auto, .antialias = s.dict_antialias, .epochs = s.pca_epochs, .level = lv, .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = self.weightsHash(lv, wt) };
+        // (the entries' norms under the noise's weights, which the patterns carry, or under the
+        // pixel mask)
+        const wts = if (residual) null else try self.weightsFor(lv);
+        const wt: ?Buf = if (wts) |x| x.buf else null;
+        const key: PcaKey = .{ .sample = sample, .grid = N, .k = k, .auto = auto, .antialias = s.dict_antialias, .epochs = s.pca_epochs, .level = lv, .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = weightsHash(wts) };
         if (p.pca_key) |old| {
             var o = old;
             o.kept = 0;
@@ -2795,10 +2987,9 @@ pub const Engine = struct {
         for ([_]u64{ 0, i.cols - 1, (i.rows - 1) * i.cols, i.rows * i.cols - 1 }, 0..) |cell, c| reach[c] = try self.positionOf(&self.geo, cell, lv);
         // (the patterns come weighted by the noise (noiseWeights): the templates' norms are taken
         // under the same weights)
-        const k = @intFromEnum(lv);
-        const wbuf = if (residual) null else try self.noiseWeights(lv);
-        const wt: ?[]const f32 = if (wbuf != null and self.wt_host[k].len == @as(usize, fr.pat_h) * fr.pat_w) self.wt_host[k] else null;
-        const key: hybrid_mod.Key = .{ .f = f, .n = @intFromEnum(mt.group), .mo = s.hybrid_angles, .kmax = s.hybrid_frequencies, .antialias = s.dict_antialias, .level = @intFromEnum(lv), .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .reach = reach, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = self.weightsHash(lv, wbuf) };
+        const wts = if (residual) null else try self.weightsFor(lv);
+        const wt: ?[]const f32 = if (wts) |x| (if (x.host.len == @as(usize, fr.pat_h) * fr.pat_w) x.host else null) else null;
+        const key: hybrid_mod.Key = .{ .f = f, .n = @intFromEnum(mt.group), .mo = s.hybrid_angles, .kmax = s.hybrid_frequencies, .antialias = s.dict_antialias, .level = @intFromEnum(lv), .serial = p.serial[@intFromEnum(lv)], .h = fr.pat_h, .w = fr.pat_w, .mask = fr.mask, .t = t, .reach = reach, .c = .{ fr.c0[0], fr.c0[1], fr.c0[2], fr.c1[0], fr.c1[1], fr.c1[2], fr.c2[0], fr.c2[1], fr.c2[2] }, .weights = weightsHash(wts) };
         const dict = p.hybridFor(residual);
         if (dict.key) |old| {
             if (std.meta.eql(old, key)) return;
@@ -2996,8 +3187,9 @@ pub const Engine = struct {
                 const chunk: u32 = @intCast(std.math.clamp((64 << 20) / (@as(u64, fr_s.pat_h) * fr_s.pat_w * 4), 64, 16384));
                 try self.prepareDictionary(p, prm.dict_grid);
                 const total: u32 = @intCast(p.dict.len / 4);
-                // (the entries' norms under the noise's weights, which the patterns carry)
-                const wt = if (residual) null else try self.noiseWeights(ls);
+                // (the entries' norms under the noise's weights, which the patterns carry, or the
+                // pixel mask)
+                const wt: ?Buf = if (residual) null else if (try self.weightsFor(ls)) |x| x.buf else null;
                 try self.det.dictBegin(n);
                 var d0: u32 = 0;
                 while (d0 < total) : (d0 += chunk) {
@@ -3354,6 +3546,10 @@ pub const Engine = struct {
         // (a fit's patterns go unweighted: chance is measured for them apart)
         h.update(std.mem.asBytes(&self.unweighted));
         for (self.phases.items) |*p| h.update(std.mem.asBytes(&p.serial));
+        // (the pixel mask the scores are taken under: found before the patterns go up, since it
+        // may read patterns for their average)
+        const lc_mask = (try self.frame(self.levelOf(.score))).pix_id;
+        if (lc_mask != 0) h.update(std.mem.asBytes(&lc_mask));
         const key = h.final() | 1;
         if (key == self.chance_key and self.chance_med.len == n_ph) return;
         self.chance_key = 0;
@@ -4084,11 +4280,11 @@ pub const Engine = struct {
                 error.Cancelled => return err,
                 else => {},
             };
-            const wt = try self.noiseWeights(lv) orelse {
+            const wt = try self.weightsFor(lv) orelse {
                 @memset(out, 1);
                 return;
             };
-            g.read(wt, 0, std.mem.sliceAsBytes(out));
+            g.read(wt.buf, 0, std.mem.sliceAsBytes(out));
             try g.wait();
             return;
         }
@@ -4195,7 +4391,8 @@ pub const Engine = struct {
         const n = cells.len;
         if (quats.len != 4 * n or out.len != n * hw[0] * hw[1]) return error.BadLength;
         try self.prepareMasters(&.{lv});
-        const fr = try self.frame(lv);
+        // (a simulation takes no mask)
+        const fr = try self.geoFrame(lv);
         const poses = try self.gpa.alloc(detector.Pose, n);
         defer self.gpa.free(poses);
         for (cells, 0..) |c, b| {
@@ -4252,7 +4449,7 @@ pub const Engine = struct {
 
         const lv = self.viewLevel(true);
         try self.prepareMasters(&.{lv});
-        const fr = try self.frame(lv);
+        const fr = try self.geoFrame(lv);
         // a chunk's patterns as floats: at most 16 MB
         const chunk: usize = std.math.clamp((16 << 20) / (px * 4), 1, n);
         const poses = try gpa.alloc(detector.Pose, chunk);

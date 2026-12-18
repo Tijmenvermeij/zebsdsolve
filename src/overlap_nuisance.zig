@@ -150,7 +150,7 @@ pub const Model = struct {
             // Trials have a known column count and use only this prefix.
             std.debug.assert(self.k > 0);
             const columns = if (a.mode == 1) 1 else self.k;
-            self.prep.normalize(self.trial.bank, columns * self.fit.n, self.fit.px / self.fit.width, self.fit.width, self.fit.mask);
+            self.prep.normalize(self.trial.bank, columns * self.fit.n, self.fit.px / self.fit.width, self.fit.width, self.fit.mask, null);
         }
     }
     fn proposeTrial(self: *Model, a: Args) void {

@@ -178,6 +178,7 @@ _SIGS = {
     "ze_master_image": ([P, U32, f32p, SZ], I32),
     "ze_pattern_shape": ([P, U32, u32p], I32),
     "ze_pattern": ([P, U64, U32, U32, f32p, SZ], I32),
+    "ze_score_mask": ([P, U32, ctypes.POINTER(ctypes.c_uint8), SZ], I32),
     "ze_nlpar_view": ([P, f32p, f32p, SZ], U32),
     "ze_lattice": ([P, U32, u64p, SZ], I64),
     "ze_pixel_angle": ([P], F64),

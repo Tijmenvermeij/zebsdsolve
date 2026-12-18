@@ -6,7 +6,11 @@
 //   prep_all   a workgroup an image, the whole chain in order: load (as above) and the static
 //              background; the dynamic background (a Gaussian blur, subtracted or divided out);
 //              CLAHE; the band pass (the difference of two blurs); the noise's weights; zero
-//              mean and unit norm under the circular mask. Each stage goes over the image in
+//              mean and unit norm under the circular mask. With a pixel mask (F_MASK: the
+//              pixels above 0 in `wts`) the blurs are normalized convolutions over the pixels
+//              that count, blur(I · m) / blur(m), CLAHE sees the others at the mean of those
+//              that count, and the others end at exactly 0: what they held never reaches a
+//              pixel that counts. Each stage goes over the image in
 //              turn, and the image and its scratch stay in cache from one stage to the next,
 //              where a kernel a stage streamed the whole batch through memory each time.
 
@@ -69,13 +73,15 @@ const F_BANDPASS: u32 = 16u;
 const F_FINE: u32 = 32u;
 const F_WEIGHTS: u32 = 64u;
 const F_NORMALIZE: u32 = 128u;
+const F_MASK: u32 = 256u;
 
 @group(0) @binding(0) var<uniform> pp: PrepP;
 @group(0) @binding(1) var<storage, read> raw: array<u32>;
 @group(0) @binding(2) var<storage, read_write> img: array<f32>;
 // the static background, an image
 @group(0) @binding(3) var<storage, read> other: array<f32>;
-// the noise's weights, an image
+// the noise's weights, an image; with F_MASK, above 0 where a pixel counts (the pixel mask, or
+// the weights times it)
 @group(0) @binding(4) var<storage, read> wts: array<f32>;
 @group(0) @binding(5) var<storage, read_write> hist: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> scr: array<f32>;
@@ -194,6 +200,89 @@ fn deliver(kind: u32, ib: u32, sb: u32, i: u32, v: f32) {
     }
 }
 
+// Whether pixel i of an image counts (F_MASK; every pixel without it).
+fn pvalid(i: u32) -> bool {
+    return (pp.flags & F_MASK) == 0u || wts[i] > 0.0;
+}
+
+// The direct blur under the pixel mask: as blur's direct path, but the rows' sums of g · I · m
+// and of g · m go into grid a side by side (two floats a pixel), the columns sum both, and their
+// ratio is delivered (0 where no pixel that counts is in reach). Separable, as the plain one:
+// the rows' weights do not depend on the column.
+fn blur_direct_masked(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
+    let h = pp.h;
+    let w = pp.w;
+    let ga = sb + pp.at_a;
+    blur_weights(j, lid);
+    let r = i32(pp.blur[j].radius);
+    let wq = (w + 3u) / 4u;
+    for (var q = lid; q < h * wq; q = q + 256u) {
+        let line = (q / wq) * w;
+        let c0 = i32((q % wq) * 4u);
+        var s0 = vec2<f32>(0.0, 0.0);
+        var s1 = vec2<f32>(0.0, 0.0);
+        var s2 = vec2<f32>(0.0, 0.0);
+        var s3 = vec2<f32>(0.0, 0.0);
+        let x0 = max(c0 - r, 0);
+        var g1 = btab[x0 - c0 - 1 + BLUR_MID];
+        var g2 = btab[x0 - c0 - 2 + BLUR_MID];
+        var g3 = btab[x0 - c0 - 3 + BLUR_MID];
+        for (var x = x0; x <= min(c0 + 3 + r, i32(w) - 1); x = x + 1) {
+            let ok = pvalid(line + u32(x));
+            let vm = vec2<f32>(select(0.0, img[ib + line + u32(x)], ok), select(0.0, 1.0, ok));
+            let g0 = btab[x - c0 + BLUR_MID];
+            s0 = s0 + g0 * vm;
+            s1 = s1 + g1 * vm;
+            s2 = s2 + g2 * vm;
+            s3 = s3 + g3 * vm;
+            g3 = g2;
+            g2 = g1;
+            g1 = g0;
+        }
+        let at = ga + 2u * (line + u32(c0));
+        sput2(at, s0);
+        if (c0 + 1 < i32(w)) { sput2(at + 2u, s1); }
+        if (c0 + 2 < i32(w)) { sput2(at + 4u, s2); }
+        if (c0 + 3 < i32(w)) { sput2(at + 6u, s3); }
+    }
+    storageBarrier();
+    let hq = (h + 3u) / 4u;
+    for (var q = lid; q < hq * w; q = q + 256u) {
+        let col = q % w;
+        let r0 = i32((q / w) * 4u);
+        var s0 = vec2<f32>(0.0, 0.0);
+        var s1 = vec2<f32>(0.0, 0.0);
+        var s2 = vec2<f32>(0.0, 0.0);
+        var s3 = vec2<f32>(0.0, 0.0);
+        let y0 = max(r0 - r, 0);
+        var g1 = btab[y0 - r0 - 1 + BLUR_MID];
+        var g2 = btab[y0 - r0 - 2 + BLUR_MID];
+        var g3 = btab[y0 - r0 - 3 + BLUR_MID];
+        for (var y = y0; y <= min(r0 + 3 + r, i32(h) - 1); y = y + 1) {
+            let vm = sget2(ga + 2u * (u32(y) * w + col));
+            let g0 = btab[y - r0 + BLUR_MID];
+            s0 = s0 + g0 * vm;
+            s1 = s1 + g1 * vm;
+            s2 = s2 + g2 * vm;
+            s3 = s3 + g3 * vm;
+            g3 = g2;
+            g2 = g1;
+            g1 = g0;
+        }
+        let at = u32(r0) * w + col;
+        deliver(kind, ib, sb, at, ratio(s0));
+        if (r0 + 1 < i32(h)) { deliver(kind, ib, sb, at + w, ratio(s1)); }
+        if (r0 + 2 < i32(h)) { deliver(kind, ib, sb, at + 2u * w, ratio(s2)); }
+        if (r0 + 3 < i32(h)) { deliver(kind, ib, sb, at + 3u * w, ratio(s3)); }
+    }
+    storageBarrier();
+}
+
+// A normalized convolution's value from its sums (0 where nothing counted).
+fn ratio(s: vec2<f32>) -> f32 {
+    return select(0.0, s.x / s.y, s.y > 0.0);
+}
+
 // Blur j of the image (at ib; its scratch at sb), each pixel's value to deliver(kind).
 //
 // Direct: separable, an invocation blurring four neighbouring pixels along the axis (each pixel
@@ -216,6 +305,10 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
     let s = pp.blur[j].bin;
     let ga = sb + pp.at_a;
     let gb = sb + pp.at_b;
+    if (s == 0u && (pp.flags & F_MASK) != 0u) {
+        blur_direct_masked(j, kind, lid, ib, sb);
+        return;
+    }
     if (s == 0u) {
         blur_weights(j, lid);
         let r = i32(pp.blur[j].radius);
@@ -319,6 +412,18 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
         let i = t / ws;
         let r1 = min((i + 1u) * s, h);
         let c1 = min((jj + 1u) * s, w);
+        if ((pp.flags & F_MASK) != 0u) {
+            // (under the pixel mask: the sum and the count of the pixels that count)
+            var am = vec2<f32>(0.0, 0.0);
+            for (var y = i * s; y < r1; y = y + 1u) {
+                for (var x = jj * s; x < c1; x = x + 1u) {
+                    let ok = pvalid(y * w + x);
+                    am = am + vec2<f32>(select(0.0, img[ib + y * w + x], ok), select(0.0, 1.0, ok));
+                }
+            }
+            sput2(ga + 2u * t, am);
+            continue;
+        }
         var acc = 0.0;
         for (var y = i * s; y < r1; y = y + 1u) {
             for (var x = jj * s; x < c1; x = x + 1u) { acc = acc + img[ib + y * w + x]; }
@@ -421,7 +526,12 @@ fn blur(j: u32, kind: u32, lid: u32, ib: u32, sb: u32) {
             }
             acc = acc + g * sget2(gb + 2u * ((own + u) * w + x));
         }
-        deliver(kind, ib, sb, t, acc.x / acc.y);
+        // (under the pixel mask a pixel with none that counts in reach has a count of 0)
+        if ((pp.flags & F_MASK) != 0u) {
+            deliver(kind, ib, sb, t, ratio(acc));
+        } else {
+            deliver(kind, ib, sb, t, acc.x / acc.y);
+        }
     }
     storageBarrier();
 }
@@ -542,33 +652,63 @@ fn masked(i: u32) -> bool {
     return pp.mask.z <= 0.0 || dr * dr + dc * dc <= pp.mask.z;
 }
 
+// Inside the circle and counting (pvalid).
+fn counts(i: u32) -> bool {
+    return masked(i) && pvalid(i);
+}
+
+// Before CLAHE under the pixel mask: the pixels that do not count at the mean of those that do
+// (over the whole image, as CLAHE takes it), so that neither its extremes nor its histograms
+// depend on what they held.
+fn fill_masked(lid: u32, ib: u32) {
+    let hw = pp.h * pp.w;
+    var acc = vec2<f32>(0.0, 0.0);
+    for (var i = lid; i < hw; i = i + 256u) {
+        if (pvalid(i)) { acc = acc + vec2<f32>(img[ib + i], 1.0); }
+    }
+    let t = reduce_sum(lid, acc);
+    let mean = t.x / max(t.y, 1.0);
+    for (var i = lid; i < hw; i = i + 256u) {
+        if (!pvalid(i)) { img[ib + i] = mean; }
+    }
+    storageBarrier();
+}
+
 // Each pixel's departure from the image's weighted mean under the mask, times its weight (the
 // noise's matched filter, Engine.noiseWeights: the weighted correlation's centring). A plain
 // product would print the weights' own shape on an image whose level is not zero, as CLAHE's is.
 fn weigh(lid: u32, ib: u32) {
     let hw = pp.h * pp.w;
+    let pm = (pp.flags & F_MASK) != 0u;
     var acc = vec2<f32>(0.0, 0.0);
     for (var i = lid; i < hw; i = i + 256u) {
-        if (masked(i)) { acc = acc + wts[i] * vec2<f32>(img[ib + i], 1.0); }
+        if (counts(i)) { acc = acc + wts[i] * vec2<f32>(img[ib + i], 1.0); }
     }
     let t = reduce_sum(lid, acc);
     let mean = t.x / max(t.y, 1e-30);
-    for (var i = lid; i < hw; i = i + 256u) { img[ib + i] = wts[i] * (img[ib + i] - mean); }
+    for (var i = lid; i < hw; i = i + 256u) {
+        // (a pixel that does not count may hold anything: 0, not 0 times it)
+        if (pm) {
+            img[ib + i] = select(0.0, wts[i] * (img[ib + i] - mean), pvalid(i));
+        } else {
+            img[ib + i] = wts[i] * (img[ib + i] - mean);
+        }
+    }
 }
 
-// Zero mean and unit norm under the mask, zero outside it.
+// Zero mean and unit norm under the mask (and the pixel mask), zero outside it.
 fn normalize(lid: u32, ib: u32) {
     let hw = pp.h * pp.w;
     var acc = vec2<f32>(0.0, 0.0);
     for (var i = lid; i < hw; i = i + 256u) {
-        if (masked(i)) { acc = acc + vec2<f32>(img[ib + i], 1.0); }
+        if (counts(i)) { acc = acc + vec2<f32>(img[ib + i], 1.0); }
     }
     let t = reduce_sum(lid, acc);
     let mean = t.x / max(t.y, 1.0);
     var ss = 0.0;
     for (var i = lid; i < hw; i = i + 256u) {
         var v = 0.0;
-        if (masked(i)) { v = img[ib + i] - mean; }
+        if (counts(i)) { v = img[ib + i] - mean; }
         img[ib + i] = v;
         ss = ss + v * v;
     }
@@ -593,7 +733,10 @@ fn prep_all(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
         storageBarrier();
     }
     if ((pp.flags & F_DYNAMIC) != 0u) { blur(0u, 0u, lid, ib, sb); }
-    if ((pp.flags & F_CLAHE) != 0u) { clahe(lid, ib, sb, l); }
+    if ((pp.flags & F_CLAHE) != 0u) {
+        if ((pp.flags & F_MASK) != 0u) { fill_masked(lid, ib); }
+        clahe(lid, ib, sb, l);
+    }
     if ((pp.flags & F_BANDPASS) != 0u) {
         if ((pp.flags & F_FINE) != 0u) { blur(1u, 1u, lid, ib, sb); }
         blur(2u, 2u, lid, ib, sb);

@@ -63,18 +63,20 @@ const F_BANDPASS: u32 = 16;
 const F_FINE: u32 = 32;
 const F_WEIGHTS: u32 = 64;
 const F_NORMALIZE: u32 = 128;
+const F_MASK: u32 = 256;
 
 /// The most scratch one dispatch of prep_all takes; a batch that needs more goes in several.
 const SCRATCH_BYTES: u64 = 64 << 20;
 
 /// A blur of deviation `sigma` pixels on images of h × w, and the scratch floats its two grids
 /// take. A wide one (sigma of 12 pixels or more) is computed from sums over boxes of sigma / 6
-/// pixels (prep.wgsl says how, and how close it comes).
-fn blurOf(sigma: f64, h: u32, w: u32) struct { p: BlurP, a: u64, b: u64 } {
+/// pixels (prep.wgsl says how, and how close it comes). `masked`: a normalized convolution under
+/// the pixel mask, whose direct blur carries sums and weights side by side (twice the grid).
+fn blurOf(sigma: f64, h: u32, w: u32, masked: bool) struct { p: BlurP, a: u64, b: u64 } {
     const s: u32 = @intFromFloat(@floor(sigma / 6));
     if (s < 2) return .{
         .p = .{ .radius = @intFromFloat(@max(1.0, @ceil(3 * sigma))), .k = .{ @floatCast(1.0 / (2 * sigma * sigma)), 0, 0, 0 } },
-        .a = @as(u64, h) * w,
+        .a = @as(u64, h) * w * @as(u64, if (masked) 2 else 1),
         .b = 0,
     };
     // the variances add: the box's, the coarse blur's and the spread's (deviation s)
@@ -122,6 +124,11 @@ pub const Options = struct {
     /// each pixel's weight at the images' size, the last of the filters (Engine.noiseWeights;
     /// null: none)
     weights: ?Buf = null,
+    /// the pixels that count: those above 0 in this image (the pixel mask, or `weights` when
+    /// they are its product with it: Engine.pixelMask; null: every pixel). The blurs are then
+    /// normalized convolutions over them, CLAHE sees the others at their mean, and the others
+    /// end at exactly 0, whatever they held.
+    valid: ?Buf = null,
 };
 
 pub const Prep = struct {
@@ -175,8 +182,9 @@ pub const Prep = struct {
         var a: u64 = 0;
         var b: u64 = 0;
         if (o.static != null) p.flags |= F_STATIC;
+        const masked = o.valid != null;
         if (o.dynamic != .none and o.dynamic_sigma > 0) {
-            const bl = blurOf(o.dynamic_sigma, h, w);
+            const bl = blurOf(o.dynamic_sigma, h, w, masked);
             p.blur[0] = bl.p;
             a = @max(a, bl.a);
             b = @max(b, bl.b);
@@ -197,14 +205,14 @@ pub const Prep = struct {
         }
         if (o.bandpass and o.bp_coarse > 0) {
             if (o.bp_fine > 0.05) {
-                const bl = blurOf(o.bp_fine, h, w);
+                const bl = blurOf(o.bp_fine, h, w, masked);
                 p.blur[1] = bl.p;
                 a = @max(a, bl.a);
                 b = @max(b, bl.b);
                 fine = @as(u64, h) * w;
                 p.flags |= F_FINE;
             }
-            const bl = blurOf(o.bp_coarse, h, w);
+            const bl = blurOf(o.bp_coarse, h, w, masked);
             p.blur[2] = bl.p;
             a = @max(a, bl.a);
             b = @max(b, bl.b);
@@ -212,6 +220,10 @@ pub const Prep = struct {
         }
         if (o.weights != null) p.flags |= F_WEIGHTS;
         if (o.normalize) p.flags |= F_NORMALIZE;
+        if (masked) p.flags |= F_MASK;
+        // (one image at binding 4 serves both: the weights, when given, are the pixel mask's
+        // product, above 0 exactly where it counts)
+        if (o.weights != null and o.valid != null) std.debug.assert(o.weights.?.id == o.valid.?.id);
         if (p.pixel == 3 and p.flags == 0) return;
         p.at_fine = 0;
         p.at_a = @intCast(fine);
@@ -236,7 +248,7 @@ pub const Prep = struct {
                 (raw orelse d).at(1),
                 img.at(2),
                 (o.static orelse d).at(3),
-                (o.weights orelse d).at(4),
+                (o.weights orelse (o.valid orelse d)).at(4),
                 self.hist.at(5),
                 self.scratch.at(6),
             });
@@ -248,9 +260,10 @@ pub const Prep = struct {
         self.chain(null, 0, img, n, h, w, o);
     }
 
-    /// Normalize already prepared images under the mask.
-    pub fn normalize(self: *Prep, img: Buf, n: u32, h: u32, w: u32, mask: [3]f32) void {
-        self.filter(img, n, h, w, .{ .mask = mask });
+    /// Normalize already prepared images under the mask (and the pixels `valid` marks, when
+    /// given: Options.valid).
+    pub fn normalize(self: *Prep, img: Buf, n: u32, h: u32, w: u32, mask: [3]f32, valid: ?Buf) void {
+        self.filter(img, n, h, w, .{ .mask = mask, .valid = valid });
     }
 
     fn msPipe(self: *Prep, comptime entry: []const u8) u32 {

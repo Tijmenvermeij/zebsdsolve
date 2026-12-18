@@ -360,6 +360,16 @@ class Solver:
         self._check(self._lib.ze_pattern(self._e, int(cell), stage, int(full), _ptr(out, _n.f32p), out.size), "pattern")
         return out.reshape(h, w)
 
+    def score_mask(self, full=False):
+        """The pixels a pattern is scored under, (h, w) bool at the reduced size (the `binning`
+        setting) or (`full`) the stored one: the circular mask (`mask`, `mask_radius`) and the
+        pixel mask (`mask_dead`, `mask_shadow`, found from the scan's stored static background or
+        the patterns' average)."""
+        h, w = self.shape(full)
+        out = np.empty(h * w, np.uint8)
+        self._check(self._lib.ze_score_mask(self._e, int(full), out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), out.size), "score_mask")
+        return out.reshape(h, w).astype(bool)
+
     def nlpar_view(self):
         """What averaging with its neighbours (`nlpar`) did to the pattern `pattern` last
         returned: a dict with its `noise` as stored (standard deviation a pixel), the share of

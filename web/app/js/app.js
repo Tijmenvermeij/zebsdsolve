@@ -1658,8 +1658,16 @@ async function fileSimOf(cell, full) {
   return u.sim;
 }
 
-/** The mask the engine scores under (settings mask, mask_radius), for an h × w pattern. */
-function scoreMask(h, w) {
+/** The mask the engine scores under for an h × w pattern: the circle (settings mask, mask_radius)
+ *  and the pixel mask (mask_dead, mask_shadow), as the engine has them; the circle alone when the
+ *  engine cannot say. */
+async function scoreMask(h, w, full) {
+  if (st.ze.scoreMask) {
+    try {
+      const m = await st.ze.scoreMask(full);
+      if (m.length === h * w) return m;
+    } catch { /* (the circle below) */ }
+  }
   const s = st.settings;
   const mask = new Uint8Array(h * w).fill(1);
   if (s.mask) {
@@ -1764,8 +1772,9 @@ async function showCell(forcePrimary = false, primarySeedAvailable = true) {
       if (st.noise) { showNoise(); showBg(); }
     }
     // the mask the engine scores under
-    const mask = scoreMask(h, w);
-    drawGray($("pat-exp"), exp, w, h, stage === "filtered" ? { mask } : {});
+    const mask = stage === "filtered" ? await scoreMask(h, w, full) : null;
+    if (run !== st.showRun) return false;
+    drawGray($("pat-exp"), exp, w, h, mask ? { mask } : {});
     drawPc();
     showNlpar(exp.nlpar);
     const win = `${2 * s.nlpar_radius + 1} × ${2 * s.nlpar_radius + 1}${s.nlpar_iterations > 1 ? `, ${s.nlpar_iterations} passes` : ""}`;

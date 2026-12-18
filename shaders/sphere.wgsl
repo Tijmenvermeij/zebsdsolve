@@ -30,6 +30,8 @@ struct SphP {
     grid_x: u32,
     // 1: subtract the window mean   2: scale to unit harmonic norm
     // 4: project the window itself (ones) instead of a pattern
+    // 8: with 4, the window is the pixel mask in `pats` (one image), read bilinearly; its area
+    //    is the mask's
     flags: u32,
     pad0: u32,
     pad1: u32,
@@ -85,7 +87,7 @@ fn sample(b: u32, y: u32, j: u32) -> vec2<f32> {
         if (row >= 0.0 && row <= hmax && col >= 0.0 && col <= wmax && (sp.mask.z <= 0.0 || dr * dr + dc * dc <= sp.mask.z)) {
             w = 1.0;
             val = 1.0;
-            if ((sp.flags & 4u) == 0u) {
+            if ((sp.flags & 4u) == 0u || (sp.flags & 8u) != 0u) {
                 let r0 = min(u32(row), sp.pat_h - 2u);
                 let q0 = min(u32(col), sp.pat_w - 2u);
                 let fr = row - f32(r0);
@@ -254,7 +256,10 @@ fn sh_norm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     if (lid == 0u) {
         // (the window's area and mean here rather than in rings, which binds six buffers)
         let tot = window_sums(b, sums_chunks());
-        stats[b * 4u] = tot.y * TAU / f32(sp.n_phi);
+        // (a pixel mask's window: its own area, ∫ bilinear mask)
+        var area = tot.y;
+        if ((sp.flags & 8u) != 0u) { area = tot.x; }
+        stats[b * 4u] = area * TAU / f32(sp.n_phi);
         stats[b * 4u + 1u] = window_mean(tot);
         stats[b * 4u + 2u] = nrm;
         stats[b * 4u + 3u] = alm[b * sp.n_pairs].x;

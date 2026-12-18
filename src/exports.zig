@@ -485,6 +485,16 @@ export fn ze_pattern(e: *Engine, cell: u64, processed: u32, full: u32, out: [*]f
     return 0;
 }
 
+/// The pixels a pattern is scored under, reduced or (`full`) at stored size, as h × w bytes
+/// (ze_pattern_shape): 1 where a pixel counts, 0 where it does not: the circular mask (settings
+/// mask, mask_radius) and the pixel mask (mask_dead, mask_shadow; finding it may read
+/// patterns).
+export fn ze_score_mask(e: *Engine, full: u32, out: [*]u8, len: usize) i32 {
+    e.cancel.set(false);
+    e.scoreMask(e.viewLevel(full != 0), out[0..len]) catch |err| return failed(e, "score_mask", err);
+    return 0;
+}
+
 /// What averaging with its neighbours did to the pattern ze_pattern last returned: its noise
 /// as stored (standard deviation a pixel), the share of that noise the average keeps and the
 /// share of the average that is the pattern itself into `out`; the average's shares of the
@@ -1209,9 +1219,19 @@ export fn ze_overlap_phase_moments(e: *Engine, out: [*]f64, len: usize) i32 {
     return 0;
 }
 
+/// Overlap fits do not take the pixel mask yet (overlap.wgsl, overlap_nuisance.wgsl): refused
+/// while one is in use, rather than fitted on pixels the rest of the engine leaves out.
+fn refusePixelMask(e: *Engine, what: []const u8) ?i32 {
+    const active = e.pixelMaskActive() catch |err| return failed(e, what, err);
+    if (!active) return null;
+    e.fail("{s}: the pixel mask (mask_dead, mask_shadow) is not supported by overlap fits yet; turn it off to fit overlaps", .{what});
+    return -1;
+}
+
 /// Five images of one cell's fit (overlap_profile.inspect) at the frozen blur/gain parameters.
 export fn ze_overlap_inspect(e: *Engine, cell: u64, components: [*]const engine.overlap.Component, n: usize, selected: u32, theta: [*]const f32, theta_len: usize, out: [*]f32, len: usize) i32 {
     e.cancel.set(false);
+    if (refusePixelMask(e, "overlap_inspect")) |r| return r;
     if (theta_len != 7 or n == 0 or n > 4 or selected >= n) return failed(e, "overlap_inspect", error.BadLength);
     const lo = [_]f32{ 0, -1.386295, 0.25, 0.6, 0.6, -0.15, -0.15 };
     const hi = [_]f32{ 5, 1.386295, 8, 1.4, 1.4, 0.15, 0.15 };
@@ -1244,6 +1264,7 @@ export fn ze_overlap_profile_trace_capacity(e: *Engine, n: usize, k: u32, keep_n
 export fn ze_overlap_cells(e: *Engine, cells: [*]const u64, n: usize, k: u32, primary: u32, optimize: u32, keep_n: u32, out: [*]engine.overlap.Component, len: usize, states: [*]engine.overlap.State, state_len: usize, progress: [*]engine.overlap.Progress, progress_len: usize, theta: [*]engine.overlap_nuisance.Theta, theta_len: usize, norms: [*]f32, norms_len: usize, winner_ranks: [*]i32, rank_len: usize, options: *const engine.overlap_profile.WireOptions, source_q: [*][4]f32, source_len: usize, events: [*]engine.overlap_profile.Event, event_capacity: usize, event_count: *usize) i32 {
     const residual = e.takeOverlapSearch();
     event_count.* = 0;
+    if (refusePixelMask(e, "overlap_cells")) |r| return r;
     if (primary > 1 or optimize > 1 or k == 0 or k > 4 or keep_n == 0 or keep_n > 8) return failed(e, "overlap_cells", error.BadFlags);
     if (options.size != @sizeOf(engine.overlap_profile.WireOptions) and options.size != @sizeOf(engine.overlap_profile.WireStageOptions)) return failed(e, "overlap_cells", error.BadProfileOptions);
     const decoded = engine.overlap_profile.Options.decode(options, k) orelse return failed(e, "overlap_cells", error.BadProfileOptions);

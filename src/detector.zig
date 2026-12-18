@@ -141,13 +141,23 @@ pub const Detector = struct {
     /// decoy items, and their mutual information (draw-major)
     decoys: Buf = .{},
     chance: Buf = .{},
+    /// bound in place of a pixel mask when there is none
+    dummy: Buf = .{},
 
     pub fn init(g: *Gpu) Detector {
         return .{ .g = g };
     }
 
     pub fn deinit(self: *Detector) void {
-        inline for (.{ "poses", "sims", "part", "sums", "state", "score", "dict_best", "decoys", "chance" }) |f| self.g.release(&@field(self, f));
+        inline for (.{ "poses", "sims", "part", "sums", "state", "score", "dict_best", "decoys", "chance", "dummy" }) |f| self.g.release(&@field(self, f));
+    }
+
+    /// The pixel mask of a frame, as the kernels that take it bind it (slot 23; detector.wgsl lit):
+    /// a small stand-in without one, which they then do not read.
+    fn pixAt(self: *Detector, fr: Frame) Bind {
+        if (fr.pix_id != 0) return fr.pix.at(23);
+        self.g.ensure(&self.dummy, 16);
+        return self.dummy.at(23);
     }
 
     fn pipe(self: *Detector, comptime entry: []const u8) u32 {
@@ -164,7 +174,8 @@ pub const Detector = struct {
             .pat_w = fr.pat_w,
             .side = m.side,
             .n_chunks = std.math.clamp((hw + self.chunk_px - 1) / @max(self.chunk_px, 1), 1, 1024),
-            .c0 = .{ fr.c0[0], fr.c0[1], fr.c0[2], 0 },
+            // (.w: 1 when the pixel mask counts, detector.wgsl lit)
+            .c0 = .{ fr.c0[0], fr.c0[1], fr.c0[2], if (fr.pix_id != 0) 1 else 0 },
             .c1 = .{ fr.c1[0], fr.c1[1], fr.c1[2], 0 },
             .c2 = .{ fr.c2[0], fr.c2[1], fr.c2[2], 0 },
             .mask = .{ fr.mask[0], fr.mask[1], fr.mask[2], 0 },
@@ -219,7 +230,7 @@ pub const Detector = struct {
             const f = Gpu.flat((n * p.n_chunks + self.wg - 1) / self.wg);
             ps.grid_x = f[0];
             const pipe_id = self.g.pipelineWith("detector/sums", shaders.sums_wg, self.wg, shaders.detector_body, "sums") catch gpu_mod.NO_PIPE;
-            self.g.dispatch(pipe_id, f[0], f[1], 1, &.{ self.g.uniform(0, std.mem.asBytes(&ps)), self.poses.at(2), pats.at(3), self.part.at(5), m.grad.at(21) });
+            self.g.dispatch(pipe_id, f[0], f[1], 1, &.{ self.g.uniform(0, std.mem.asBytes(&ps)), self.poses.at(2), pats.at(3), self.part.at(5), m.grad.at(21), self.pixAt(fr) });
         }
         self.run("sums_reduce", p, (n * NS + 63) / 64, &.{ self.part.at(6), self.sums.at(7) });
     }
@@ -245,7 +256,7 @@ pub const Detector = struct {
         const f = Gpu.flat(p.n_items * nq);
         p.grid_x = f[0];
         const pipe_id = self.g.pipelineWith("detector/" ++ entry, shaders.sums_wg, self.wg, shaders.detector_body, entry) catch gpu_mod.NO_PIPE;
-        var all: [5]Bind = undefined;
+        var all: [6]Bind = undefined;
         all[0] = self.g.uniform(0, std.mem.asBytes(&p));
         all[1] = self.part.at(5);
         @memcpy(all[2..][0..binds.len], binds);
@@ -270,7 +281,7 @@ pub const Detector = struct {
         var p = self.refineParams(.{}, fr, 1, o);
         p.flags = REFINE_CONDITIONAL | @as(u32, @intFromBool(last));
         p.t0[3] = o.max_total;
-        p.n_chunks = self.rotSums("sums_conditional_rot", p, &.{ target.at(3), transformed.at(12) });
+        p.n_chunks = self.rotSums("sums_conditional_rot", p, &.{ target.at(3), transformed.at(12), self.pixAt(fr) });
         self.run("refine_rot_step", p, 1, &.{ self.part.at(6), self.state.at(9), self.poses.at(10) });
     }
 
@@ -286,12 +297,12 @@ pub const Detector = struct {
         var it: u32 = 0;
         while (it <= o.iters) : (it += 1) {
             var ps = p;
-            ps.n_chunks = self.rotSums("sums_rot", p, &.{ self.poses.at(2), pats.at(3), m.grad.at(21) });
+            ps.n_chunks = self.rotSums("sums_rot", p, &.{ self.poses.at(2), pats.at(3), m.grad.at(21), self.pixAt(fr) });
             ps.flags = if (it == o.iters) 1 else 0;
             // (a workgroup an item: its sums added up, then its step)
             self.run("refine_rot_step", ps, n, &.{ self.part.at(6), self.state.at(9), self.poses.at(10) });
         }
-        if (o.nmi) self.run("nmi", p, n, &.{ m.buf.at(1), self.poses.at(2), pats.at(3), self.score.at(11) });
+        if (o.nmi) self.run("nmi", p, n, &.{ m.buf.at(1), self.poses.at(2), pats.at(3), self.score.at(11), self.pixAt(fr) });
         var pc = p;
         pc.flags = o.stamp;
         self.run("collect", pc, (n + 63) / 64, &.{ self.state.at(14), self.score.at(15), records.at(16) });
@@ -320,7 +331,7 @@ pub const Detector = struct {
             p.dict0 = 0;
             self.run("decoy", p, (n + 63) / 64, &.{ self.poses.at(2), self.decoys.at(10) });
             p.dict0 = @intCast(d * n);
-            self.run("nmi", p, n, &.{ m.buf.at(1), self.decoys.at(2), pats.at(3), self.chance.at(11) });
+            self.run("nmi", p, n, &.{ m.buf.at(1), self.decoys.at(2), pats.at(3), self.chance.at(11), self.pixAt(fr) });
         }
     }
 
@@ -367,7 +378,8 @@ pub const Detector = struct {
     /// 27 simulations over its grid step, when `jac` (per entry, the orientation's change over a
     /// third of a step along each of the grid's three axes) is given, else at its orientation
     /// alone. Their mean and norm are taken under the noise's weights `wt` when given (the
-    /// patterns carry them: Engine.noiseWeights).
+    /// patterns carry them: Engine.noiseWeights), or the pixel mask's 0 and 1 (Engine.weightsFor),
+    /// and they are 0 where `wt` is.
     pub fn dictSims(self: *Detector, m: MasterGpu, fr: Frame, t: [3]f32, dict_q: Buf, jac: ?Buf, wt: ?Buf, n: u32, dict0: u32) void {
         const hw: u64 = @as(u64, fr.pat_h) * fr.pat_w;
         self.g.ensure(&self.sims, n * hw * 4);
