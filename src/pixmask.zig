@@ -93,7 +93,8 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
             const p95 = vals.items[@intFromFloat(@floor(0.95 * @as(f64, @floatFromInt(vals.items.len - 1))))];
             const t = o.level * p95;
             out.threshold = t;
-            // candidates, and what reaches the pattern's edge through them (dead pixels pass)
+            // candidates, and what reaches the pattern's edge through them (dead pixels pass on the edge only:
+            // gaps that cross the detector must not carry the shadow inwards)
             const cand = try gpa.alloc(bool, n);
             defer gpa.free(cand);
             for (sm, dead, cand) |v, d, *k| k.* = !d and v < t;
@@ -120,7 +121,10 @@ pub fn detect(gpa: std.mem.Allocator, ref: []const f32, h: u32, w: u32, o: Optio
                     if (c + 1 < w) p + 1 else null,
                 };
                 for (nb) |q_| if (q_) |q| {
-                    if (!seen[q] and (cand[q] or dead[q])) {
+                    const qr = q / w;
+                    const qc = q % w;
+                    const edge = qr == 0 or qr + 1 == h or qc == 0 or qc + 1 == w;
+                    if (!seen[q] and (cand[q] or (dead[q] and edge))) {
                         seen[q] = true;
                         try stack.append(gpa, q);
                     }
@@ -307,6 +311,22 @@ test "shadow: the 0.5 contour from the border, not a dark island inside" {
     for (45..52) |r| for (45..52) |c| try testing.expectEqual(@as(u8, 1), f.valid[r * 64 + c]);
     // the far corner is lit
     try testing.expectEqual(@as(u8, 1), f.valid[60 * 64 + 60]);
+    try testing.expectEqual(@as(u8, 0), f.valid[0]);
+}
+
+test "shadow: a dark patch on a gap is not reached along the gap" {
+    const gpa = testing.allocator;
+    const ref = try synthetic(gpa, false);
+    defer gpa.free(ref);
+    // a patch at 0.2 of the light, radius 6 about (40, 37): it touches column 32
+    for (0..64) |r| for (0..64) |c| {
+        const dr = @as(f64, @floatFromInt(r)) - 40;
+        const dc = @as(f64, @floatFromInt(c)) - 37;
+        if (dr * dr + dc * dc <= 36 and ref[r * 64 + c] > 0) ref[r * 64 + c] *= 0.2;
+    };
+    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 0 });
+    defer gpa.free(f.valid);
+    try testing.expectEqual(@as(u8, 1), f.valid[40 * 64 + 37]);
     try testing.expectEqual(@as(u8, 0), f.valid[0]);
 }
 
