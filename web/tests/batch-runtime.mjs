@@ -420,4 +420,27 @@ for (const foreignContent of [false, true]) {
   assert.equal(calls.find(x => x[0] === "open")[2].hints.oxford_patterns, "unprocessed");
   assert.equal(journal(job).opening_hints.oxford_patterns, "unprocessed");
 }
+// An .h5oina the scan's orientations rule out is left out: the job completes on its .h5 and
+// the queue goes on.
+{
+  const engineOptions = { scan: { format: "Oxford h5oina" } };
+  let refusals = 0;
+  const { queue, counts, directory } = fixture({ engineOptions, artifacts: async function* (engine, job, completed) {
+    for (const suffix of [".h5", ".h5oina", "_IPF-Z.png", "_NCC.png"]) {
+      const name = job.outputStem + suffix;
+      if (completed.has(name)) continue;
+      if (suffix === ".h5oina") { refusals++; yield { name, withheld: "no frame" }; } else yield { name, data: name };
+    }
+  } });
+  const input = spec(); input.scanInfo.format = "Oxford h5oina";
+  const first = queue.add(input), second = queue.add(input); assert.ok(directory);
+  await queue.run();
+  assert.equal(queue.error, null); assert.equal(counts.index, 2); assert.equal(refusals, 2);
+  for (const job of [first, second]) {
+    assert.equal(job.status, "complete"); assert.equal(job.error, null);
+    assert.deepEqual([...job._folder.entries.keys()].sort(), [".h5", "_IPF-Z.png", "_NCC.png", ".json"].map(x => job.outputStem + x).sort());
+    assert.equal(journal(job).batch.status, "complete"); assert.ok(journal(job).batch.outputs.every(entry => entry.complete));
+    assert.match(journal(job).warnings[0], /^\.h5oina not written; results are in .*\.h5\. no frame$/);
+  }
+}
 console.log("Batch runtime: per-job destinations, five-file journals, frozen replay, concurrency, cancellation and guarded retries passed.");

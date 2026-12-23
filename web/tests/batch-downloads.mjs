@@ -136,6 +136,15 @@ async function readZip(blob) {
   assert.equal(job.outputs[0].handle.closes, 1); assert.equal((await readZip(job.archive.blob)).length, 5);
 }
 {
+  // An output withheld for the scan is not missed from the ZIP.
+  const f = fixture(), job = f.queue.add(spec());
+  f.queue.artifacts = async function* (engine, job) {
+    for (const suffix of [".h5", ".ang", "_IPF-Z.png", "_NCC.png"]) yield { name: job.outputStem + suffix, ...(suffix === ".ang" ? { withheld: "no frame" } : { data: "data" }) };
+  };
+  f.queue.setDownloads(true); await f.queue.run();
+  assert.equal(job.status, "complete"); assert.equal((await readZip(job.archive.blob)).length, 4);
+}
+{
   let packs = 0;
   const f = fixture({ adapterOptions: { pack: async members => { if (++packs === 1) throw new Error("packing interrupted"); return createStoreZip(members); } } });
   const job = f.queue.add(spec()); f.queue.setDownloads(true); await f.queue.run(); assert.equal(job.status, "export-pending"); assert.equal(f.counters.indices, 1);

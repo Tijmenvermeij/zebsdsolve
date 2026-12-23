@@ -46,18 +46,6 @@ pub const cs1: Frame = .{ .axes = .{ 2, -1, 3 }, .active = false, .crystal = .x_
 pub var last_found: []const u8 = "";
 var last_found_buf: [160]u8 = undefined;
 
-/// Whether `f` writes this engine's phases as `g` does: the same sample axes and direction, and
-/// for each phase the same crystal axes on its cell (on an orthogonal cell the four agree).
-fn sameAs(f: Frame, g: Frame, e: *Engine) bool {
-    if (!std.mem.eql(i8, &f.axes, &g.axes) or f.active != g.active) return false;
-    for (e.phases.items) |p| {
-        const a = f.crystalOf(p.master.lattice) orelse return false;
-        const b = g.crystalOf(p.master.lattice) orelse return false;
-        if (rot.angleBetween(a, b) > 1e-6) return false;
-    }
-    return true;
-}
-
 /// The datasets of the acquisition's Data group that are its own indexing, written anew.
 const replaced = [_][]const u8{ "Euler", "Phase", "Error", "Pattern Center X", "Pattern Center Y", "Detector Distance" };
 /// Its other measures of its indexing, which the engine does not give: kept, their values
@@ -298,9 +286,9 @@ pub fn write(e: *Engine) ![]u8 {
     // the convention: found from the acquisition's own orientations unless one is set (what the
     // file's angles mean is the acquisition's, and nothing else says it)
     // (resolved here, not installed: writing this file leaves the frame of the next export alone)
-    // (where they do not tell one clearly: Oxford's own when the best is Oxford's or none could
-    // be told, and /zebsdsolve says which; refused when the best is another, which writing
-    // Oxford's could put half a turn off)
+    // (where they do not tell one clearly: Oxford's own, and /zebsdsolve says so; refused when
+    // they lie near another convention and away from Oxford's, which writing Oxford's could
+    // put half a turn off)
     var frame = e.convention;
     var unclear: ?[]const u8 = null;
     var why: [256]u8 = undefined;
@@ -308,11 +296,17 @@ pub fn write(e: *Engine) ![]u8 {
         if (e.identifyFrameUsing(null, e.res.phase, false)) |got| {
             if (got.clear) {
                 frame = got.found.frame;
+            } else if (got.found.axesClear()) {
+                // (told but for crystal axes that only other phases need: Oxford's, unless
+                // the phases that told it have others)
+                frame = got.found.frame;
+                if (got.found.expect_crystal) frame.crystal = cs1.crystal;
             } else {
+                const refused = got.found.contradictsExpected();
                 var fw = std.Io.Writer.fixed(&last_found_buf);
-                got.found.frame.describe(&fw) catch {};
+                (if (refused) got.found.rival else got.found.frame).describe(&fw) catch {};
                 last_found = fw.buffered();
-                if (!sameAs(got.found.frame, cs1, e)) return error.ConventionUnclearAndNotOxfords;
+                if (refused) return error.ConventionUnclearAndNotOxfords;
                 unclear = std.fmt.bufPrint(&why, "found {s} at a median {d:.2}°, {d:.2}° under the next convention: not clearly", .{ last_found, got.found.median_deg, got.found.runner_up_deg }) catch "found Oxford's, not clearly";
             }
         } else |err| switch (err) {

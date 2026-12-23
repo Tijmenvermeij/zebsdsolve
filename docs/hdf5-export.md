@@ -62,11 +62,11 @@ what it copies, replaces and leaves out. The fork keeps three changes to it:
 the indexed region alone is written (cells outside it are unindexed), the
 masters are listed as phases 1..N with the Laue group the export declares,
 and where the acquisition's own orientations do not tell their convention
-clearly, Oxford's CS1 is written when the best found is CS1 or none could be
-found (too few cells), and `zebsdsolve/Convention Source` names the frame
-found or the error; when the best found is another convention (an unturned
-map giving CS1 turned half round, say) the export is refused, naming it, and
-a convention can be set instead. `zebsdsolve` holds upstream's
+clearly, Oxford's CS1 is written and `zebsdsolve/Convention Source` names the
+frame found or the error; when they contradict CS1 (an unturned map giving it
+turned half round, say) the export is refused, naming the frame found, and
+a convention can be set instead; a batch job then completes without the
+`.h5oina`, its results in the `.h5`. `zebsdsolve` holds upstream's
 contents: version, convention, NCC/NMI/Z, sweep, pattern centre, plane, what
 was left out and `OriginalCalibration`. Candidates, selected snapshots,
 settings, geometry and provenance JSON stay in the EMSphInx `.h5` (and the

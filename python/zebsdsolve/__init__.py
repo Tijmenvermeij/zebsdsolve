@@ -955,7 +955,8 @@ class Solver:
         within 2°), `median_deg`, `runner_up_deg` (the best other convention's median: how
         clearly this one was told), `matched` (the reference's label for each phase),
         `installed` (the .ctf and .h5oina take the convention when it was told clearly: median under 5°,
-        and the best other's at least twice that and 5° more), and the misorientation left
+        the best other's at least twice that and 5° more, on phases with
+        at least half the matching cells; phases that fit no convention are left out), and the misorientation left
         between the reference and these results, which no convention removes and nothing
         applies: `misorientation` (rotation vector, radians, about the engine's x toward the
         detector, y the tilt axis, z out of the surface: the rotation of the sample axes that

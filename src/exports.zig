@@ -25,7 +25,7 @@ fn failed(e: *Engine, what: []const u8, err: anyerror) i32 {
     if (err == error.UnsupportedHdf5 and scan_mod.last_why.len != 0) {
         e.fail("{s}: this HDF5 file uses a feature the reader does not cover: {s}", .{ what, scan_mod.last_why });
     } else if (err == error.ConventionUnclearAndNotOxfords) {
-        e.fail("{s}: the acquisition's orientations tell no convention clearly, and the best, {s}, is not Oxford's (CS1); set one (frame) to write it", .{ what, @import("h5oina.zig").last_found });
+        e.fail("{s}: the acquisition's orientations contradict Oxford's convention (CS1) and tell no other clearly (the best is {s}); set one (frame) to write it", .{ what, @import("h5oina.zig").last_found });
     } else if (err == error.MasterRefused) {
         e.fail("{s}: {s}", .{ what, @import("master.zig").last_why });
     } else e.fail("{s}: {s}", .{ what, @errorName(err) });

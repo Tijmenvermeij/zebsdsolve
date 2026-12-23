@@ -592,7 +592,7 @@ class StoredOrientations(unittest.TestCase):
         self.assertIn("X +y Y -x Z +z, passive, X||a* Z||c", conv)
         self.assertIn("TooFewCommonCells", said)
         turned = {"axes": [-2, 1, 3], "active": False, "crystal": "x_astar_z_c"}
-        with self.assertRaisesRegex(Exception, r"the best, X -y Y \+x Z \+z, passive, X\|\|a\* Z\|\|c, is not Oxford's"):
+        with self.assertRaisesRegex(Exception, r"contradict Oxford's .*the best is X -y Y \+x Z \+z, passive, X\|\|a\* Z\|\|c\)"):
             oxford_export(noisy("unclear-turned", turned, 9.0), Path(self.tmp.name) / "unclear-turned.h5oina")
         self.assertFalse((Path(self.tmp.name) / "unclear-turned.h5oina").exists())
 

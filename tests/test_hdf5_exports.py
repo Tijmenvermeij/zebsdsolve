@@ -277,6 +277,27 @@ class Exports(unittest.TestCase):
         write_emsphinx(target, s)
         with h5py.File(target) as f: self.assertEqual(f['Scan 2/EBSD/Data/Phase'][1], 0)
 
+    def test_phases_the_acquisition_did_not_have_leave_its_convention_told(self):
+        """Cells of phases the acquisition called something else do not outvote those that fit."""
+        s = Solver()
+        self.addCleanup(s.close)
+        s.configure(static_background='none', dynamic_background='none', mask=False, master_smooth=0,
+                    bandwidth=24, refine_iters=3, batch=8, toy_rows=8, toy_cols=8, toy_height=32,
+                    toy_width=40, toy_counts=0, toy_grains=12)
+        for master in self.master_paths: s.add_phase(master)
+        s.synthesize(); s.index()
+        phase = s.results()['phase'].reshape(-1)
+        self.assertGreaterEqual(min(np.sum(phase == 0), np.sum(phase == 1)), 8)
+        known = int(np.argmax(np.bincount(phase[phase >= 0])))
+        # Oxford's sample axes: X along the engine's y, so phi1 a quarter turn less.
+        euler = s.results()['euler'].reshape(-1, 3) - [np.pi/2, 0, 0]
+        euler[phase != known] = [1.1, .7, .4]
+        found = s.identify_frame(euler, np.ones(len(phase), int))
+        self.assertEqual(found['cells'], np.sum(phase == known))
+        self.assertLess(found['median_deg'], .1)
+        self.assertEqual(found['frame']['axes'], [2, -1, 3])
+        self.assertFalse(found['frame']['active'])
+
     def test_unresolved_frame_and_source_overwrite_fail_before_write(self):
         # Patterns made in memory are no Oxford acquisition to copy.
         target=self.out/'blocked.h5oina'
