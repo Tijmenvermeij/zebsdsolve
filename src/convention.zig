@@ -114,7 +114,6 @@ pub const Frame = struct {
     pub fn mapAxes(self: Frame, signs: [2]i32) MapAxes {
         return .{ .columns = along(self.axes, 2, signs[0]), .rows = along(self.axes, 1, signs[1]) };
     }
-
 };
 
 /// A frame's sample axis each of a map's directions runs along: 1 X, 2 Y, 3 Z, negative the
@@ -212,6 +211,8 @@ fn crystalRotation(axes: CrystalAxes, lattice: ?[6]f64) ?Quat {
 pub const Reference = struct {
     euler: []const f64,
     phase: []const i32,
+    /// the convention the maker is known to write, to weigh what is found against
+    expect: ?Frame = null,
 };
 
 /// What `identify` needs of a phase: the rotations its master obeys and its cell.
@@ -224,14 +225,33 @@ pub const max_phases = 16;
 
 pub const Found = struct {
     frame: Frame = .{},
-    /// cells compared: indexed in both, with matching phases
+    /// cells compared: indexed in both, with matching phases, of the phases that tell the
+    /// convention (of all of them where none does)
     cells: u32 = 0,
+    /// the phases that tell it: their median is under `tells_deg` in it. A phase the reference
+    /// did not have is compared with whatever it called those cells, and fits no convention.
+    told: [max_phases]bool = @splat(false),
+    /// the matching cells of every phase, and those of phases that fit another convention so
+    /// and not this one
+    matching: u32 = 0,
+    against: u32 = 0,
+    /// whether the phases that tell it also tell the crystal's axes (cubic ones cannot, and
+    /// another phase of the engine's may need them)
+    crystal_told: bool = false,
     /// of those, the fraction within 2° in the convention, and the median (degrees)
     within: f64 = 0,
     median_deg: f64 = 180,
     /// each phase's median under the best other convention, averaged (degrees): how clearly
     /// this one was told
     runner_up_deg: f64 = 180,
+    /// The convention whose lead over `Reference.expect` is largest, and that lead: the share of
+    /// the cells clearly nearer in it, less the share clearly nearer in the expected one
+    /// (`clearlyNearer`), over the phases that tell a convention and the largest.
+    rival: Frame = .{},
+    rival_lead: f64 = 0,
+    /// whether the expected convention's crystal axes give the phases that tell this one the
+    /// orientations its own do
+    expect_crystal: bool = false,
     /// for each phase, the reference's label it was compared with (−1: none)
     matched: [max_phases]i32 = @splat(-1),
     /// The misorientation left between the reference and this engine's orientations, as the
@@ -244,7 +264,27 @@ pub const Found = struct {
     misorientation_cols: [3]f64 = @splat(0),
     /// the cells it was measured on
     misorientation_cells: u32 = 0,
+
+    /// Told clearly, but for the crystal's axes: a median under 5°, the next convention's at
+    /// least twice that and 5° more, half the matching cells or more, and few in phases that
+    /// fit another convention (a small phase can fit one by chance).
+    pub fn axesClear(f: *const Found) bool {
+        return f.median_deg < tells_deg and f.runner_up_deg >= 2 * f.median_deg + 5 and
+            2 * @as(u64, f.cells) >= f.matching and 2 * @as(u64, f.against) <= f.cells;
+    }
+    pub fn clear(f: *const Found) bool {
+        return f.axesClear() and f.crystal_told;
+    }
+    /// Whether the cells speak against `Reference.expect`: a fifth of them, net, lie clearly
+    /// nearer in one other convention. Misindexed cells lie as often near either, and count for
+    /// neither, however many they are.
+    pub fn contradictsExpected(f: *const Found) bool {
+        return f.rival_lead >= 0.2;
+    }
 };
+
+/// A phase tells a convention when its median there is under this (degrees).
+pub const tells_deg = 5.0;
 
 /// The smallest angle (radians) between orientation a and the rotations g · b, g a phase's.
 fn apart(rotations: []const Quat, a: Quat, b: Quat) f64 {
@@ -295,7 +335,7 @@ pub fn matchLabels(gpa: std.mem.Allocator, phase: []const i32, ref_phase: []cons
 /// The convention of `ref`'s frame: the one under which its orientations lie closest to this
 /// engine's (`q`, quaternions per cell; `phase`, −1 where not indexed; `cols`, the map's width,
 /// for where each cell is), by each phase's median over the cells both index, averaged over
-/// the phases; then the misorientation that remains, measured on the cells within a few degrees.
+/// the phases that fit a convention; then the misorientation that remains, measured on the cells within a few degrees.
 pub fn identify(gpa: std.mem.Allocator, q: []const f32, phase: []const i32, cols: usize, ref: Reference, phases: []const PhaseView) !Found {
     const n = phase.len;
     if (q.len != 4 * n or ref.euler.len != 3 * n or ref.phase.len != n) return error.BadLength;
@@ -313,6 +353,7 @@ pub fn identify(gpa: std.mem.Allocator, q: []const f32, phase: []const i32, cols
         try all.append(gpa, .{ .q = rot.qstd(qq), .g = rot.fromBunge(e), .phase = @intCast(p), .cell = @intCast(i) });
     }
     out.cells = @intCast(all.items.len);
+    out.matching = out.cells;
     if (all.items.len < 8) return error.TooFewCommonCells;
     // (grouped by phase, each scored by itself: a cubic phase cannot tell crystal axes apart,
     // and its cells must not outvote a hexagonal phase that can)
@@ -355,25 +396,133 @@ pub fn identify(gpa: std.mem.Allocator, q: []const f32, phase: []const i32, cols
         crystal_rots[p * n_crystal + k] = crystalRotation(c, ph.lattice) orelse rot.quat_identity;
     };
 
-    // every convention, the engine's first (it wins ties)
-    var best: Frame = .{};
-    var best_med: f64 = std.math.inf(f64);
-    var second: f64 = std.math.inf(f64);
+    // each phase's median under every convention, the engine's first (it wins ties)
+    var cands: std.ArrayList(Cand) = .empty;
+    defer cands.deinit(gpa);
     const perms = [_][3]i8{ .{ 1, 2, 3 }, .{ 1, 3, 2 }, .{ 2, 1, 3 }, .{ 2, 3, 1 }, .{ 3, 1, 2 }, .{ 3, 2, 1 } };
     const signs = [_][3]i8{ .{ 1, 1, 1 }, .{ 1, -1, -1 }, .{ -1, 1, -1 }, .{ -1, -1, 1 }, .{ -1, -1, -1 }, .{ -1, 1, 1 }, .{ 1, -1, 1 }, .{ 1, 1, -1 } };
     for ([_]bool{ false, true }) |active| for (0..n_crystal) |k| for (perms) |pm| for (signs) |sg| {
-        const cand: Frame = .{ .axes = .{ pm[0] * sg[0], pm[1] * sg[1], pm[2] * sg[2] }, .active = active, .crystal = crystals[k] };
-        if (!cand.valid()) continue;
-        const med = score(cand, probe, phases, crystal_rots, n_crystal, k, angles);
-        if (med < best_med - 1e-9) {
-            if (best_med < second and !sameAxes(best, cand)) second = best_med;
-            best_med = med;
-            best = cand;
-        } else if (med < second) second = med;
+        const frame: Frame = .{ .axes = .{ pm[0] * sg[0], pm[1] * sg[1], pm[2] * sg[2] }, .active = active, .crystal = crystals[k] };
+        if (!frame.valid()) continue;
+        const rots = crystal_rots[k..];
+        try cands.append(gpa, .{ .frame = frame, .k = k, .med = phaseMedians(frame, probe, phases, rots, n_crystal, angles) });
     };
+    var size: [max_phases]u32 = @splat(0);
+    for (all.items) |pr| size[pr.phase] += 1;
+
+    // The convention the most cells' phases tell; among equals, the closest. A phase that fits
+    // none has no say: one in a grain or two lies at any angle from what the reference called
+    // it, near by chance in one convention and far in the next, and would outvote the rest.
+    const tells = std.math.degreesToRadians(tells_deg);
+    var best_i: usize = 0;
+    var best_cells: u64 = 0;
+    var best_med: f64 = std.math.inf(f64);
+    for (cands.items, 0..) |*c, i| {
+        var cells: u64 = 0;
+        var told: [max_phases]bool = @splat(false);
+        for (c.med, size, &told) |m, sz, *t| {
+            t.* = m < tells;
+            if (t.*) cells += sz;
+        }
+        // (where no phase tells: all of them, by their cells)
+        const med = if (cells > 0) mean(&c.med, &told, null) else mean(&c.med, null, &size);
+        if (cells > best_cells or (cells == best_cells and med < best_med - 1e-9)) {
+            best_i = i;
+            best_cells = cells;
+            best_med = med;
+            out.told = told;
+        }
+    }
+    const best = cands.items[best_i].frame;
+    const kb = cands.items[best_i].k;
     out.frame = best;
-    const kb = std.mem.indexOfScalar(CrystalAxes, crystals[0..n_crystal], best.crystal).?;
+    const told: ?*const [max_phases]bool = if (best_cells > 0) &out.told else null;
+    const weight: ?*const [max_phases]u32 = if (best_cells > 0) null else &size;
+
+    // whether another description of the crystal's axes gives those phases the same orientations
+    out.crystal_told = true;
+    for (0..n_crystal) |k| {
+        if (k == kb) continue;
+        if (!crystalsDiffer(k, kb, phases, crystal_rots, n_crystal, told)) out.crystal_told = false;
+    }
+    // the next convention that is another one to them, and the cells of phases that tell one
+    // and not this
+    var second: f64 = std.math.inf(f64);
+    var elsewhere: [max_phases]bool = @splat(false);
+    for (cands.items) |*c| {
+        for (c.med, out.told, &elsewhere) |m, t, *e| {
+            if (!t and m < tells) e.* = true;
+        }
+        if (std.meta.eql(c.frame.axes, best.axes) and c.frame.active == best.active and
+            (c.k == kb or !crystalsDiffer(c.k, kb, phases, crystal_rots, n_crystal, told))) continue;
+        second = @min(second, mean(&c.med, told, weight));
+    }
+    for (elsewhere, size) |e, sz| {
+        if (e) out.against += sz;
+    }
     out.runner_up_deg = std.math.radiansToDegrees(second);
+    if (ref.expect) |f| {
+        var rots: [max_phases]Quat = @splat(rot.quat_identity);
+        for (phases, 0..) |ph, p| rots[p] = crystalRotation(f.crystal, ph.lattice) orelse rot.quat_identity;
+        if (told) |t| {
+            out.expect_crystal = true;
+            for (phases, 0..) |ph, p| {
+                if (t[p] and apart(ph.rotations, rots[p], crystal_rots[p * n_crystal + kb]) > 1e-6) out.expect_crystal = false;
+            }
+        }
+        // each probed cell stands for its share of its phase's
+        var heard = elsewhere;
+        for (&heard, out.told) |*h, t| h.* = h.* or t;
+        heard[std.mem.indexOfMax(u32, &size)] = true;
+        var probed: [max_phases]u32 = @splat(0);
+        for (probe) |pr| probed[pr.phase] += 1;
+        var total: f64 = 0;
+        for (heard, size) |h, sz| {
+            if (h) total += @floatFromInt(sz);
+        }
+        for (probe, angles[0..probe.len]) |pr, *x| x.* = apart(phases[pr.phase].rotations, pr.q, f.fromFrame(pr.g, rots[pr.phase]));
+        for (cands.items) |*c| {
+            var lead: f64 = 0;
+            var far: f64 = 0;
+            for (probe, angles[0..probe.len]) |pr, expected| {
+                if (!heard[pr.phase]) continue;
+                const here = apart(phases[pr.phase].rotations, pr.q, c.frame.fromFrame(pr.g, crystal_rots[pr.phase * n_crystal + c.k]));
+                const w = @as(f64, @floatFromInt(size[pr.phase])) / @as(f64, @floatFromInt(probed[pr.phase]));
+                far += w * @min(here, std.math.degreesToRadians(15.0));
+                if (clearlyNearer(here, expected)) lead += w else if (clearlyNearer(expected, here)) lead -= w;
+            }
+            c.lead = lead / total;
+            c.far = far / total;
+            out.rival_lead = @max(out.rival_lead, c.lead);
+        }
+        // (several may lead alike, crystal axes 30° apart say: the one the cells lie closest in)
+        var nearest = std.math.inf(f64);
+        for (cands.items) |*c| {
+            if (c.lead < out.rival_lead - 0.1 or c.far >= nearest) continue;
+            nearest = c.far;
+            out.rival = c.frame;
+        }
+        // (its crystal axes as every phase has them: the largest may be cubic and not tell)
+        nearest = std.math.inf(f64);
+        const rival = out.rival;
+        for (cands.items) |*c| {
+            if (!std.meta.eql(c.frame.axes, rival.axes) or c.frame.active != rival.active or c.lead < out.rival_lead - 0.1) continue;
+            const med = mean(&c.med, null, &size);
+            if (med >= nearest - 1e-9) continue;
+            nearest = med;
+            out.rival = c.frame;
+        }
+    }
+    if (told) |t| {
+        var kept: usize = 0;
+        for (all.items) |pr| {
+            if (!t[pr.phase]) continue;
+            all.items[kept] = pr;
+            kept += 1;
+        }
+        all.shrinkRetainingCapacity(kept);
+        out.cells = @intCast(kept);
+    }
 
     // the convention's own numbers, over every cell compared
     const every = try gpa.alloc(f64, all.items.len);
@@ -449,8 +598,38 @@ pub fn identify(gpa: std.mem.Allocator, q: []const f32, phase: []const i32, cols
     return out;
 }
 
-fn sameAxes(a: Frame, b: Frame) bool {
-    return std.meta.eql(a.axes, b.axes) and a.active == b.active and a.crystal == b.crystal;
+/// Whether a cell `a` from its orientation in one convention and `b` in another (radians) fits
+/// the first and not the second: within 15°, and the second 10° further or, for a close fit,
+/// twice as far and 5° more (a near-symmetric crystal turned half round moves little).
+fn clearlyNearer(a: f64, b: f64) bool {
+    const deg = std.math.degreesToRadians;
+    return a < deg(15.0) and b >= @min(a + deg(10.0), 2 * a + deg(5.0));
+}
+
+const Cand = struct { frame: Frame, k: usize, med: [max_phases]f64, lead: f64 = 0, far: f64 = 0 };
+
+/// Whether crystal descriptions `a` and `b` differ for some phase of `which` (null: any).
+fn crystalsDiffer(a: usize, b: usize, phases: []const PhaseView, crystal_rots: []const Quat, n_crystal: usize, which: ?*const [max_phases]bool) bool {
+    for (phases, 0..) |ph, p| {
+        if (which) |w| if (!w[p]) continue;
+        if (apart(ph.rotations, crystal_rots[p * n_crystal + a], crystal_rots[p * n_crystal + b]) > 1e-6) return true;
+    }
+    return false;
+}
+
+/// The mean of the finite medians of the phases in `which` (null: all), each weighted by
+/// `weight` (null: alike).
+fn mean(med: *const [max_phases]f64, which: ?*const [max_phases]bool, weight: ?*const [max_phases]u32) f64 {
+    var sum: f64 = 0;
+    var total: f64 = 0;
+    for (med, 0..) |m, p| {
+        if (!std.math.isFinite(m)) continue;
+        if (which) |w| if (!w[p]) continue;
+        const w: f64 = if (weight) |ws| @floatFromInt(ws[p]) else 1;
+        sum += w * m;
+        total += w;
+    }
+    return if (total == 0) std.math.pi else sum / total;
 }
 
 /// Up to `most` of each phase's pairs, evenly spread (`xs` grouped by phase, and so is the result).
@@ -469,25 +648,24 @@ fn thin(gpa: std.mem.Allocator, xs: []const Pair, most: usize) ![]Pair {
     return out.toOwnedSlice(gpa);
 }
 
-/// How far the reference read in `cand` (crystal description number `k`) lies from this
-/// engine's orientations: each phase's median angle (radians), averaged over the phases with a
-/// few cells or more (`pairs` grouped by phase).
-fn score(cand: Frame, pairs: []const Pair, phases: []const PhaseView, crystal_rots: []const Quat, n_crystal: usize, k: usize, buf: []f64) f64 {
-    var sum: f64 = 0;
-    var count: usize = 0;
+/// How far the reference read in `cand` lies from this engine's orientations: each phase's
+/// median angle (radians), infinite for one with fewer than 5 cells (`pairs` grouped by phase).
+/// A phase p's crystal rotation is `crystal_rots[p * stride]`.
+fn phaseMedians(cand: Frame, pairs: []const Pair, phases: []const PhaseView, crystal_rots: []const Quat, stride: usize, buf: []f64) [max_phases]f64 {
+    var out: [max_phases]f64 = @splat(std.math.inf(f64));
     var i: usize = 0;
     while (i < pairs.len) {
         var j = i;
         while (j < pairs.len and pairs[j].phase == pairs[i].phase) j += 1;
         if (j - i >= 5) {
             const v = buf[0 .. j - i];
-            for (pairs[i..j], v) |pr, *x| x.* = apart(phases[pr.phase].rotations, pr.q, cand.fromFrame(pr.g, crystal_rots[pr.phase * n_crystal + k]));
-            sum += median(v);
-            count += 1;
+            const p = pairs[i].phase;
+            for (pairs[i..j], v) |pr, *x| x.* = apart(phases[p].rotations, pr.q, cand.fromFrame(pr.g, crystal_rots[p * stride]));
+            out[p] = median(v);
         }
         i = j;
     }
-    return if (count == 0) std.math.pi else sum / @as(f64, @floatFromInt(count));
+    return out;
 }
 
 // ── tests ──
@@ -605,4 +783,178 @@ test "identify finds a planted convention, and measures the misorientation left 
         try testing.expectEqual(@as(i32, 3), found.matched[0]);
         try testing.expect(found.median_deg < 3 and found.runner_up_deg > 10);
     }
+}
+
+/// A reference of `n` cells for the tests below: phase 0 in `planted`, `strays` further phases of
+/// one grain each that the reference called phase 0 with one orientation throughout.
+const Mixed = struct {
+    q: []f32,
+    phase: []i32,
+    euler: []f64,
+    label: []i32,
+
+    fn init(a: std.mem.Allocator, r: std.Random, planted: Frame, main: PhaseView, n_main: usize, strays: usize, n_stray: usize) !Mixed {
+        const n = n_main + strays * n_stray;
+        const m: Mixed = .{ .q = try a.alloc(f32, 4 * n), .phase = try a.alloc(i32, n), .euler = try a.alloc(f64, 3 * n), .label = try a.alloc(i32, n) };
+        @memset(m.label, 1);
+        const c = planted.crystalOf(main.lattice).?;
+        var qs: Quat = undefined;
+        var gs: Quat = undefined;
+        for (0..n) |i| {
+            const stray = i >= n_main;
+            if (!stray or (i - n_main) % n_stray == 0) {
+                qs = randomQuat(r);
+                gs = randomQuat(r);
+            }
+            for (0..4) |k| m.q[4 * i + k] = @floatCast(qs[k]);
+            m.phase[i] = if (stray) @intCast(1 + (i - n_main) / n_stray) else 0;
+            m.euler[3 * i ..][0..3].* = rot.toBunge(if (stray) gs else planted.toFrame(qs, c));
+        }
+        return m;
+    }
+    fn ref(m: Mixed) Reference {
+        return .{ .euler = m.euler, .phase = m.label, .expect = oxford };
+    }
+};
+const oxford: Frame = .{ .axes = .{ 2, -1, 3 }, .crystal = .x_astar_z_c };
+
+fn randomQuat(r: std.Random) Quat {
+    var q: Quat = undefined;
+    var n: f64 = 0;
+    for (&q) |*x| {
+        x.* = r.floatNorm(f64);
+        n += x.* * x.*;
+    }
+    for (&q) |*x| x.* /= @sqrt(n);
+    return rot.qstd(q);
+}
+
+test "phases the reference did not have take no part in telling the convention" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const hex: PhaseView = .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } };
+    const ortho: PhaseView = .{ .rotations = &.{ rot.quat_identity, .{ 0, 1, 0, 0 }, .{ 0, 0, 1, 0 }, .{ 0, 0, 0, 1 } }, .lattice = .{ 4, 5, 6, 90, 90, 90 } };
+    const phases = [_]PhaseView{ hex, ortho, ortho, hex, ortho };
+    var prng = std.Random.DefaultPrng.init(11);
+    for ([_]Frame{ oxford, .{ .axes = .{ -2, 1, 3 }, .crystal = .x_astar_z_c } }) |planted| for (0..10) |_| {
+        const m = try Mixed.init(a, prng.random(), planted, hex, 600, 4, 100);
+        const found = try identify(a, m.q, m.phase, 50, m.ref(), &phases);
+        try testing.expect(found.clear() and sameFrame(planted, found.frame));
+        try testing.expect(found.told[0] and found.cells >= 600 and found.matching == 1000);
+        // half a turn from the expected one is told apart from it
+        try testing.expectEqual(!sameFrame(planted, oxford), found.contradictsExpected());
+    };
+}
+
+test "a cubic phase tells the sample's axes and not a hexagonal phase's crystal axes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const lone: PhaseView = .{ .rotations = &.{rot.quat_identity}, .lattice = .{ 3.6, 3.6, 3.6, 90, 90, 90 } };
+    const phases = [_]PhaseView{ lone, .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } } };
+    var prng = std.Random.DefaultPrng.init(3);
+    const m = try Mixed.init(a, prng.random(), oxford, lone, 400, 1, 50);
+    const found = try identify(a, m.q, m.phase, 50, m.ref(), &phases);
+    try testing.expectEqual(oxford.axes, found.frame.axes);
+    try testing.expect(found.axesClear() and !found.crystal_told and !found.clear());
+}
+
+test "orientations that fit no convention do not speak against the expected one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const hex: PhaseView = .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } };
+    var prng = std.Random.DefaultPrng.init(5);
+    const m = try Mixed.init(a, prng.random(), oxford, hex, 600, 0, 1);
+    for (0..600) |i| m.euler[3 * i ..][0..3].* = rot.toBunge(randomQuat(prng.random()));
+    const found = try identify(a, m.q, m.phase, 50, m.ref(), &.{hex});
+    try testing.expect(!found.clear() and !found.axesClear() and !found.contradictsExpected());
+}
+
+test "a map some degrees off speaks against the expected convention when half a turn from it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const hex: PhaseView = .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } };
+    var prng = std.Random.DefaultPrng.init(9);
+    for ([_]Frame{ oxford, .{ .axes = .{ -2, 1, 3 }, .crystal = .x_astar_z_c } }) |planted| {
+        const m = try Mixed.init(a, prng.random(), planted, hex, 600, 3, 100);
+        const off = rot.so3Exp(.{ 0.1, 0.1, 0.07 }); // 9°
+        for (0..600) |i| {
+            const g = rot.fromBunge(m.euler[3 * i ..][0..3].*);
+            m.euler[3 * i ..][0..3].* = rot.toBunge(rot.qmul(g, off));
+        }
+        const found = try identify(a, m.q, m.phase, 50, m.ref(), &.{ hex, hex, hex, hex });
+        try testing.expect(!found.clear());
+        try testing.expectEqual(!sameFrame(planted, oxford), found.contradictsExpected());
+    }
+}
+
+test "the good cells of a poorly indexed map, or one near-symmetric crystal, speak against the expected convention" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const hex: PhaseView = .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } };
+    const phases = [_]PhaseView{ hex, hex, hex, hex };
+    var prng = std.Random.DefaultPrng.init(21);
+    const r = prng.random();
+    for ([_]Frame{ oxford, .{ .axes = .{ -2, 1, 3 }, .crystal = .x_astar_z_c } }) |planted| {
+        const turned = !sameFrame(planted, oxford);
+        for (0..10) |_| {
+            // 60 % of the cells misindexed
+            const m = try Mixed.init(a, r, planted, hex, 1000, 3, 30);
+            for (0..1000) |i| {
+                if (i % 5 < 3) m.euler[3 * i ..][0..3].* = rot.toBunge(randomQuat(r));
+            }
+            const poor = try identify(a, m.q, m.phase, 50, m.ref(), &phases);
+            try testing.expect(!poor.clear());
+            try testing.expectEqual(turned, poor.contradictsExpected());
+            if (turned) try testing.expect(sameFrame(planted, poor.rival));
+            // the c axis 4° from the normal: half a turn moves it by 8°
+            const one = try Mixed.init(a, r, planted, hex, 600, 0, 1);
+            const c = planted.crystalOf(hex.lattice).?;
+            const tilted = rot.so3Exp(.{ std.math.degreesToRadians(4.0), 0, 0 });
+            for (0..600) |i| {
+                for (0..4) |k| one.q[4 * i + k] = @floatCast(tilted[k]);
+                one.euler[3 * i ..][0..3].* = rot.toBunge(planted.toFrame(tilted, c));
+            }
+            const crystal = try identify(a, one.q, one.phase, 50, one.ref(), &.{hex});
+            try testing.expectEqual(turned, crystal.contradictsExpected());
+            // the map 8° off, with grains of phases the reference did not have
+            const far = try Mixed.init(a, r, planted, hex, 2000, 3, 60);
+            const off = rot.so3Exp(.{ 0.08, 0.08, 0.08 });
+            for (0..2000) |i| far.euler[3 * i ..][0..3].* = rot.toBunge(rot.qmul(rot.fromBunge(far.euler[3 * i ..][0..3].*), off));
+            const shifted = try identify(a, far.q, far.phase, 50, far.ref(), &phases);
+            try testing.expectEqual(turned, shifted.contradictsExpected());
+        }
+    }
+}
+
+test "crystal axes a hexagonal phase tells are kept when a monoclinic phase tells nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = hexRotations();
+    const hex: PhaseView = .{ .rotations = &sym, .lattice = .{ 3.232, 3.232, 5.148, 90, 90, 120 } };
+    const mono: PhaseView = .{ .rotations = &.{ rot.quat_identity, .{ 0, 0, 1, 0 } }, .lattice = .{ 5.1, 5.2, 5.3, 90, 99.2, 90 } };
+    var prng = std.Random.DefaultPrng.init(4);
+    for ([_]CrystalAxes{ .x_a_z_cstar, .x_astar_z_c }) |crystal| {
+        const planted: Frame = .{ .axes = oxford.axes, .crystal = crystal };
+        const m = try Mixed.init(a, prng.random(), planted, hex, 600, 1, 60);
+        const found = try identify(a, m.q, m.phase, 50, m.ref(), &.{ hex, mono });
+        try testing.expect(found.axesClear());
+        try testing.expectEqual(crystal == .x_astar_z_c, found.expect_crystal);
+        const told = crystalRotation(found.frame.crystal, hex.lattice).?;
+        try testing.expect(apart(&sym, told, crystalRotation(crystal, hex.lattice).?) < 1e-6);
+    }
+}
+
+fn sameFrame(a: Frame, b: Frame) bool {
+    return std.meta.eql(a.axes, b.axes) and a.active == b.active and a.crystal == b.crystal;
 }

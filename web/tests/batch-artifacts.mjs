@@ -35,4 +35,15 @@ artifacts = [];
 for await (const artifact of batchArtifacts(engine, job, completed)) artifacts.push(artifact);
 assert.deepEqual(artifacts.map(item => item.name), ['scan_02_IPF-Z.png']);
 assert.equal(artifacts[0].data.type, 'image/png');
+// Only the refusal of the frame withholds the .h5oina; any other failure is one.
+{
+  const oxford = { outputStem: 'ox', scanInfo: { format: 'Oxford h5oina' } }, done = new Set(['ox.h5', 'ox_IPF-Z.png', 'ox_NCC.png']);
+  const said = "export_h5oina: the acquisition's orientations contradict Oxford's convention (CS1) and tell no other clearly";
+  const refusing = { ...engine, async exportH5oina() { throw new Error(said); } };
+  artifacts = [];
+  for await (const artifact of batchArtifacts(refusing, oxford, done)) artifacts.push(artifact);
+  assert.deepEqual(artifacts, [{ name: 'ox.h5oina', withheld: said }]);
+  const failing = { ...engine, async exportH5oina() { throw new Error('OutOfMemory'); } };
+  await assert.rejects(async () => { for await (const _ of batchArtifacts(failing, oxford, done)); }, /OutOfMemory/);
+}
 console.log('Batch PNG artifacts: native RGBA dimensions, canvas paths and completed-map retries passed.');

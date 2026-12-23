@@ -104,7 +104,7 @@ export class BatchQueue {
     const automatic = defaultOutputStem(spec.sourceFiles[0], spec.settings);
     const stem = spec.outputStem ? outputStem(spec.outputStem) : automatic;
     const job = { id: `job-${this._nextId++}`, ...snapshot(spec), outputStem: stem, autoName: spec.autoName ?? stem === automatic,
-      status: "queued", progress: null, error: null, outputs: [], folderName: null, directoryName: null };
+      status: "queued", progress: null, error: null, outputs: [], withheld: [], folderName: null, directoryName: null };
     this.jobs.push(job); this._change(); return job;
   }
   replace(id, spec) {
@@ -404,10 +404,18 @@ export class BatchQueue {
     await this._validateCompleted(job);
     job.status = "exporting"; this._change();
     await this._saveJournal(job);
-    const completed = new Set(job.outputs.filter((item) => item.complete).map((item) => item.name));
+    const completed = new Set([...job.outputs.filter((item) => item.complete).map((item) => item.name), ...(job.withheld || [])]);
     for await (const artifact of this.artifacts(this._engine, job, completed)) {
       if (!artifact?.name || artifact.name === job.journalName || !job.outputs.some((entry) => entry.name === artifact.name)) throw new Error("Unexpected batch output filename.");
       if (completed.has(artifact.name)) continue;
+      if (artifact.withheld) {
+        // An output that cannot be written for this scan: the job completes without it and says so.
+        job.outputs = job.outputs.filter((item) => item.name !== artifact.name);
+        job.withheld.push(artifact.name); completed.add(artifact.name);
+        job.warnings = Object.freeze([...job.warnings, `${artifact.name.slice(artifact.name.lastIndexOf("."))} not written; results are in ${job.outputStem}.h5. ${artifact.withheld}`]);
+        await this._saveJournal(job); this._change();
+        continue;
+      }
       const entry = job.outputs.find((item) => item.name === artifact.name);
       const size = artifactSize(artifact.data);
       const handle = await this._artifactHandle(job, entry);

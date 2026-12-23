@@ -1036,8 +1036,8 @@ pub const Engine = struct {
 
     /// The frame the maker's orientations in `ref` are in (with none, the scan file's own),
     /// found against this engine's results (convention.identify). The .ctf and .h5oina take it when it
-    /// was told clearly: its median under 5°, and the best other convention's at least twice
-    /// that and 5° more. The misorientation left is reported, never applied.
+    /// was told clearly (convention.Found.clear): a median under 5°, the best other convention's
+    /// at least twice that and 5° more, on phases with half the matching cells or more. The misorientation left is reported, never applied.
     const FrameIdentification = struct { found: convention_mod.Found, clear: bool, installed: bool };
 
     pub fn identifyFrame(self: *Engine, ref: ?convention_mod.Reference) !FrameIdentification {
@@ -1056,14 +1056,14 @@ pub const Engine = struct {
                 else => return error.NoStoredOrientations,
             };
             stored = (try s.storedOrientations(self.gpa)) orelse return error.NoStoredOrientations;
-            break :blk convention_mod.Reference{ .euler = stored.?.euler, .phase = stored.?.phase };
+            break :blk convention_mod.Reference{ .euler = stored.?.euler, .phase = stored.?.phase, .expect = @import("h5oina.zig").cs1 };
         };
         var views: [convention_mod.max_phases]convention_mod.PhaseView = undefined;
         const n_ph = @min(self.phases.items.len, convention_mod.max_phases);
         for (self.phases.items[0..n_ph], 0..) |*p, i| views[i] = .{ .rotations = p.master.rotations(), .lattice = p.master.lattice };
         const cols: usize = if (self.info()) |i| i.cols else |_| 0;
         const found = try convention_mod.identify(self.gpa, self.res.quat, phases, cols, r, views[0..n_ph]);
-        const holds = found.median_deg < 5 and found.runner_up_deg >= 2 * found.median_deg + 5;
+        const holds = found.clear();
         if (holds and install) self.convention = found.frame;
         var line: [256]u8 = undefined;
         var w = std.Io.Writer.fixed(&line);
