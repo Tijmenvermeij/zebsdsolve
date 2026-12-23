@@ -615,7 +615,7 @@ body[data-resize="col"] * { cursor: col-resize !important; }
 .batch-table .batch-source { min-width:140px; max-width:240px; overflow-wrap:anywhere; }
 .batch-table .batch-actions { display:flex; flex-wrap:wrap; gap:5px; min-width:130px; }
 .batch-table .batch-status { min-width:105px; }
-.batch-table .batch-error { color:var(--bad); margin-top:5px; max-width:300px; overflow-wrap:anywhere; }
+.batch-table .batch-error,.batch-table .batch-warning { color:var(--bad); margin-top:5px; max-width:300px; overflow-wrap:anywhere; }
 .batch-table tr[data-status="complete"] .batch-status { color:var(--good); }
 #batch-progress { width:100%; accent-color:var(--accent); }
 #index-interactive, #batch-live-controls { display: contents; }

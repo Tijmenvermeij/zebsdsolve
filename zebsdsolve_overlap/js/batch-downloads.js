@@ -126,7 +126,7 @@ export class BatchDownloads {
       } else if (!entry.complete || !entry.saved || blob.size !== entry.saved.size || blob.lastModified !== entry.saved.lastModified) throw new Error("A staged Downloads result changed: " + entry.name + ".");
       members.push({ name: job.outputStem + "/" + entry.name, blob });
     }
-    const expectedCount = job.overlap ? 6 : 5;
+    const expectedCount = (job.overlap ? 6 : 5) - (job.withheld?.length || 0);
     if (members.length !== expectedCount) throw new Error(`A Downloads archive must contain exactly ${expectedCount} job files.`);
     const blob = await this.pack(members);
     const archive = { blob, url: this.createObjectURL(blob), name: job.outputStem + ".zip", size: blob.size,

@@ -23,7 +23,17 @@ export async function* batchArtifacts(engine, job, completed = new Set()) {
   }
   name = prefix + (oxford ? ".h5oina" : ".ang");
   if (!completed.has(name)) {
-    if (oxford) yield { name, data: await engine.exportH5oina() };
+    if (oxford) {
+      let data = null, withheld = null;
+      try { data = await engine.exportH5oina(); }
+      catch (error) {
+        // The scan's own orientations contradict the frame the file would be written in, and
+        // will again: the .h5 above holds the results. Any other failure stops the job.
+        if (!/contradict Oxford's convention/.test(error?.message)) throw error;
+        withheld = error.message;
+      }
+      yield withheld ? { name, withheld } : { name, data };
+    }
     else yield { name, data: engine.exportText("ang") };
   }
   name = prefix + "_overlap.json";
