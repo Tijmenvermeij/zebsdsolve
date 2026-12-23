@@ -3360,6 +3360,7 @@ function renderBatch() {
     cell(`${Math.min(s.roi_w || scan.cols, Math.max(0, scan.cols - s.roi_x))} × ${Math.min(s.roi_h || scan.rows, Math.max(0, scan.rows - s.roi_y))}\n@ ${s.roi_x}, ${s.roi_y}`);
     const state = cell(downloads && job.status === "complete" ? "Download ready" : labels[job.status] || job.status, "batch-status");
     if (job.error) { const error = document.createElement("div"); error.className = "batch-error"; error.textContent = job.error; state.append(error); }
+    for (const text of job.warnings) { const warning = document.createElement("div"); warning.className = "batch-warning"; warning.textContent = text; state.append(warning); }
     const actions = cell("", "batch-actions");
     const button = (text, fn, disabled = false) => { const b = document.createElement("button"); b.type = "button"; b.className = "mini"; b.textContent = text; b.dataset.unavailable = String(!!disabled); b.disabled = st.busy || st.batchRunning || st.scanPicking || disabled; b.addEventListener("click", () => { if (!st.busy && !st.batchRunning && !st.scanPicking) fn(); }); actions.append(b); };
     if (job.archive?.url) {
