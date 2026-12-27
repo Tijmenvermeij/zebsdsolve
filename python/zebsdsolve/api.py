@@ -52,8 +52,8 @@ def _open(solver, scan, phases, kwargs):
     # plane_kind selects the fitter unless an explicit source-plane matrix accompanies it.
     if "plane" in geo and "plane_kind" in kwargs:
         geo["plane_kind"] = kwargs.pop("plane_kind")
-    # (a scan opens on the whole map: the region of interest goes in after it)
-    roi = {k: kwargs.pop(k) for k in list(kwargs) if k in ("roi_x", "roi_y", "roi_w", "roi_h")}
+    # (a scan opens on the whole map: the region of interest and the pixel mask's go in after it)
+    roi = {k: kwargs.pop(k) for k in list(kwargs) if k.startswith(("roi_", "mask_region_"))}
     # options that decide how a file is read must be set before it is opened
     solver.configure(**kwargs)
     if isinstance(scan, (str, Path)):
@@ -76,8 +76,7 @@ def load_patterns(scan, cells=None, processed=False, **settings):
     from . import Solver
 
     with Solver() as s:
-        s.configure(**settings)
-        s.open(*([scan] if isinstance(scan, (str, Path)) else scan))
+        _open(s, scan, (), settings)
         info = s.scan
         cells = range(info["rows"] * info["cols"]) if cells is None else cells
         return np.stack([s.pattern(c, processed) for c in cells])

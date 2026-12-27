@@ -31,6 +31,15 @@ pub const FullResolution = enum { none, scores, refine };
 /// Which patterns are read from a file that stores two kinds side by side.
 pub const StoredPatterns = enum { processed, unprocessed };
 
+/// A region asked for in map cells, cut to a map of rows × cols: x, y, width, height (the whole
+/// map without a width or a height).
+pub fn regionOf(rows: u32, cols: u32, x_: u32, y_: u32, w: u32, h: u32) [4]u32 {
+    if (w == 0 or h == 0) return .{ 0, 0, cols, rows };
+    const x = @min(x_, cols - 1);
+    const y = @min(y_, rows - 1);
+    return .{ x, y, @min(w, cols - x), @min(h, rows - y) };
+}
+
 pub const Settings = struct {
     // ── scan ──
     /// Map shape and pattern size for files that do not record them (raw streams); 0: as the
@@ -217,20 +226,29 @@ pub const Settings = struct {
     mask: bool = true,
     mask_radius: f64 = 1,
     /// A pixel mask on top of the circle (pixmask.zig), from the stored patterns' averages over
-    /// up to 4 × 4 tiles of the map (at most 1024 patterns). `mask_dead`: the pixels at or below 0
-    /// in all of them together (a direct detector's gaps between its chips, dead pixels).
+    /// up to 4 × 4 tiles of the map or of the region below (at most 1024 patterns). `mask_dead`:
+    /// the pixels at or below 0 in all of them together (a direct detector's gaps between its chips, dead pixels).
     /// Until explicitly configured, opening a scan turns it on when the stored background has a
     /// whole row or column at 0.
     mask_dead: bool = false,
     /// The detector's shadowed border: regions that reach the pattern's edge behind a steep fall
     /// of the light, below `mask_shadow_level` × its 95th percentile in the circle, in any tile's
     /// average, smoothed. The light's own slower fall toward the corners is none, at any level.
+    /// Patterns less than half as bright as the lit ones' median (beside the specimen) are left out of
+    /// the averages.
     mask_shadow: bool = false,
     mask_shadow_level: f64 = 0.5,
     /// The shadow mask grown by this many stored pixels (its edge is soft); dead pixels are not grown.
     mask_grow: u32 = 1,
     /// The dead-pixel mask grown by this many stored pixels (the rows beside an eWarp gap read ~8 % low).
     mask_dead_grow: u32 = 0,
+    /// The part of the map whose patterns the pixel mask is found from, in map cells (0 width or
+    /// height: the whole map). The mask is the same for every pattern all the same, and the
+    /// fits and indexing keep to roi_*, not to this.
+    mask_region_x: u32 = 0,
+    mask_region_y: u32 = 0,
+    mask_region_w: u32 = 0,
+    mask_region_h: u32 = 0,
 
     // ── master patterns ──
     // The master is filtered as the patterns are, on the sphere: CLAHE and the band pass are
@@ -686,17 +704,31 @@ test "pixel mask settings: defaults, provenance and an old project without them"
     const ex = try s.applyTracking(gpa, old_json);
     try std.testing.expect(ex.mask and !ex.mask_dead);
     try std.testing.expect(!s.mask_dead);
+    try std.testing.expectEqual([4]u32{ 0, 0, 0, 0 }, .{ s.mask_region_x, s.mask_region_y, s.mask_region_w, s.mask_region_h });
     const ex2 = try s.applyTracking(gpa, "{\"mask_dead\":false,\"mask_shadow\":true,\"mask_shadow_level\":0.4,\"mask_grow\":2}");
     try std.testing.expect(!ex2.mask and ex2.mask_dead);
     try std.testing.expect(s.mask_shadow and s.mask_shadow_level == 0.4 and s.mask_grow == 2);
     try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_shadow_level\":1.5}"));
     try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_grow\":100}"));
     try std.testing.expectError(error.BadSetting, s.apply(gpa, "{\"mask_dead_grow\":100}"));
+    try s.apply(gpa, "{\"mask_region_x\":3,\"mask_region_y\":5,\"mask_region_w\":40,\"mask_region_h\":120}");
+    try std.testing.expect(std.meta.isError(s.apply(gpa, "{\"mask_region_w\":-1}")));
     const j = try s.toJson(gpa);
     defer gpa.free(j);
     var back: Settings = .{};
     try back.apply(gpa, j);
     try std.testing.expect(back.mask_shadow and back.mask_grow == 2);
+    try std.testing.expectEqual([4]u32{ 3, 5, 40, 120 }, .{ back.mask_region_x, back.mask_region_y, back.mask_region_w, back.mask_region_h });
+    try std.testing.expectEqual([4]u32{ 0, 0, 0, 0 }, .{ back.roi_x, back.roi_y, back.roi_w, back.roi_h });
+}
+
+test "a region of the map: cut to it, the whole without a width or height" {
+    try std.testing.expectEqual([4]u32{ 0, 0, 8, 6 }, regionOf(6, 8, 0, 0, 0, 0));
+    try std.testing.expectEqual([4]u32{ 0, 0, 8, 6 }, regionOf(6, 8, 3, 2, 0, 4));
+    try std.testing.expectEqual([4]u32{ 0, 0, 8, 6 }, regionOf(6, 8, 3, 2, 4, 0));
+    try std.testing.expectEqual([4]u32{ 3, 2, 4, 1 }, regionOf(6, 8, 3, 2, 4, 1));
+    try std.testing.expectEqual([4]u32{ 0, 0, 8, 6 }, regionOf(6, 8, 0, 0, 100, 4294967295));
+    try std.testing.expectEqual([4]u32{ 7, 5, 1, 1 }, regionOf(6, 8, 99, 99, 4, 4));
 }
 
 test "sweeps climb to the final bandwidth and dictionary" {

@@ -223,6 +223,12 @@ export const FIELDS = {
     { key: "roi_w", label: "width", type: "int", min: 0 },
     { key: "roi_h", label: "height", type: "int", min: 0 },
   ],
+  maskregion: [
+    { key: "mask_region_x", label: "left", type: "int", min: 0 },
+    { key: "mask_region_y", label: "top", type: "int", min: 0 },
+    { key: "mask_region_w", label: "width", type: "int", min: 0 },
+    { key: "mask_region_h", label: "height", type: "int", min: 0 },
+  ],
 };
 
 /** The group a setting's (first) control is in. */
