@@ -174,9 +174,8 @@ const RdenKey = struct {
     pix: u64 = 0,
 };
 
-/// What a pixel mask (pixmask.zig) was found from: the settings, the circle, the reference
-/// (the file's stored background, else the patterns' average over avg_n) and, for a level,
-/// its reduction.
+/// What a pixel mask (pixmask.zig) was found from, besides the scan's patterns (closeScan drops
+/// it with them): the settings, the circle and, for a level, its reduction.
 const MaskKey = struct {
     dead: bool,
     shadow: bool,
@@ -185,8 +184,6 @@ const MaskKey = struct {
     dead_grow: u32,
     circle: bool,
     radius: f64,
-    file: bool,
-    avg_n: u32,
     bin: f64 = 1,
 };
 
@@ -771,6 +768,12 @@ pub const Engine = struct {
     mk_stored: []u8 = &.{},
     mk_stored_key: ?MaskKey = null,
     mk_stored_applied: bool = false,
+    /// what it is found from: the averages of the map's tiles at stored size, back to back
+    /// (ensureTiles; empty: not read yet), and the patterns they were taken over
+    mk_tiles: []f32 = &.{},
+    mk_tiles_n: usize = 0,
+    /// a read of them is under way (ensureTiles)
+    mk_reading: bool = false,
     /// noise fits made on this scan (the weights follow the last)
     noise_fits: u32 = 0,
     /// a geometry fit is running: its patterns go unweighted (noiseWeights)
@@ -1026,6 +1029,8 @@ pub const Engine = struct {
         self.mk_key = .{ null, null };
         self.mk_hash = .{ 0, 0 };
         self.mk_stored_key = null;
+        self.gpa.free(self.mk_tiles);
+        self.mk_tiles = &.{};
         self.told_no_background = false;
         self.gpa.free(self.noise_map);
         self.noise_map = &.{};
@@ -1904,7 +1909,7 @@ pub const Engine = struct {
         // away: with none taken, the patterns' own hump would be weighed)
         if (self.set.static_background == .none and self.set.dynamic_background == .none) return null;
         const ab = self.noiseModel() orelse return null;
-        // (the pixel mask first: it may read patterns for the average, as below)
+        // (the pixel mask first: it may read patterns, as the average below)
         _ = try self.pixelMask(lv);
         try self.ensureAverage();
         const i = try self.info();
@@ -1988,17 +1993,49 @@ pub const Engine = struct {
         return if (wt) |w| w.hash else 0;
     }
 
-    /// The pixel mask's reference: the stored static background, else the patterns' average
-    /// (stored size).
-    fn maskReference(self: *Engine) ![]const f32 {
+    /// What the pixel mask is found from: the patterns' averages over the map's tiles, as stored
+    /// (pixmask.tileCells: at most 1024 patterns, read once for a scan). In the browser a read
+    /// waits, and other calls run meanwhile: they may change the settings, and nothing here takes
+    /// any; a read for a scan that was closed is dropped, and a second one at a time refused.
+    fn ensureTiles(self: *Engine) !void {
+        if (self.mk_tiles.len != 0) return;
+        if (self.mk_reading) return error.Busy;
+        self.mk_reading = true;
+        defer self.mk_reading = false;
+        const serial = self.scan_serial;
+        const gpa = self.gpa;
         const i = try self.info();
         const px = @as(usize, i.pat_h) * i.pat_w;
-        switch (self.source) {
-            .file => |s| if (s.background.len == px) return s.background,
-            else => {},
+        const pb = try self.patternBytes();
+        const t = pixmask.tileCells(i.rows, i.cols);
+        // (summed as f32: 64 patterns of 16 bits a tile add up exactly)
+        const tiles = try gpa.alloc(f32, px * t.tiles);
+        errdefer gpa.free(tiles);
+        @memset(tiles, 0);
+        const one = try gpa.alloc(f64, px);
+        defer gpa.free(one);
+        var count: [256]u32 = @splat(0);
+        const most: usize = std.math.clamp((64 << 20) / pb, 1, 256);
+        var done: usize = 0;
+        while (done < t.n) {
+            if (self.cancel.get()) return error.Cancelled;
+            const n = @min(t.n - done, most);
+            const bytes = try self.readCells(t.cells[done..][0..n], false);
+            if (self.scan_serial != serial) return error.ScanChanged;
+            for (t.tile[done..][0..n], 0..) |at, k| {
+                noise_mod.decode(i.pixel, bytes[k * pb ..][0..pb], one);
+                for (tiles[at * px ..][0..px], one) |*a, v| a.* += @floatCast(v);
+                count[at] += 1;
+            }
+            done += n;
+            if (t.n > most) self.events.emit(.{ .kind = "progress", .stage = "mask", .done = done, .total = t.n });
         }
-        try self.ensureAverage();
-        return self.avg;
+        if (self.scan_serial != serial) return error.ScanChanged;
+        for (count[0..t.tiles], 0..) |c, at| for (tiles[at * px ..][0..px]) |*a| {
+            a.* /= @floatFromInt(c);
+        };
+        self.mk_tiles = tiles;
+        self.mk_tiles_n = t.n;
     }
 
     /// The pixel mask at a level on the device (settings mask_dead, mask_shadow; pixmask.zig),
@@ -2006,7 +2043,10 @@ pub const Engine = struct {
     /// found was not applied (it masked too much). Its hash is mk_hash (0: none).
     pub fn pixelMask(self: *Engine, lv: Level) !?Buf {
         const k = @intFromEnum(lv);
-        const st = &self.set;
+        // (the patterns first: the read may wait while the settings change. From here on they are
+        // taken once, and nothing waits, so that the mask is what its key says)
+        if (self.set.mask_dead or self.set.mask_shadow) try self.ensureTiles();
+        const st = self.set;
         if (!st.mask_dead and !st.mask_shadow) {
             // (the level's mask is made again when it is asked for again: its hash with it)
             self.mk_key[k] = null;
@@ -2014,14 +2054,9 @@ pub const Engine = struct {
             return null;
         }
         const i = try self.info();
-        const file_bg = switch (self.source) {
-            .file => |s| s.background.len == @as(usize, i.pat_h) * i.pat_w,
-            else => false,
-        };
-        var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = if (st.mask_shadow) st.mask_grow else 0, .dead_grow = if (st.mask_dead) st.mask_dead_grow else 0, .circle = st.mask, .radius = st.mask_radius, .file = file_bg, .avg_n = if (file_bg) 0 else st.static_patterns };
+        var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = if (st.mask_shadow) st.mask_grow else 0, .dead_grow = if (st.mask_dead) st.mask_dead_grow else 0, .circle = st.mask, .radius = st.mask_radius };
         if (self.mk_stored_key == null or !std.meta.eql(self.mk_stored_key.?, key)) {
-            const ref = try self.maskReference();
-            const found = try pixmask.detect(self.gpa, ref, i.pat_h, i.pat_w, .{
+            const found = try pixmask.detect(self.gpa, self.mk_tiles, i.pat_h, i.pat_w, .{
                 .dead = st.mask_dead,
                 .shadow = st.mask_shadow,
                 .level = st.mask_shadow_level,
@@ -2034,13 +2069,13 @@ pub const Engine = struct {
             self.mk_stored_key = key;
             self.mk_stored_applied = found.applied and found.masked > 0;
             self.mk_key = .{ null, null };
-            const of = if (file_bg) "the stored static background" else "the patterns' average";
-            if (found.shadow_dropped) self.events.log("pixel mask: shadow left out; from {s} its {d} pixels (below {d:.1}, grown by {d}) would leave {d:.0} % of the mask's circle", .{ of, found.shadow, found.threshold, st.mask_grow, 100 * found.left_shadow });
+            const of = self.mk_tiles_n;
+            if (found.shadow_dropped) self.events.log("pixel mask: shadow left out; its {d} pixels (from {d} patterns, {d} of {d} map tiles; level {d:.2}, grown by {d}) would leave {d:.0} % of the mask's circle", .{ found.shadow, of, found.tiles_used, found.tiles, st.mask_shadow_level, st.mask_grow, 100 * found.left_shadow });
             if (!found.applied) {
-                self.events.log("pixel mask: not applied; from {s} it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
+                self.events.log("pixel mask: not applied; from {d} patterns it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
             } else if (st.mask_shadow and !found.shadow_dropped) {
-                self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} in the shadow (below {d:.1}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.shadow, found.threshold, st.mask_grow, found.masked, 100 * found.left });
-            } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.masked, 100 * found.left });
+                self.events.log("pixel mask from {d} patterns: {d} pixels at 0 or below (grown by {d}), {d} in the shadow ({d} of {d} map tiles used; level {d:.2}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.shadow, found.tiles_used, found.tiles, st.mask_shadow_level, st.mask_grow, found.masked, 100 * found.left });
+            } else self.events.log("pixel mask from {d} patterns: {d} pixels at 0 or below (grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.masked, 100 * found.left });
         }
         if (!self.mk_stored_applied) {
             self.mk_key[k] = null;
@@ -2075,10 +2110,11 @@ pub const Engine = struct {
     /// The pixels a pattern is scored under at a level, as shown (1 counts, 0 not): the circle
     /// and the pixel mask.
     pub fn scoreMask(self: *Engine, lv: Level, out: []u8) !void {
+        // (the pixel mask first: finding it may wait while the settings change)
+        const pm: ?[]const f32 = if (try self.pixelMask(lv) != null) self.mk_host[@intFromEnum(lv)] else null;
         const hw = try self.patternShape(lv);
         if (out.len != @as(usize, hw[0]) * hw[1]) return error.BadLength;
         const m = self.maskOf(hw[0], hw[1]);
-        const pm: ?[]const f32 = if (try self.pixelMask(lv) != null) self.mk_host[@intFromEnum(lv)] else null;
         for (out, 0..) |*o, p| {
             const r_: f64 = @as(f64, @floatFromInt(p / hw[1])) - m[0];
             const c_: f64 = @as(f64, @floatFromInt(p % hw[1])) - m[1];
@@ -2292,8 +2328,9 @@ pub const Engine = struct {
     /// The detector's attitude and mask at a level, with the pixel mask (pixelMask) when one is
     /// in use: what the scores and the searches take.
     pub fn frame(self: *Engine, lv: Level) !spherical.Frame {
+        const pm = try self.pixelMask(lv);
         var fr = try self.geoFrame(lv);
-        if (try self.pixelMask(lv)) |m| {
+        if (pm) |m| {
             fr.pix = m;
             fr.pix_id = self.mk_hash[@intFromEnum(lv)];
         }
@@ -3550,7 +3587,7 @@ pub const Engine = struct {
         h.update(std.mem.asBytes(&self.unweighted));
         for (self.phases.items) |*p| h.update(std.mem.asBytes(&p.serial));
         // (the pixel mask the scores are taken under: found before the patterns go up, since it
-        // may read patterns for their average)
+        // may read patterns itself)
         const lc_mask = (try self.frame(self.levelOf(.score))).pix_id;
         if (lc_mask != 0) h.update(std.mem.asBytes(&lc_mask));
         const key = h.final() | 1;

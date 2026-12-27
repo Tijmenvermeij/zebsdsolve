@@ -363,8 +363,8 @@ class Solver:
     def score_mask(self, full=False):
         """The pixels a pattern is scored under, (h, w) bool at the reduced size (the `binning`
         setting) or (`full`) the stored one: the circular mask (`mask`, `mask_radius`) and the
-        pixel mask (`mask_dead`, `mask_shadow`, found from the scan's stored static background or
-        the patterns' average)."""
+        pixel mask (`mask_dead`, `mask_shadow`), found from averages of the scan's own patterns
+        over tiles of the map: the first call for a scan reads up to 1024 of them."""
         h, w = self.shape(full)
         out = np.empty(h * w, np.uint8)
         self._check(self._lib.ze_score_mask(self._e, int(full), out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), out.size), "score_mask")

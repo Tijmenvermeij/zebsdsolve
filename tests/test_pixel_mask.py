@@ -15,6 +15,11 @@ between its chips) and the rows and columns beside it reading 8 % low:
 - asking for a mask the scan has nothing for changes nothing, bit for bit;
 - overlap fits refuse a pixel mask.
 
+Where the shadow is found (class Shadow): from the patterns' own averages over the map's tiles,
+whatever static background is stored with them, and anew for every scan and kind of pattern;
+the noise of a small map's dim corners is none, and one stored as 0 is found all the same;
+the nickel scan, which has none, loses a few corner pixels outside the circle at most.
+
 And on patterns of their own (class FirstOrder), the blurs being first-order normalized
 convolutions (a plane fitted under the blur's weights):
 
@@ -27,6 +32,7 @@ convolutions (a plane fitted under the blur's weights):
 """
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,6 +44,11 @@ try:
 except ImportError:
     sys.path.insert(0, str(ROOT / "python"))
     import zebsdsolve as ze
+
+try:
+    import h5py
+except ImportError:
+    h5py = None
 
 DATA = Path(os.environ.get("ZEBSDSOLVE_TESTDATA", ROOT / "testdata"))
 NI = DATA / "nickel" / "Ni_master_20kV.npz"
@@ -125,10 +136,9 @@ class PixelMask(unittest.TestCase):
         # a mask that would leave under half the circle is not applied
         self.base(mask_dead_grow=20)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
-        # a shadow that would: it is left out, and the gap stays masked
+        # (the hump's own fall is no shadow, at any level)
         self.base(mask_shadow=True, mask_shadow_level=0.99, mask_grow=10)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
-        self.assertTrue(any("shadow left out" in e.get("text", "") for e in self.s.events()))
         # reduced by 2: stored rows 28–31 lie in reduced rows 14 and 15
         self.base(binning=2)
         red = np.zeros((30, 30), bool)
@@ -137,6 +147,20 @@ class PixelMask(unittest.TestCase):
         np.testing.assert_array_equal(self.s.score_mask(full=False), circle(30, 30) & ~red)
         self.base(mask_dead=False)
         np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
+
+    def test_a_shadow_over_half_the_circle_is_left_out(self):
+        # the top third of the detector shadowed: masked, but not when grown to over half
+        lit = 0.05 + 0.95 / (1 + np.exp(-(np.arange(H) - 20.0)))
+        self.use((self.gapped * lit[:, None]).astype(np.float32))
+        self.base(mask_shadow=True, mask_shadow_level=0.99, mask_grow=0)
+        self.s.events()
+        m = self.s.score_mask(full=True)
+        self.assertFalse(m[:18].any())
+        np.testing.assert_array_equal(m[24:], (circle(H, W) & ~self.gap)[24:])
+        self.assertFalse(any("shadow left out" in e.get("text", "") for e in self.s.events()))
+        self.base(mask_shadow=True, mask_shadow_level=0.99, mask_grow=10)
+        np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W) & ~self.gap)
+        self.assertTrue(any("shadow left out" in e.get("text", "") for e in self.s.events()))
 
     def test_masked_pixels_change_no_processed_pattern(self):
         cells = [0, 5, 17, 30]
@@ -225,6 +249,139 @@ class PixelMask(unittest.TestCase):
         with self.assertRaises(ze.Error) as ctx:
             self.s.overlap_cells([0, 1], max_components=2)
         self.assertIn("pixel mask", str(ctx.exception))
+
+
+class Shadow(unittest.TestCase):
+    ROWS, COLS = 9, 10
+    SET = dict(binning=1, static_background="none", dynamic_background="subtract", noise_weights=False, anscombe=False, nlpar=False,
+               mask=True, mask_radius=1.0, mask_dead=False, mask_shadow=True, mask_shadow_level=0.5, mask_grow=1, mask_dead_grow=0)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s = ze.Solver()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.s.close()
+
+    def patterns(self, corner=None, moves=0.0, rows=ROWS, cols=COLS):
+        """Noise on a hump of light falling to 0.2 in the corners, with (or without) a shadow over
+        a bottom corner (0 left, 1 right) that moves out by `moves` pixels down the map; and what
+        of it is dark in every row, and lit in every row."""
+        yy, xx = np.mgrid[:H, :W].astype(np.float64)
+        hump = 2000 * np.exp(np.log(0.2) * ((yy - 29.5) ** 2 + (xx - 29.5) ** 2) / (2 * 29.5 ** 2))
+        d = (H - 1 - yy) + (xx if corner == 0 else W - 1 - xx)
+        out = np.empty((rows, cols, H, W))
+        rng = np.random.default_rng(2)
+        for r in range(rows):
+            lit = 1.0 if corner is None else 0.02 + 0.98 / (1 + np.exp(-(d - 26 - moves * r / (rows - 1)) / 1.4))
+            out[r] = hump * lit * (1 + 0.1 * rng.normal(size=(cols, H, W)))
+        return out, d < 26 + moves - 3, d > 26 + moves + 9
+
+    def check(self, corner, moves=0.0):
+        m = self.s.score_mask(full=True)
+        _, dark, lit = self.patterns(corner, moves, 2, 1)
+        self.assertFalse(m[dark].any())
+        np.testing.assert_array_equal(m[lit], circle(H, W)[lit])
+        return m
+
+    def test_nickel_has_no_shadow(self):
+        s = self.s
+        s.open(DATA / "nickel" / "patterns_v2.h5")
+        s.configure(**self.SET)
+        s.events()
+        np.testing.assert_array_equal(s.score_mask(full=True), circle(H, W))
+        ev = s.events()
+        text = [e["text"] for e in ev if "pixel mask from" in e.get("text", "")]
+        self.assertEqual(len(text), 1)
+        masked = int(text[0].split(" masked in all")[0].split()[-1])
+        print(f"  {text[0]}", flush=True)
+        self.assertLessEqual(masked, 31)
+        self.assertTrue(any(e.get("stage") == "mask" for e in ev))
+        # the level and the growing read no pattern again
+        for kw in (dict(mask_shadow_level=0.4), dict(mask_grow=2), dict(mask_dead=True)):
+            s.configure(**kw)
+            s.score_mask(full=True)
+            self.assertFalse(any(e.get("kind") == "progress" for e in s.events()), str(kw))
+
+    def test_a_shadow_that_moves_with_the_beam(self):
+        # (a map large enough for tiles down it: 12 pixels over 32 rows, 3 within a tile)
+        pats, _, _ = self.patterns(0, 12.0, 32, 10)
+        self.s.set_patterns(pats.astype(np.float32))
+        self.s.configure(**self.SET)
+        self.check(0, 12.0)
+
+    def test_noise_in_dim_corners_is_no_shadow(self):
+        # a few counts a pixel, corners at 0.2 of the light, maps too small for many tiles
+        n = 120
+        yy, xx = np.mgrid[:n, :n].astype(np.float64)
+        hump = 2 * np.exp(np.log(0.2) * ((yy - 59.5) ** 2 + (xx - 59.5) ** 2) / (2 * 59.5 ** 2))
+        for rows, cols in ((4, 4), (6, 6), (1, 40), (16, 16)):
+            for seed in range(3):
+                pats = np.random.default_rng(seed).poisson(hump, (rows, cols, n, n)).astype(np.uint8)
+                self.s.set_patterns(pats)
+                self.s.configure(**{**self.SET, "mask": False})
+                masked = int((~self.s.score_mask(full=True)).sum())
+                self.assertLess(masked, 50, f"{rows} x {cols}, seed {seed}")
+
+    def test_a_shadow_stored_as_zero(self):
+        pats, dark, _ = self.patterns()
+        yy, xx = np.mgrid[:H, :W]
+        zero = (H - 1 - yy) + xx < 26
+        frame = (np.minimum(yy, xx) < 2) | (np.maximum(yy, xx) >= H - 2)
+        gap = (abs(yy - 30) < 2) | (abs(xx - 30) < 2)
+        for name, black in {"alone": zero, "in a frame of zeros": zero | frame, "with gaps": zero | gap}.items():
+            for dead in (False, True):
+                self.s.set_patterns(np.where(black, 0, pats).astype(np.float32))
+                self.s.configure(**{**self.SET, "mask": False, "mask_grow": 0, "mask_dead": dead})
+                m = self.s.score_mask(full=True)
+                # the shadow and the frame, and the gaps only as dead pixels
+                want = black if dead or name != "with gaps" else zero
+                np.testing.assert_array_equal(m, ~want, f"{name}, mask_dead {dead}")
+
+    def test_found_anew_for_every_scan(self):
+        s = self.s
+        for corner in (0, 1):
+            s.set_patterns(self.patterns(corner)[0].astype(np.float32))
+            s.configure(**self.SET)
+            self.assertLess(int(self.check(corner).sum()), int(circle(H, W).sum()))
+        s.set_patterns(self.patterns()[0].astype(np.float32))
+        s.configure(**self.SET)
+        np.testing.assert_array_equal(s.score_mask(full=True), circle(H, W))
+        # a toy scan (no shadow; bands as strong as a recorded pattern's) in place of one with a shadow
+        s.set_patterns(self.patterns(0)[0].astype(np.float32))
+        s.configure(**self.SET)
+        self.check(0)
+        s.add_phase(NI)
+        s.set_geometry(pc=PC, sample_tilt_deg=70, detector_tilt_deg=0, px_um=70 * 8, step_x_um=20, step_y_um=20)
+        s.synthesize(toy_rows=4, toy_cols=5, toy_height=H, toy_width=W, toy_grains=3, toy_contrast=0.2)
+        s.configure(**self.SET)
+        np.testing.assert_array_equal(s.score_mask(full=True), circle(H, W))
+
+    @unittest.skipUnless(h5py, "needs h5py")
+    def test_the_stored_background_has_no_say(self):
+        # a background taken elsewhere, without the shadow, on both kinds of a file's patterns:
+        # the unprocessed ones shadowed on the left, the processed ones on the right
+        with tempfile.TemporaryDirectory(prefix="zebsdsolve-mask-") as tmp:
+            path = Path(tmp) / "scan.h5oina"
+            clean = self.patterns()[0].mean((0, 1))
+            left, right = (self.patterns(c)[0].reshape(-1, H, W) for c in (0, 1))
+            with h5py.File(path, "w") as f:
+                g = f.create_group("1/EBSD")
+                h, d = g.create_group("Header"), g.create_group("Data")
+                h.create_dataset("Y Cells", data=[self.ROWS])
+                h.create_dataset("X Cells", data=[self.COLS])
+                h.create_dataset("Processed Static Background", data=np.clip(clean / 12, 0, 255).astype(np.uint8))
+                h.create_dataset("Unprocessed Static Background", data=clean.astype(np.int16))
+                d.create_dataset("Processed Patterns", data=np.clip(right / 12, 0, 255).astype(np.uint8))
+                d.create_dataset("Unprocessed Patterns", data=left.astype(np.int16))
+            for kind, corner in (("unprocessed", 0), ("processed", 1), ("unprocessed", 0)):
+                self.s.configure(stored_patterns=kind)
+                self.s.open(path)
+                self.assertTrue(self.s.scan["has_background"])
+                self.s.configure(**self.SET)
+                self.check(corner)
+            self.s.configure(stored_patterns="processed")
 
 
 def _blur1(a, sigma, axis, power, trunc):
@@ -328,10 +485,16 @@ class FirstOrder(unittest.TestCase):
                 t += np.exp(-((xx - 50) * np.cos(th) + (yy - 50) * np.sin(th) - off) ** 2 / 8)
             pats.append(hump * lit * (1 + 0.1 * t) + rng.normal(scale=10, size=(n, n)))
         pats = np.stack(pats).astype(np.float32)
-        chain = dict(dynamic_background="subtract", dynamic_sigma=0.3, bandpass=True, bp_fine=0.5, bp_coarse=6.0, mask_dead=False, mask_shadow=True)
+        chain = dict(dynamic_background="subtract", dynamic_sigma=0.3, bandpass=True, bp_fine=0.5, bp_coarse=6.0)
+        # the masks: the smoothed average below a level × its 95th percentile, grown by one, as
+        # dead pixels (what a masked pixel holds changes nothing), whatever finds a shadow
+        sm = nc0(pats.mean(0), np.ones((n, n), bool), 1.5)
+        top = np.sort(sm.ravel())[int(0.95 * (n * n - 1))]
         first, zeroth = [], []
         for level in (0.3, 0.4, 0.5, 0.6):
-            m, out = self.run_on(pats, mask_shadow_level=level, **chain)
+            dead = near(sm < level * top, 1)
+            m, out = self.run_on(np.where(dead, 0, pats).astype(np.float32), mask_dead=True, **chain)
+            np.testing.assert_array_equal(m, ~dead)
             self.assertGreater(int((~m).sum()), 500)
             band = m & near(~m, 4)
             inner = m & ~near(~m, 12)
