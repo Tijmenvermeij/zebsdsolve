@@ -71,7 +71,7 @@ try {
     return {same,total:12*8,committed:committed.phase.filter(p=>p>=0).length,retained:actual.phase.filter(p=>p>=0).length,exported,ang:ang.length,h5:bytes.length,
       probe,loss:ze.deviceLost,status:document.getElementById('status').textContent,
       readout:document.getElementById('index-readout').textContent,
-      indexDisabled:document.getElementById('btn-index').disabled,
+      indexDisabled:['btn-index','btn-roi','btn-mask-region'].every(id=>document.getElementById(id).disabled),
       exportEnabled:!document.getElementById('btn-ang').disabled&&!document.getElementById('btn-h5').disabled,
       done:document.getElementById('tab-index').dataset.done,barHidden:document.getElementById('index-progress').hidden};
   `);

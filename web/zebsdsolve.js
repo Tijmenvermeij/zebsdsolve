@@ -876,7 +876,8 @@ export class Zebsdsolve {
   /** The pixels a pattern is scored under, as Uint8Array(h·w) (1 counts, 0 not) at the reduced
    *  size or (full) the stored one: the circular mask (mask, mask_radius) and the pixel mask
    *  (mask_dead, mask_shadow), found from averages of the scan's own patterns over tiles of the
-   *  map: the first call for a scan reads up to 1024 of them. */
+   *  map, or of a region of it (mask_region_*): the first call for a scan, or a region, reads up
+   *  to 1024 of them (the bright ones twice). */
   scoreMask(full = false) {
     return this._serial(() => this._frame(async (f) => {
       const [h, w] = this.shape(full);

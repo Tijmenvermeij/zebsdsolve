@@ -79,7 +79,7 @@ const st = {
   cellInfo: null,      // its cell as drawn
   half: null,          // the hemispheres of a master shown (null: by its symmetry)
   sim: null,           // and the last simulation: its summary, its crystal's name, the settings it ran under
-  roiTool: false,      // the next drag on the map draws the region of interest
+  mapTool: null,       // what the next drag on the map draws (REGIONS): "roi", "mask", or null: nothing
   stage: "filtered",   // how far along its preparation the pattern is shown
   live: new Map(),     // cell → what indexing it on the spot found, under the settings as they are
   keys: new Map(),     // Laue class → its inverse pole figure key
@@ -96,7 +96,7 @@ const st = {
   stop: false,
   indexBandwidth: null,
   showRun: 0,
-  roiDrag: null,
+  boxDrag: null,       // the box being drawn: { tool, r0, c0, r1, c1 }
   // the map's view: zoom (1: all of it), the cell at the well's centre, screen pixels per cell
   view: { k: 1, cx: 0, cy: 0, s: 1 },
   drag: null,
@@ -129,11 +129,11 @@ function deviceLost(info) {
   app.dataset.gpuLost = "1";
   ++st.showRun;
   ++st.masterRun;
-  st.roiDrag = null;
+  st.boxDrag = null;
   invalidateOverview();
   for (const id of ["btn-open", "btn-example", "btn-phase", "btn-toy", "btn-noise", "btn-fit-auto", "btn-fit-pc", "btn-fit-plane",
     "btn-simulate", "btn-sim-phase", "btn-index", "btn-tune", "btn-geo-undo", "btn-geo-file", "btn-geo-plane",
-    "btn-roi", "btn-roi-clear", "pat-live", "file-scan", "file-phase", "file-ang", "bin-choices", "btn-stop"]) $(id).disabled = true;
+    "btn-roi", "btn-roi-clear", "btn-mask-region", "btn-mask-region-clear", "pat-live", "file-scan", "file-phase", "file-ang", "bin-choices", "btn-stop"]) $(id).disabled = true;
   for (const control of document.querySelectorAll(".panel .fields input, .panel .fields select, .panel .tri input, #phases input, #phases button, #btn-add-ang")) control.disabled = true;
   if (st.busy || !indexedCount()) {
     for (const button of document.querySelectorAll(".needs-results, #btn-h5oina")) button.disabled = true;
@@ -313,7 +313,7 @@ function afterSettings(keys) {
   showSweeps();
   showStage();
   const groups = new Set(keys.map(groupOf));
-  if (["noise", "nlpar", "bgstatic", "bgdynamic", "clahe", "bandpass", "mask", "master", "resolution"].some((g) => groups.has(g)) || keys.some((k) => LIVE_KEYS.has(k))) {
+  if (["noise", "nlpar", "bgstatic", "bgdynamic", "clahe", "bandpass", "mask", "maskregion", "master", "resolution"].some((g) => groups.has(g)) || keys.some((k) => LIVE_KEYS.has(k))) {
     st.live.clear();
     showAngle();
     showCell();
@@ -321,6 +321,7 @@ function afterSettings(keys) {
   }
   if (["bgstatic", "resolution", "noise", "clahe", "bgdynamic"].some((g) => groups.has(g))) showBg();
   if (groups.has("roi") || keys.includes("fit_grid")) { st.fit = null; drawMapOverlay(); showRoi(); }
+  if (groups.has("maskregion")) { drawMapOverlay(); showRoi(); }
   // the noise measured again on other quads; the static background's numbers follow it and the model
   if (st.scan && (keys.includes("noise_quads") || keys.some((k) => ["static_background", "static_patterns", "noise_a", "noise_b"].includes(k)))) quietNoise(keys.includes("noise_quads"));
   if (keys.some((k) => ["sim_voltage_kv", "sim_tilt_deg", "sim_bin_kev"].includes(k))) showEnergy();
@@ -534,7 +535,14 @@ function showStage() {
 
 // ── scan ──
 
-const FULL_ROI = { roi_x: 0, roi_y: 0, roi_w: 0, roi_h: 0 };
+/** The regions drawn on the map: their settings, x, y, width and height (0: the whole map), and
+ *  the colours of the box as set and as drawn. */
+const REGIONS = {
+  roi: { keys: ["roi_x", "roi_y", "roi_w", "roi_h"], stroke: "#d6b064", drawn: "#e8c77e", fill: "rgba(214,176,100,.15)" },
+  mask: { keys: ["mask_region_x", "mask_region_y", "mask_region_w", "mask_region_h"], stroke: "#3fb6e8", drawn: "#7fd0f2", fill: "rgba(63,182,232,.15)" },
+};
+const regionOf = (tool) => REGIONS[tool].keys.map((k) => st.settings[k]);
+const regionSet = (tool, box) => Object.fromEntries(REGIONS[tool].keys.map((k, i) => [k, box?.[i] ?? 0]));
 
 function sortScanFiles(files) {
   // the pattern file first, side files after
@@ -625,8 +633,8 @@ function afterOpen(files = [], hints = null) {
   $("map-hover").textContent = hoverText(null);
   invalidateOverview();
   ++st.showRun;
-  st.roiDrag = null;
-  st.roiTool = false;
+  st.boxDrag = null;
+  st.mapTool = null;
   st.sourceFile = files[0] ?? null;
   st.sourceFiles = files;
   st.sourceOpenHints = hints;
@@ -1486,15 +1494,15 @@ function drawMapOverlay() {
   $("show-fit").closest("label").dataset.off = fitStep ? "0" : "1";
   if (!st.scan) return;
   const { rows, cols } = st.scan;
-  const s = st.settings;
   // one screen pixel in map cells: marks keep their size on screen at any zoom
   const u = 1 / st.view.s;
-  if (s.roi_w > 0 && s.roi_h > 0) {
-    over.append(svg("rect", { x: s.roi_x, y: s.roi_y, width: Math.min(s.roi_w, cols - s.roi_x), height: Math.min(s.roi_h, rows - s.roi_y), fill: "none", stroke: "#d6b064", "stroke-width": 1.5 * u, "stroke-dasharray": `${5 * u} ${4 * u}` }));
+  for (const tool of Object.keys(REGIONS)) {
+    const [x, y, w, h] = regionOf(tool);
+    if (w > 0 && h > 0) over.append(svg("rect", { "data-region": tool, x, y, width: Math.min(w, cols - x), height: Math.min(h, rows - y), fill: "none", stroke: REGIONS[tool].stroke, "stroke-width": 1.5 * u, "stroke-dasharray": `${5 * u} ${4 * u}` }));
   }
-  if (st.roiDrag) {
-    const d = st.roiDrag;
-    over.append(svg("rect", { x: Math.min(d.c0, d.c1), y: Math.min(d.r0, d.r1), width: Math.abs(d.c1 - d.c0) + 1, height: Math.abs(d.r1 - d.r0) + 1, fill: "rgba(214,176,100,.15)", stroke: "#e8c77e", "stroke-width": u }));
+  if (st.boxDrag) {
+    const d = st.boxDrag, { drawn, fill } = REGIONS[d.tool];
+    over.append(svg("rect", { x: Math.min(d.c0, d.c1), y: Math.min(d.r0, d.r1), width: Math.abs(d.c1 - d.c0) + 1, height: Math.abs(d.r1 - d.r0) + 1, fill, stroke: drawn, "stroke-width": u }));
   }
   if ($("show-fit").checked && fitStep) {
     const cells = st.fit ? st.fit.cells : fitLattice();
@@ -2259,24 +2267,44 @@ function stepBin(dir) {
   return true;
 }
 
-/** The region of interest on the map's bar: its size, and the cross that clears it. */
+/** The region of interest on the map's bar and the pixel mask's on the Patterns step: the size,
+ *  and the cross that clears it. */
 function showRoi() {
   const s = st.settings;
   const on = s.roi_w > 0 && s.roi_h > 0;
-  $("btn-roi").setAttribute("aria-pressed", String(st.roiTool));
+  $("btn-roi").setAttribute("aria-pressed", String(st.mapTool === "roi"));
   $("btn-roi").dataset.set = on ? "1" : "0";
   $("roi-text").textContent = on ? `region ${s.roi_w} × ${s.roi_h}` : "region";
   $("btn-roi").title = `${on ? `Region of interest: ${s.roi_w} × ${s.roi_h} cells from column ${s.roi_x}, row ${s.roi_y}; the fits and indexing keep to it. ` : "The region of interest, which the fits and indexing keep to (now the whole map). "}Press, then drag a box on the map (shift-drag does it any time).`;
   $("btn-roi-clear").hidden = !on;
-  $("map-well").dataset.tool = st.roiTool ? "roi" : "";
+  const [, , w, h] = regionOf("mask");
+  const masked = w > 0 && h > 0;
+  $("btn-mask-region").setAttribute("aria-pressed", String(st.mapTool === "mask"));
+  $("btn-mask-region").dataset.set = masked ? "1" : "0";
+  $("mask-region-text").textContent = masked ? `shadow region ${w} × ${h}` : "shadow from region";
+  $("btn-mask-region-clear").hidden = !masked;
+  $("map-well").dataset.tool = st.mapTool || "";
 }
 
-function setRoi(set) {
-  if (!st.scan || st.busy || !gpuAvailable()) return;
+/** The next drag on the map draws this region, in place of the other; null: neither. */
+function armTool(tool) {
+  st.mapTool = tool;
+  st.boxDrag = null;
+  showRoi();
+  drawMapOverlay();
+}
+
+/** Set a region drawn on the map, or the whole map (no box); false: not set. */
+function setRegion(tool, box) {
+  if (!st.scan || st.busy || !gpuAvailable()) return false;
+  const set = regionSet(tool, box);
+  // (a region for the shadow is a shadow asked for)
+  if (tool === "mask" && box) set.mask_shadow = true;
   try { st.ze.configure(set); }
-  catch (err) { status(String(err.message || err), true); return; }
-  st.fit = null;
+  catch (err) { status(String(err.message || err), true); return false; }
+  if (tool === "roi") st.fit = null;
   afterSettings(Object.keys(set));
+  return true;
 }
 
 function updateEnabled() {
@@ -2293,7 +2321,7 @@ function updateEnabled() {
   const oxfordReason = !oxford ? "Open the original Oxford H5OINA scan."
     : !canExport || st.gpuLost ? "Index the scan first." : "";
   $("btn-h5oina").disabled = !!oxfordReason;
-  $("btn-roi").disabled = !st.scan || !!st.gpuLost;
+  for (const id of ["btn-roi", "btn-mask-region", "btn-mask-region-clear"]) $(id).disabled = !st.scan || !!st.gpuLost;
   $("btn-key").disabled = !st.scan;
   const addAng = $("btn-add-ang");
   if (addAng) addAng.disabled = !!st.gpuLost;
@@ -3085,8 +3113,10 @@ function updateWiring() {
     if (!b) return;
     if (b.dataset.look) st.cellView.lookAlong(+b.dataset.look); else st.cellView.reset();
   });
-  $("btn-roi").addEventListener("click", () => { st.roiTool = !st.roiTool; showRoi(); if (st.roiTool) status("drag a box on the map for the region of interest (Escape: never mind)"); });
-  $("btn-roi-clear").addEventListener("click", () => setRoi(FULL_ROI));
+  $("btn-roi").addEventListener("click", () => { armTool(st.mapTool === "roi" ? null : "roi"); if (st.mapTool) status("drag a box on the map for the region of interest (Escape: never mind)"); });
+  $("btn-roi-clear").addEventListener("click", () => setRegion("roi"));
+  $("btn-mask-region").addEventListener("click", () => { if (!st.busy) armTool(st.mapTool === "mask" ? null : "mask"); });
+  $("btn-mask-region-clear").addEventListener("click", () => setRegion("mask"));
   // the log: the banner opens it (and folds it again); Escape folds it
   $("console-bar").addEventListener("click", (e) => { if (!e.target.closest("#btn-stop")) openLog(); });
   $("console-bar").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openLog(); } });
@@ -3095,7 +3125,7 @@ function updateWiring() {
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if ($("console").dataset.open === "1") openLog(false);
-    if (st.roiTool || st.roiDrag) { st.roiTool = false; st.roiDrag = null; showRoi(); drawMapOverlay(); }
+    if (st.mapTool || st.boxDrag) armTool(null);
   });
   $("pat-stage").addEventListener("change", (e) => { st.stage = e.target.value; showStage(); showCell(); });
   $("show-fit").addEventListener("change", drawMapOverlay);
@@ -3138,8 +3168,8 @@ function updateWiring() {
   $("btn-zoom").addEventListener("click", resetZoom);
 
   // the map: scroll zooms about the pointer, a drag moves a zoomed map (and scrubs the selection
-  // over one that shows whole), a click selects, shift-drag sets the region of interest, and
-  // the arrow keys step the selection
+  // over one that shows whole), a click selects, shift-drag sets the region of interest (or the
+  // region whose button is pressed), and the arrow keys step the selection
   const map = $("map");
   const well = $("map-well");
   well.addEventListener("wheel", (e) => {
@@ -3171,8 +3201,8 @@ function updateWiring() {
     if (!st.scan || e.button !== 0) return;
     well.focus({ preventScroll: true });
     const p = mapCellAt(e);
-    if (!st.gpuLost && (e.shiftKey || st.roiTool)) {
-      if (p) { st.roiDrag = { r0: p.r, c0: p.c, r1: p.r, c1: p.c }; drawMapOverlay(); }
+    if (!st.gpuLost && (e.shiftKey || st.mapTool)) {
+      if (p) { st.boxDrag = { tool: st.mapTool || "roi", r0: p.r, c0: p.c, r1: p.r, c1: p.c }; drawMapOverlay(); }
       e.preventDefault();
       return;
     }
@@ -3200,9 +3230,9 @@ function updateWiring() {
         if (p && p.cell !== st.cell) selectCell(p.cell);
       }
     }
-    if (st.roiDrag) {
+    if (st.boxDrag) {
       const p = mapCellAt(e);
-      if (p) { st.roiDrag.r1 = p.r; st.roiDrag.c1 = p.c; drawMapOverlay(); }
+      if (p) { st.boxDrag.r1 = p.r; st.boxDrag.c1 = p.c; drawMapOverlay(); }
     }
   });
   window.addEventListener("mouseup", (e) => {
@@ -3210,15 +3240,13 @@ function updateWiring() {
     st.drag = null;
     well.dataset.pan = "0";
     if (d && d.pan && !d.moved) { const p = mapCellAt(e); if (p) selectCell(p.cell); }
-    const roi = st.roiDrag;
-    if (!roi) return;
-    st.roiDrag = null;
-    st.roiTool = false;
-    const x = Math.min(roi.c0, roi.c1), y = Math.min(roi.r0, roi.r1), w = Math.abs(roi.c1 - roi.c0) + 1, h = Math.abs(roi.r1 - roi.r0) + 1;
+    const box = st.boxDrag;
+    if (!box) return;
+    armTool(null);
+    const x = Math.min(box.c0, box.c1), y = Math.min(box.r0, box.r1), w = Math.abs(box.c1 - box.c0) + 1, h = Math.abs(box.r1 - box.r0) + 1;
     // a click without a drag clears the region
     const whole = w < 2 && h < 2;
-    setRoi(whole ? FULL_ROI : { roi_x: x, roi_y: y, roi_w: w, roi_h: h });
-    status(whole ? "region of interest: the whole map" : `region of interest: ${w} × ${h} cells from column ${x}, row ${y}`);
+    if (setRegion(box.tool, whole ? null : [x, y, w, h])) status(`${box.tool === "roi" ? "region of interest" : "shadow region"}: ${whole ? "the whole map" : `${w} × ${h} cells from column ${x}, row ${y}`}`);
   });
   map.addEventListener("mouseleave", () => { $("map-hover").textContent = hoverText(null); });
   // whatever is laid out by hand follows its pane

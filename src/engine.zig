@@ -170,6 +170,25 @@ const RdenKey = struct {
     pix: u64 = 0,
 };
 
+/// The averages a pixel mask is found from (Engine.ensureTiles), and the region of the map (x, y,
+/// width, height) they are over.
+const MaskFrom = struct {
+    region: [4]u32,
+    tiles: pixmask.Averages,
+
+    /// The patterns, for the log.
+    fn say(self: *const MaskFrom, buf: []u8, info: scan_mod.Info, shadow: bool) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        const t = &self.tiles;
+        w.print("{d} patterns", .{t.read}) catch {};
+        const r = self.region;
+        if (r[2] != info.cols or r[3] != info.rows) w.print(" of the region {d} × {d} at column {d}, row {d}", .{ r[2], r[3], r[0], r[1] }) catch {};
+        if (shadow and !t.gated) w.writeAll(" (too few bright ones: all taken for the shadow)") catch {};
+        if (shadow and t.kept != t.read) w.print(" ({d} bright ones for the shadow)", .{t.kept}) catch {};
+        return w.buffered();
+    }
+};
+
 /// What a pixel mask (pixmask.zig) was found from, besides the scan's patterns (closeScan drops
 /// it with them): the settings, the circle and, for a level, its reduction.
 const MaskKey = struct {
@@ -542,10 +561,8 @@ pub const IndexRegion = struct {
     h: u32,
 
     pub fn init(cols: u32, rows: u32, settings: Settings) IndexRegion {
-        if (settings.roi_w == 0 or settings.roi_h == 0) return .{ .cols = cols, .x = 0, .y = 0, .w = cols, .h = rows };
-        const x = @min(settings.roi_x, cols - 1);
-        const y = @min(settings.roi_y, rows - 1);
-        return .{ .cols = cols, .x = x, .y = y, .w = @min(settings.roi_w, cols - x), .h = @min(settings.roi_h, rows - y) };
+        const x, const y, const w, const h = settings_mod.regionOf(rows, cols, settings.roi_x, settings.roi_y, settings.roi_w, settings.roi_h);
+        return .{ .cols = cols, .x = x, .y = y, .w = w, .h = h };
     }
 
     pub fn contains(self: IndexRegion, cell: usize) bool {
@@ -733,10 +750,8 @@ pub const Engine = struct {
     mk_stored: []u8 = &.{},
     mk_stored_key: ?MaskKey = null,
     mk_stored_applied: bool = false,
-    /// what it is found from: the averages of the map's tiles at stored size, back to back
-    /// (ensureTiles; empty: not read yet), and the patterns they were taken over
-    mk_tiles: []f32 = &.{},
-    mk_tiles_n: usize = 0,
+    /// what the mask is found from (ensureTiles; null: not read yet)
+    mk_from: ?MaskFrom = null,
     /// a read of them is under way (ensureTiles)
     mk_reading: bool = false,
     /// noise fits made on this scan (the weights follow the last)
@@ -991,8 +1006,8 @@ pub const Engine = struct {
         self.mk_key = .{ null, null };
         self.mk_hash = .{ 0, 0 };
         self.mk_stored_key = null;
-        self.gpa.free(self.mk_tiles);
-        self.mk_tiles = &.{};
+        if (self.mk_from) |*m| m.tiles.deinit(self.gpa);
+        self.mk_from = null;
         self.told_no_background = false;
         self.gpa.free(self.noise_map);
         self.noise_map = &.{};
@@ -1219,12 +1234,10 @@ pub const Engine = struct {
     }
 
     /// A new scan (or new patterns) starts at the whole map: a region drawn on another scan
-    /// says nothing of this one, and would silently keep the fits and indexing to it.
+    /// says nothing of this one, and would silently keep the fits and indexing (or the patterns
+    /// the pixel mask is found from) to it.
     fn wholeMap(set: *Settings) void {
-        set.roi_x = 0;
-        set.roi_y = 0;
-        set.roi_w = 0;
-        set.roi_h = 0;
+        inline for (.{ "roi_x", "roi_y", "roi_w", "roi_h", "mask_region_x", "mask_region_y", "mask_region_w", "mask_region_h" }) |f| @field(set, f) = 0;
     }
 
     fn adoptInfo(self: *Engine, si: scan_mod.Info, detector_width_mm: f64) void {
@@ -1955,49 +1968,56 @@ pub const Engine = struct {
         return if (wt) |w| w.hash else 0;
     }
 
-    /// What the pixel mask is found from: the patterns' averages over the map's tiles, as stored
-    /// (pixmask.tileCells: at most 1024 patterns, read once for a scan). In the browser a read
-    /// waits, and other calls run meanwhile: they may change the settings, and nothing here takes
-    /// any; a read for a scan that was closed is dropped, and a second one at a time refused.
+    /// What the pixel mask is found from: the patterns' averages, as stored, over the tiles of
+    /// the map or of the region asked for (settings mask_region_*; pixmask.Averages: at most 1024
+    /// patterns, and the bright ones of them once more where others are dark), read once for a
+    /// region of a scan. In the browser a read waits, and other calls run meanwhile: they may
+    /// change the settings, of which only the region matters here (taken again after the reads);
+    /// a read for a scan that was closed is dropped, and a second one at a time refused.
     fn ensureTiles(self: *Engine) !void {
-        if (self.mk_tiles.len != 0) return;
-        if (self.mk_reading) return error.Busy;
-        self.mk_reading = true;
-        defer self.mk_reading = false;
-        const serial = self.scan_serial;
-        const gpa = self.gpa;
         const i = try self.info();
-        const px = @as(usize, i.pat_h) * i.pat_w;
+        while (true) {
+            const s = &self.set;
+            const region = settings_mod.regionOf(i.rows, i.cols, s.mask_region_x, s.mask_region_y, s.mask_region_w, s.mask_region_h);
+            if (self.mk_from) |*m| if (std.mem.eql(u32, &m.region, &region)) return;
+            if (self.mk_reading) return error.Busy;
+            self.mk_reading = true;
+            defer self.mk_reading = false;
+            const serial = self.scan_serial;
+            var t = try pixmask.Averages.init(self.gpa, pixmask.tileCells(i.cols, region), i.pat_h, i.pat_w);
+            errdefer t.deinit(self.gpa);
+            try self.readTiles(&t, serial);
+            t.gate();
+            try self.readTiles(&t, serial);
+            try t.finish(self.gpa);
+            if (self.mk_from) |*m| m.tiles.deinit(self.gpa);
+            self.mk_from = .{ .region = region, .tiles = t };
+            self.mk_stored_key = null;
+        }
+    }
+
+    /// One pass over the cells `t` asks for.
+    fn readTiles(self: *Engine, t: *pixmask.Averages, serial: u64) !void {
+        const i = try self.info();
         const pb = try self.patternBytes();
-        const t = pixmask.tileCells(i.rows, i.cols);
-        // (summed as f32: 64 patterns of 16 bits a tile add up exactly)
-        const tiles = try gpa.alloc(f32, px * t.tiles);
-        errdefer gpa.free(tiles);
-        @memset(tiles, 0);
-        const one = try gpa.alloc(f64, px);
-        defer gpa.free(one);
-        var count: [256]u32 = @splat(0);
+        const one = try self.gpa.alloc(f64, @as(usize, i.pat_h) * i.pat_w);
+        defer self.gpa.free(one);
         const most: usize = std.math.clamp((64 << 20) / pb, 1, 256);
+        const total = t.cells.n;
         var done: usize = 0;
-        while (done < t.n) {
+        while (done < total) {
             if (self.cancel.get()) return error.Cancelled;
-            const n = @min(t.n - done, most);
-            const bytes = try self.readCells(t.cells[done..][0..n], false);
+            const n = @min(total - done, most);
+            const bytes = try self.readCells(t.cells.cells[done..][0..n], false);
             if (self.scan_serial != serial) return error.ScanChanged;
-            for (t.tile[done..][0..n], 0..) |at, k| {
+            for (0..n) |k| {
                 noise_mod.decode(i.pixel, bytes[k * pb ..][0..pb], one);
-                for (tiles[at * px ..][0..px], one) |*a, v| a.* += @floatCast(v);
-                count[at] += 1;
+                t.add(done + k, one);
             }
             done += n;
-            if (t.n > most) self.events.emit(.{ .kind = "progress", .stage = "mask", .done = done, .total = t.n });
+            if (total > most) self.events.emit(.{ .kind = "progress", .stage = "mask", .done = done, .total = total });
         }
         if (self.scan_serial != serial) return error.ScanChanged;
-        for (count[0..t.tiles], 0..) |c, at| for (tiles[at * px ..][0..px]) |*a| {
-            a.* /= @floatFromInt(c);
-        };
-        self.mk_tiles = tiles;
-        self.mk_tiles_n = t.n;
     }
 
     /// The pixel mask at a level on the device (settings mask_dead, mask_shadow; pixmask.zig),
@@ -2018,7 +2038,8 @@ pub const Engine = struct {
         const i = try self.info();
         var key: MaskKey = .{ .dead = st.mask_dead, .shadow = st.mask_shadow, .level = st.mask_shadow_level, .grow = if (st.mask_shadow) st.mask_grow else 0, .dead_grow = if (st.mask_dead) st.mask_dead_grow else 0, .circle = st.mask, .radius = st.mask_radius };
         if (self.mk_stored_key == null or !std.meta.eql(self.mk_stored_key.?, key)) {
-            const found = try pixmask.detect(self.gpa, self.mk_tiles, i.pat_h, i.pat_w, .{
+            const from = &self.mk_from.?;
+            const found = try pixmask.detect(self.gpa, from.tiles.all, from.tiles.refs, i.pat_h, i.pat_w, .{
                 .dead = st.mask_dead,
                 .shadow = st.mask_shadow,
                 .level = st.mask_shadow_level,
@@ -2031,13 +2052,15 @@ pub const Engine = struct {
             self.mk_stored_key = key;
             self.mk_stored_applied = found.applied and found.masked > 0;
             self.mk_key = .{ null, null };
-            const of = self.mk_tiles_n;
-            if (found.shadow_dropped) self.events.log("pixel mask: shadow left out; its {d} pixels (from {d} patterns, {d} of {d} map tiles; level {d:.2}, grown by {d}) would leave {d:.0} % of the mask's circle", .{ found.shadow, of, found.tiles_used, found.tiles, st.mask_shadow_level, st.mask_grow, 100 * found.left_shadow });
+            var buf: [240]u8 = undefined;
+            const of = from.say(&buf, i, st.mask_shadow);
+            const tiles = from.tiles.cells.tiles;
+            if (found.shadow_dropped) self.events.log("pixel mask: shadow left out; its {d} pixels (from {s}, {d} of {d} map tiles; level {d:.2}, grown by {d}) would leave {d:.0} % of the mask's circle", .{ found.shadow, of, found.tiles_used, tiles, st.mask_shadow_level, st.mask_grow, 100 * found.left_shadow });
             if (!found.applied) {
-                self.events.log("pixel mask: not applied; from {d} patterns it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
+                self.events.log("pixel mask: not applied; from {s} it would leave {d:.0} % of the mask's circle", .{ of, 100 * found.left });
             } else if (st.mask_shadow and !found.shadow_dropped) {
-                self.events.log("pixel mask from {d} patterns: {d} pixels at 0 or below (grown by {d}), {d} in the shadow ({d} of {d} map tiles used; level {d:.2}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.shadow, found.tiles_used, found.tiles, st.mask_shadow_level, st.mask_grow, found.masked, 100 * found.left });
-            } else self.events.log("pixel mask from {d} patterns: {d} pixels at 0 or below (grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.masked, 100 * found.left });
+                self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} in the shadow ({d} of {d} map tiles used; level {d:.2}, grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.shadow, found.tiles_used, tiles, st.mask_shadow_level, st.mask_grow, found.masked, 100 * found.left });
+            } else self.events.log("pixel mask from {s}: {d} pixels at 0 or below (grown by {d}), {d} masked in all; {d:.0} % of the circle left", .{ of, found.dead, st.mask_dead_grow, found.masked, 100 * found.left });
         }
         if (!self.mk_stored_applied) {
             self.mk_key[k] = null;

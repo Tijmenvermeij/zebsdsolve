@@ -1,12 +1,13 @@
 //! The detector's pixel mask: which stored pixels of every pattern carry no signal, found on
 //! the host from the patterns alone. A stored static background is not asked: it is often taken
 //! elsewhere (on another specimen, without the shadow), and its dim corners are no shadow. The
-//! map is cut into up to 4 × 4 tiles, fewer when it is small, and up to 64 patterns of each,
-//! spread over it, are averaged (tileCells). Two kinds (settings mask_dead, mask_shadow):
+//! map, or a region of it (settings mask_region_*), is cut into up to 4 × 4 tiles, fewer when it
+//! is small, and up to 64 patterns of each, spread over it, are averaged (tileCells, Averages).
+//! Two kinds (settings mask_dead, mask_shadow):
 //!
-//!   dead      pixels at or below 0 in the sum of the tiles' averages: a direct detector's gaps
-//!             between its chips (Bruker's eWarp: rows and columns 50–52 of 103, 0 in every
-//!             pattern), dead pixels
+//!   dead      pixels at or below 0 in the sum of the tiles' averages, of all their patterns: a
+//!             direct detector's gaps between its chips (Bruker's eWarp: rows and columns 50–52
+//!             of 103, 0 in every pattern), dead pixels
 //!   shadow    a shadow cast on the detector from its border, told from the light's own fall
 //!             toward the corners by its steep edge. In each tile (the shadow moves with the
 //!             beam) the average, less its hot pixels (a 3 × 3 median) and smoothed (a Gaussian
@@ -18,6 +19,17 @@
 //!             crossing it, in regions that reach the pattern's edge (dead pixels pass on the
 //!             edge): not a dark patch inside. Regions of zeros wider than a gap (blackRegions)
 //!             are rim too. The mask is the union of the tiles' shadows.
+//!
+//!             Only bright patterns are averaged for it. Beside the specimen most are dark, and
+//!             the few that are not come from walls and edges under shadows of their own, which
+//!             the union would take over. A pattern's brightness is the 95th percentile of its
+//!             pixels (every second row and column). A pattern under `BRIGHT` of the lit ones'
+//!             median is left out, the lit ones being those above `LIT` of the 95th percentile
+//!             over the patterns read (the median, so that a strip or a phase much brighter than
+//!             the rest does not leave the rest out), and a tile with fewer than an eighth of its
+//!             patterns left is passed over. Where no tile
+//!             has as many, or a brightness is below 0, all the patterns are averaged
+//!             (Averages.gate).
 //!
 //! Known limits: light that falls very steeply of itself near a rim, much faster there than over
 //! the rest of the pattern, can be taken for a shadow, and so can dark bands at the pattern's
@@ -67,6 +79,14 @@ pub const Options = struct {
 const TILES = 4;
 const TILE_CELLS = 64;
 const TILE_LEAST = 32;
+/// The least brightness of a pattern in the shadow's averages, against the median of the scan's lit
+/// ones, those above `LIT` of its 95th percentile; and the share of a tile's patterns that have to
+/// pass, one in so many (a few patterns' shadows and bands do not average out).
+const BRIGHT = 0.5;
+const LIT = 0.2;
+const TILE_SHARE = 8;
+/// About the most pixels of a pattern its brightness is taken from.
+const BRIGHT_PIXELS = 8192;
 
 /// The cells the tiles' averages are taken over, ascending, and each one's tile (row-major).
 pub const TileCells = struct {
@@ -97,13 +117,14 @@ fn tileGrid(rows: u64, cols: u64) [2]u64 {
     return .{ tr, tc };
 }
 
-/// The tiles of a map (tileGrid), and in each a lattice of up to 64 cells (8 × 8, or longer where
-/// the tile is narrow), each at the centre of its share; all of a tile that has no more.
-pub fn tileCells(rows_: u32, cols_: u32) TileCells {
+/// The tiles (tileGrid) of a region of a map `map_cols` wide (x, y, width and height in cells,
+/// within the map), and in each a lattice of up to 64 cells (8 × 8, or longer where the tile is
+/// narrow), each at the centre of its share; all of a tile that has no more.
+pub fn tileCells(map_cols: u32, region: [4]u32) TileCells {
     var out: TileCells = .{};
-    if (rows_ == 0 or cols_ == 0) return out;
-    const rows: u64 = rows_;
-    const cols: u64 = cols_;
+    if (region[2] == 0 or region[3] == 0) return out;
+    const cols: u64 = region[2];
+    const rows: u64 = region[3];
     const tr, const tc = tileGrid(rows, cols);
     out.tiles = @intCast(tr * tc);
     const widest = (cols + tc - 1) / tc;
@@ -119,7 +140,7 @@ pub fn tileCells(rows_: u32, cols_: u32) TileCells {
                 const nc = ((b + 1) * cols + tc - 1) / tc - c0;
                 const gc: u64 = @min(nc, @as(u64, TILE_CELLS) / gr);
                 for (0..@intCast(gc)) |j| {
-                    out.cells[out.n] = r * cols + c0 + (2 * j + 1) * nc / (2 * gc);
+                    out.cells[out.n] = (region[1] + r) * map_cols + region[0] + c0 + (2 * j + 1) * nc / (2 * gc);
                     out.tile[out.n] = @intCast(a * tc + b);
                     out.n += 1;
                 }
@@ -127,6 +148,170 @@ pub fn tileCells(rows_: u32, cols_: u32) TileCells {
         }
     }
     return out;
+}
+
+/// The averages the mask is found from, taken in one pass over the tiles' cells, or two: the
+/// first is over all of them (add), which gives the dead pixels and each pattern's brightness;
+/// `gate` leaves in `cells` those that have to be read again, the bright ones of the tiles that
+/// have others too, for a second (add); then `finish`. No pattern is held.
+pub const Averages = struct {
+    /// the cells of the pass at hand
+    cells: TileCells,
+    h: u32,
+    w: u32,
+    /// the tiles' averages back to back (h × w each); after `finish`, of the tiles used alone
+    refs: []f32,
+    /// after `gate`: the sum of the tiles' averages over all their patterns
+    all: []f64,
+    /// patterns read in the first pass, and those in the averages in `refs`
+    read: usize,
+    kept: usize = 0,
+    /// tiles in `refs`
+    used: usize = 0,
+    /// false: no tile had enough bright patterns, and all are averaged
+    gated: bool = true,
+    /// the patterns' brightness, in the first pass's order
+    bright: [TileCells.MOST]f32 = @splat(0),
+    count: [TILES * TILES]u32 = @splat(0),
+    use: [TILES * TILES]bool = @splat(true),
+    first: bool = true,
+
+    pub fn init(gpa: std.mem.Allocator, cells: TileCells, h: u32, w: u32) !Averages {
+        const px = @as(usize, h) * w;
+        const refs = try gpa.alloc(f32, px * cells.tiles);
+        errdefer gpa.free(refs);
+        @memset(refs, 0);
+        return .{ .cells = cells, .h = h, .w = w, .refs = refs, .all = try gpa.alloc(f64, px), .read = cells.n };
+    }
+
+    pub fn deinit(self: *Averages, gpa: std.mem.Allocator) void {
+        gpa.free(self.refs);
+        gpa.free(self.all);
+    }
+
+    /// The pattern of the k-th of `cells`. (Summed as f32: 64 patterns of 16 bits a tile add up
+    /// exactly.)
+    pub fn add(self: *Averages, k: usize, pattern: []const f64) void {
+        const at = self.cells.tile[k];
+        for (self.tileOf(at), pattern) |*a, v| a.* += @floatCast(v);
+        self.count[at] += 1;
+        if (self.first) self.bright[k] = brightness(pattern, self.h, self.w);
+    }
+
+    fn tileOf(self: *Averages, t: usize) []f32 {
+        const px = self.all.len;
+        return self.refs[t * px ..][0..px];
+    }
+
+    fn divide(self: *Averages, t: usize) void {
+        for (self.tileOf(t)) |*a| a.* /= @floatFromInt(self.count[t]);
+    }
+
+    /// After the first pass: the sums over all the patterns, and `cells` cut to those a second
+    /// one has to add (none: finish as it is).
+    pub fn gate(self: *Averages) void {
+        const tiles = self.cells.tiles;
+        const n = self.cells.n;
+        for (0..tiles) |t| self.divide(t);
+        for (self.all, 0..) |*a, p| {
+            a.* = 0;
+            for (0..tiles) |t| a.* += self.refs[t * self.all.len + p];
+        }
+        self.first = false;
+        self.cells.n = 0;
+        self.kept = n;
+        // (a brightness below 0 says that the stored 0 is not where there is no light: a ratio
+        // of two means nothing then)
+        var sorted = self.bright;
+        std.mem.sort(f32, sorted[0..n], {}, std.sort.asc(f32));
+        if (n == 0 or sorted[0] < 0) return;
+        const top = sorted[95 * (n - 1) / 100];
+        var dark: usize = 0;
+        while (sorted[dark] < LIT * top) dark += 1;
+        const least = BRIGHT * sorted[dark + (n - 1 - dark) / 2];
+        var pass: [TILES * TILES]u32 = @splat(0);
+        for (self.bright[0..n], self.cells.tile[0..n]) |b, t| pass[t] += @intFromBool(b >= least);
+        var any = false;
+        for (self.use[0..tiles], pass[0..tiles], self.count[0..tiles]) |*u, k, of| {
+            u.* = k * TILE_SHARE >= of;
+            any = any or u.*;
+        }
+        if (!any) {
+            self.gated = false;
+            self.use = @splat(true);
+            return;
+        }
+        self.kept = 0;
+        for (0..tiles) |t| if (self.use[t]) {
+            self.kept += pass[t];
+        };
+        for (0..n) |k| {
+            const t = self.cells.tile[k];
+            if (!self.use[t] or pass[t] == self.count[t] or !(self.bright[k] >= least)) continue;
+            self.cells.cells[self.cells.n] = self.cells.cells[k];
+            self.cells.tile[self.cells.n] = t;
+            self.cells.n += 1;
+        }
+        for (0..tiles) |t| if (self.use[t] and pass[t] != self.count[t]) {
+            @memset(self.tileOf(t), 0);
+            self.count[t] = 0;
+        };
+    }
+
+    /// After the last pass: `refs` cut to the averages of the tiles used, in their order.
+    pub fn finish(self: *Averages, gpa: std.mem.Allocator) !void {
+        var again: [TILES * TILES]bool = @splat(false);
+        for (self.cells.tile[0..self.cells.n]) |t| again[t] = true;
+        for (0..self.cells.tiles) |t| {
+            if (again[t]) self.divide(t);
+            if (!self.use[t]) continue;
+            if (t != self.used) @memcpy(self.tileOf(self.used), self.tileOf(t));
+            self.used += 1;
+        }
+        self.refs = try gpa.realloc(self.refs, self.used * self.all.len);
+    }
+};
+
+/// A pattern's brightness: the 95th percentile over every second row and column (fewer of a large
+/// pattern), what is no number left out; 0 where nothing is.
+fn brightness(pattern: []const f64, h: u32, w: u32) f32 {
+    var step: usize = 2;
+    while ((h / step + 1) * (w / step + 1) > BRIGHT_PIXELS) step += 1;
+    var some: [BRIGHT_PIXELS]f32 = undefined;
+    var n: usize = 0;
+    var r: usize = 0;
+    while (r < h) : (r += step) {
+        var c: usize = 0;
+        while (c < w) : (c += step) {
+            const v = pattern[r * w + c];
+            if (!std.math.isFinite(v)) continue;
+            some[n] = @floatCast(v);
+            n += 1;
+        }
+    }
+    return if (n == 0) 0 else nth(some[0..n], 95 * (n - 1) / 100);
+}
+
+/// The k-th smallest (from 0), by Hoare's selection; the values change places.
+fn nth(v: []f32, k: usize) f32 {
+    var lo: usize = 0;
+    var hi: usize = v.len - 1;
+    while (lo < hi) {
+        const pivot = v[lo + (hi - lo) / 2];
+        var i = lo;
+        var j = hi;
+        while (true) {
+            while (v[i] < pivot) i += 1;
+            while (v[j] > pivot) j -= 1;
+            if (i >= j) break;
+            std.mem.swap(f32, &v[i], &v[j]);
+            i += 1;
+            j -= 1;
+        }
+        // (up to j nothing is above the pivot, past it nothing below)
+        if (k <= j) hi = j else lo = j + 1;
+    }
+    return v[k];
 }
 
 pub const Found = struct {
@@ -159,8 +344,8 @@ fn inCircle(c: [3]f32, r: usize, col: usize) bool {
 }
 
 /// The mask from the averages of the map's tiles, back to back in `refs`, each h × w
-/// (row-major).
-pub fn detect(gpa: std.mem.Allocator, refs: []const f32, h: u32, w: u32, o: Options) !Found {
+/// (row-major). `all`: the sum of all the tiles' averages, for the dead pixels (null: of `refs`).
+pub fn detect(gpa: std.mem.Allocator, all: ?[]const f64, refs: []const f32, h: u32, w: u32, o: Options) !Found {
     const n = @as(usize, h) * w;
     std.debug.assert(n > 0 and refs.len > 0 and refs.len % n == 0);
     const valid = try gpa.alloc(u8, n);
@@ -175,7 +360,9 @@ pub fn detect(gpa: std.mem.Allocator, refs: []const f32, h: u32, w: u32, o: Opti
     defer gpa.free(sums);
     for (dead, sums, 0..) |*d, *s, p| {
         var sum: f64 = 0;
-        for (0..out.tiles) |t| sum += refs[t * n + p];
+        if (all) |a| {
+            sum = a[p];
+        } else for (0..out.tiles) |t| sum += refs[t * n + p];
         d.* = !(sum > 0 and std.math.isFinite(sum));
         s.* = sum;
     }
@@ -597,7 +784,7 @@ test "dead pixels: the cross of zeros, exactly" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 0 });
+    const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .grow = 0 });
     defer gpa.free(f.valid);
     try testing.expectEqual(@as(usize, 4 * 64 - 4), f.dead);
     for (0..64) |r| for (0..64) |c| {
@@ -605,11 +792,11 @@ test "dead pixels: the cross of zeros, exactly" {
         try testing.expectEqual(@as(u8, if (cross) 0 else 1), f.valid[r * 64 + c]);
     };
     // the shadow's growing leaves the dead pixels as they are
-    const g = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 3 });
+    const g = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .grow = 3 });
     defer gpa.free(g.valid);
     try testing.expectEqualSlices(u8, f.valid, g.valid);
     // their own growing by one: the rows and columns beside the cross go too, and nothing else
-    const d = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1 });
+    const d = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .dead_grow = 1 });
     defer gpa.free(d.valid);
     for (0..64) |r| for (0..64) |c| {
         const near = (r >= 30 and r <= 33) or (c >= 30 and c <= 33);
@@ -621,7 +808,7 @@ test "shadow: the 0.5 contour from the border, not a dark island inside" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, true);
     defer gpa.free(ref);
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 0 });
+    const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 0 });
     defer gpa.free(f.valid);
     try testing.expect(f.applied);
     try testing.expect(f.shadow > 0);
@@ -660,9 +847,9 @@ test "grow widens the shadow alone" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
-    const a = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 0 });
+    const a = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 0 });
     defer gpa.free(a.valid);
-    const b = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 2 });
+    const b = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .shadow = true, .grow = 2 });
     defer gpa.free(b.valid);
     try testing.expect(b.masked > a.masked);
     // beside the cross, far from the shadow, nothing changes
@@ -685,7 +872,7 @@ test "shadow: a dark patch on a gap is not reached along the gap" {
         const dc = @as(f64, @floatFromInt(c)) - 37;
         if (dr * dr + dc * dc <= 36 and ref[r * 64 + c] > 0) ref[r * 64 + c] *= 0.2;
     };
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 0 });
+    const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 0 });
     defer gpa.free(f.valid);
     try testing.expectEqual(@as(u8, 1), f.valid[40 * 64 + 37]);
     try testing.expectEqual(@as(u8, 0), f.valid[0]);
@@ -696,10 +883,10 @@ test "a shadow that leaves less than half the circle is dropped, the dead pixels
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
     const circle: [3]f32 = .{ 31.5, 31.5, 32 * 32 };
-    const dead = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .circle = circle });
+    const dead = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .circle = circle });
     defer gpa.free(dead.valid);
     // the shadow grown by 20 takes most of the circle
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .shadow = true, .level = 0.9, .grow = 20, .circle = circle });
+    const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .dead_grow = 1, .shadow = true, .level = 0.9, .grow = 20, .circle = circle });
     defer gpa.free(f.valid);
     try testing.expect(f.applied);
     try testing.expect(f.shadow_dropped);
@@ -710,7 +897,7 @@ test "a shadow that leaves less than half the circle is dropped, the dead pixels
     try testing.expectEqual(dead.left, f.left);
     try testing.expectEqualSlices(u8, dead.valid, f.valid);
     // a shadow that leaves enough is kept
-    const k = try detect(gpa, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 1, .circle = circle });
+    const k = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .shadow = true, .level = 0.5, .grow = 1, .circle = circle });
     defer gpa.free(k.valid);
     try testing.expect(k.applied and !k.shadow_dropped);
     try testing.expectEqual(@as(f64, 1), k.left_shadow);
@@ -723,7 +910,7 @@ test "dead pixels alone that leave less than half the circle: nothing is masked"
     const circle: [3]f32 = .{ 31.5, 31.5, 32 * 32 };
     // the cross grown by 12 takes most of the circle, with the shadow or without it
     for ([_]bool{ false, true }) |shadow| {
-        const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .dead_grow = 12, .shadow = shadow, .level = 0.9, .grow = 20, .circle = circle });
+        const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .dead_grow = 12, .shadow = shadow, .level = 0.9, .grow = 20, .circle = circle });
         defer gpa.free(f.valid);
         try testing.expect(!f.applied);
         try testing.expectEqual(shadow, f.shadow_dropped);
@@ -736,7 +923,7 @@ test "binning: a reduced pixel is valid only when all it covers is" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
-    const f = try detect(gpa, ref, 64, 64, .{ .dead = true, .grow = 0 });
+    const f = try detect(gpa, null, ref, 64, 64, .{ .dead = true, .grow = 0 });
     defer gpa.free(f.valid);
     var out: [32 * 32]f32 = undefined;
     try reduceTo(gpa, f.valid, 64, 64, 2, &out);
@@ -786,7 +973,7 @@ test "the light's own fall toward the corners is no shadow" {
         defer gpa.free(ref);
         for ([_][3]f64{ .{ 0.2, 0, 0 }, .{ 0.05, 0, 0 }, .{ 0.2, 0.2, 0.25 }, .{ 0.05, 0.2, 0.25 } }) |k| for ([_]f64{ 0.5, 0.9 }) |level| {
             hump(ref, hw[0], hw[1], k[0], k[1], k[2]);
-            const f = try detect(gpa, ref, hw[0], hw[1], .{ .dead = true, .shadow = true, .level = level });
+            const f = try detect(gpa, null, ref, hw[0], hw[1], .{ .dead = true, .shadow = true, .level = level });
             defer gpa.free(f.valid);
             try testing.expectEqual(@as(usize, 0), f.shadow);
             try testing.expectEqual(@as(usize, 0), f.masked);
@@ -803,7 +990,7 @@ test "a black corner on dim corners: that one alone" {
     defer gpa.free(ref);
     hump(ref, h, w, 0.2, 0, 0);
     shade(ref, h, w, 60, 0.01);
-    const f = try detect(gpa, ref, h, w, .{ .dead = true, .shadow = true, .grow = 1 });
+    const f = try detect(gpa, null, ref, h, w, .{ .dead = true, .shadow = true, .grow = 1 });
     defer gpa.free(f.valid);
     try testing.expect(f.applied and !f.shadow_dropped);
     for (0..h) |r| for (0..w) |c| {
@@ -821,7 +1008,7 @@ test "a shadow of 0.4 of the light" {
     defer gpa.free(ref);
     hump(ref, n, n, 0.5, 0, 0);
     shade(ref, n, n, 60, 0.4);
-    const f = try detect(gpa, ref, n, n, .{ .dead = true, .shadow = true, .grow = 1 });
+    const f = try detect(gpa, null, ref, n, n, .{ .dead = true, .shadow = true, .grow = 1 });
     defer gpa.free(f.valid);
     for (0..n) |r| for (0..n) |c| {
         const d = n - 1 - r + c;
@@ -838,7 +1025,7 @@ test "a hot pixel in a dim corner makes no shadow" {
     hump(ref, n, n, 0.2, 0, 0);
     ref[7 * n + 7] *= 50;
     ref[52 * n + 54] *= 50;
-    const f = try detect(gpa, ref, n, n, .{ .dead = true, .shadow = true });
+    const f = try detect(gpa, null, ref, n, n, .{ .dead = true, .shadow = true });
     defer gpa.free(f.valid);
     try testing.expectEqual(@as(usize, 0), f.masked);
 }
@@ -855,14 +1042,14 @@ test "tiles: the union of a shadow that moves, less a tile it covers" {
     for (0..3) |t| {
         hump(refs[t * px ..][0..px], n, n, 0.3, 0, 0);
         shade(refs[t * px ..][0..px], n, n, 30 + 10 * @as(f64, @floatFromInt(t)), 0.05);
-        each[t] = try detect(gpa, refs[t * px ..][0..px], n, n, o);
+        each[t] = try detect(gpa, null, refs[t * px ..][0..px], n, n, o);
     }
     defer for (each) |f| gpa.free(f.valid);
     try testing.expect(each[0].shadow < each[1].shadow and each[1].shadow < each[2].shadow);
     // the fourth: a shadow over most of the circle, which would be dropped alone
     hump(refs[3 * px ..], n, n, 0.3, 0, 0);
     shade(refs[3 * px ..], n, n, 95, 0.05);
-    const f = try detect(gpa, refs, n, n, o);
+    const f = try detect(gpa, null, refs, n, n, o);
     defer gpa.free(f.valid);
     try testing.expectEqual(@as(usize, 4), f.tiles);
     try testing.expectEqual(@as(usize, 3), f.tiles_used);
@@ -870,7 +1057,7 @@ test "tiles: the union of a shadow that moves, less a tile it covers" {
     for (0..px) |p| try testing.expectEqual(each[0].valid[p] & each[1].valid[p] & each[2].valid[p], f.valid[p]);
     // a tile without light says nothing either
     @memset(refs[3 * px ..], 0);
-    const g = try detect(gpa, refs, n, n, o);
+    const g = try detect(gpa, null, refs, n, n, o);
     defer gpa.free(g.valid);
     try testing.expectEqual(@as(usize, 3), g.tiles_used);
     try testing.expectEqualSlices(u8, f.valid, g.valid);
@@ -886,7 +1073,7 @@ test "dead pixels: from all the tiles together" {
     refs[64 + 30] = 4;
     refs[64 + 40] = std.math.nan(f32);
     refs[50] = std.math.inf(f32);
-    const f = try detect(gpa, &refs, 8, 8, .{ .dead = true });
+    const f = try detect(gpa, null, &refs, 8, 8, .{ .dead = true });
     defer gpa.free(f.valid);
     try testing.expectEqual(@as(usize, 4), f.dead);
     for (f.valid, 0..) |v, p| try testing.expectEqual(@as(u8, @intFromBool(p != 20 and p != 30 and p != 40 and p != 50)), v);
@@ -912,7 +1099,7 @@ test "odd patterns: signed, dark, not a number, tiny" {
                 else => if (rnd.boolean()) std.math.nan(f32) else 1e30 * rnd.float(f32),
             };
             for ([_]f32{ 0, 4 }) |r2| {
-                const f = try detect(gpa, refs, hw[0], hw[1], .{ .dead = true, .shadow = true, .circle = .{ 0.5, 0.5, r2 } });
+                const f = try detect(gpa, null, refs, hw[0], hw[1], .{ .dead = true, .shadow = true, .circle = .{ 0.5, 0.5, r2 } });
                 gpa.free(f.valid);
             }
         }
@@ -928,7 +1115,7 @@ test "the tiles' cells: ascending, each in its tile, 32 or more of each, a small
         .{ 32, 32, 4, 4 },  .{ 33, 47, 4, 4 },  .{ 55, 75, 4, 4 },   .{ 427, 215, 4, 4 },     .{ 600, 800, 4, 4 },
         .{ 100, 13, 4, 1 }, .{ 100, 16, 4, 2 }, .{ 1000, 40, 4, 4 }, .{ 65535, 65535, 4, 4 },
     }) |m| {
-        const t = tileCells(m[0], m[1]);
+        const t = tileCells(m[1], .{ 0, 0, m[1], m[0] });
         try testing.expectEqual([2]u64{ m[2], m[3] }, tileGrid(m[0], m[1]));
         const all = @as(u64, m[0]) * m[1];
         try testing.expectEqual(m[2] * m[3], t.tiles);
@@ -945,10 +1132,10 @@ test "the tiles' cells: ascending, each in its tile, 32 or more of each, a small
         if (all <= 64) try testing.expectEqual(@as(usize, @intCast(all)), t.n);
         if (m[0] >= 32 and m[1] >= 32) try testing.expectEqual(@as(usize, 1024), t.n);
     }
-    try testing.expectEqual(@as(usize, 0), tileCells(0, 5).n);
+    try testing.expectEqual(@as(usize, 0), tileCells(5, .{ 0, 0, 5, 0 }).n);
     // every map of up to 70 × 70: the same bounds
     for (1..71) |r| for (1..71) |c| {
-        const t = tileCells(@intCast(r), @intCast(c));
+        const t = tileCells(@intCast(c), .{ 0, 0, @intCast(c), @intCast(r) });
         var count: [16]usize = @splat(0);
         for (t.cells[0..t.n], t.tile[0..t.n], 0..) |cell, at, k| {
             if (k > 0) try testing.expect(cell > t.cells[k - 1]);
@@ -977,7 +1164,7 @@ const Zeros = struct {
         return y * y + x * x > 53 * 53;
     }
     fn mask(gpa: std.mem.Allocator, ref: []const f32, dead: bool) !Found {
-        return detect(gpa, ref, n, n, .{ .dead = dead, .shadow = true, .grow = 0 });
+        return detect(gpa, null, ref, n, n, .{ .dead = dead, .shadow = true, .grow = 0 });
     }
 };
 
@@ -1074,11 +1261,240 @@ test "black regions: gaps, their crossing and lone pixels are none, at any scale
     }
 }
 
+/// A map of patterns made as they are asked for, and the averages of a region of it.
+const Map = struct {
+    rows: u32 = 32,
+    cols: u32 = 32,
+    /// off the specimen from this column on: dark patterns, but `walls` of every 64 (up to 8), lit
+    /// under a shadow of their own
+    edge: u32 = 32,
+    walls: u32 = 3,
+    /// the shadow over the specimen's patterns
+    reach: f64 = 0,
+    /// how much further it reaches at the map's last row
+    moves: f64 = 0,
+    /// the first rows of the map, 2.5 times as bright
+    strip: u32 = 0,
+    /// added to every pixel
+    offset: f64 = 0,
+    /// a pixel at 0 in every pattern
+    zero: usize = 7 * side + 9,
+
+    const side = 48;
+    const px = side * side;
+
+    fn pattern(self: Map, cell: u64, out: []f64) void {
+        const r = cell / self.cols;
+        const c = cell % self.cols;
+        var one: [px]f32 = undefined;
+        hump(&one, side, side, 0.3, 0, 0);
+        const off = c >= self.edge;
+        const wall = off and r % 8 == 5 and c % 8 >= 8 - self.walls;
+        if (wall) shade(&one, side, side, 40, 0.02) else if (!off and self.reach > 0) {
+            const down = @as(f64, @floatFromInt(r)) / @as(f64, @floatFromInt(self.rows - 1));
+            shade(&one, side, side, self.reach + self.moves * down, 0.05);
+        }
+        const k: f64 = if (off and !wall) 0.02 else if (r < self.strip) 2.5 else 1;
+        for (out, one) |*o, v| o.* = k * v + self.offset;
+        out[self.zero] = 0;
+    }
+
+    /// As Engine.ensureTiles reads them; `again`: the cells of the second pass. `gate` false: as
+    /// the averages would be without it.
+    fn averages(self: Map, region: [4]u32, gate: bool, again: *usize) !Averages {
+        const gpa = testing.allocator;
+        var t = try Averages.init(gpa, tileCells(self.cols, region), side, side);
+        errdefer t.deinit(gpa);
+        var one: [px]f64 = undefined;
+        for (0..2) |pass| {
+            for (0..t.cells.n) |k| {
+                self.pattern(t.cells.cells[k], &one);
+                t.add(k, &one);
+            }
+            if (pass == 1) break;
+            if (gate) t.gate() else {
+                for (0..t.cells.tiles) |i| t.divide(i);
+                t.cells.n = 0;
+            }
+            again.* = t.cells.n;
+        }
+        try t.finish(gpa);
+        return t;
+    }
+
+    fn whole(self: Map) [4]u32 {
+        return .{ 0, 0, self.cols, self.rows };
+    }
+};
+
+test "dark patterns and a few off walls: no shadow, and the specimen's own found" {
+    const gpa = testing.allocator;
+    const o: Options = .{ .dead = true, .shadow = true };
+    for ([_]f64{ 0, 26 }) |reach| for ([_]u32{ 16, 27 }) |edge| {
+        const map: Map = .{ .edge = edge, .reach = reach };
+        var again: usize = 0;
+        var t = try map.averages(map.whole(), true, &again);
+        defer t.deinit(gpa);
+        // tiles of 64 cells, all read: two across are off the specimen, or one has 24 cells on
+        // it and 3 walls, and those 27 are read again
+        try testing.expectEqual(@as(usize, 1024), t.read);
+        try testing.expect(t.gated);
+        try testing.expectEqual(@as(usize, if (edge == 16) 8 else 16), t.used);
+        try testing.expectEqual(@as(usize, if (edge == 16) 0 else 4 * 27), again);
+        try testing.expectEqual(@as(usize, if (edge == 16) 512 else 4 * (3 * 64 + 27)), t.kept);
+        const f = try detect(gpa, t.all, t.refs, Map.side, Map.side, o);
+        defer gpa.free(f.valid);
+        try testing.expectEqual(@as(usize, 1), f.dead);
+        // without the gate the walls' shadow is taken for the detector's
+        var all = try map.averages(map.whole(), false, &again);
+        defer all.deinit(gpa);
+        const g = try detect(gpa, null, all.refs, Map.side, Map.side, o);
+        defer gpa.free(g.valid);
+        try testing.expectEqual(@as(usize, 1), g.dead);
+        try testing.expectEqual(reach > 0, f.shadow > 0);
+        if (edge == 16) {
+            try testing.expect(g.shadow > 500);
+            // a map that is all specimen gives the same mask
+            const clean: Map = .{ .reach = reach };
+            var c = try clean.averages(clean.whole(), true, &again);
+            defer c.deinit(gpa);
+            try testing.expectEqual(@as(usize, 0), again);
+            const h = try detect(gpa, c.all, c.refs, Map.side, Map.side, o);
+            defer gpa.free(h.valid);
+            try testing.expectEqualSlices(u8, h.valid, f.valid);
+        }
+    };
+}
+
+test "a strip much brighter than the rest does not leave the rest out" {
+    const gpa = testing.allocator;
+    const o: Options = .{ .shadow = true };
+    var again: usize = 0;
+    // the shadow reaches furthest at the far end from the strip
+    const even: Map = .{ .reach = 16, .moves = 12 };
+    var a = try even.averages(even.whole(), true, &again);
+    defer a.deinit(gpa);
+    const want = try detect(gpa, a.all, a.refs, Map.side, Map.side, o);
+    defer gpa.free(want.valid);
+    try testing.expect(want.shadow > 0);
+    for ([_]u32{ 2, 4, 8 }) |strip| {
+        var map = even;
+        map.strip = strip;
+        var t = try map.averages(map.whole(), true, &again);
+        defer t.deinit(gpa);
+        try testing.expect(t.gated);
+        try testing.expectEqual(@as(usize, 1024), t.kept);
+        const f = try detect(gpa, t.all, t.refs, Map.side, Map.side, o);
+        defer gpa.free(f.valid);
+        try testing.expectEqualSlices(u8, want.valid, f.valid);
+    }
+}
+
+test "the averages: of the bright patterns alone, the dead pixels' sum of all" {
+    const gpa = testing.allocator;
+    const map: Map = .{ .edge = 27 };
+    var again: usize = 0;
+    var t = try map.averages(map.whole(), true, &again);
+    defer t.deinit(gpa);
+    var one: [Map.px]f64 = undefined;
+    var want: [Map.px]f64 = @splat(0);
+    var all: [Map.px]f64 = @splat(0);
+    // the first tile across that holds both: rows 0 to 7, columns 24 to 31
+    for (0..8) |r| for (24..32) |c| {
+        map.pattern(r * 32 + c, &one);
+        const lit = c < 27 or (r == 5 and c >= 29);
+        for (&want, &all, one) |*w, *a, v| {
+            if (lit) w.* += v;
+            a.* += v;
+        }
+    };
+    for (want, t.refs[3 * Map.px ..][0..Map.px]) |w, v| try testing.expectApproxEqAbs(w / 27, v, 1e-3);
+    // the sum over the 16 tiles: 12 all specimen, 4 as this one
+    map.pattern(0, &one);
+    for (t.all, one, all) |v, s, a| try testing.expectApproxEqAbs(12 * s + 4 * a / 64, v, 1e-1);
+}
+
+test "no tile with enough bright patterns, and data below 0: all of them averaged" {
+    const gpa = testing.allocator;
+    var again: usize = 1;
+    // 5 bright of 64 in every tile
+    for ([_]Map{ .{ .edge = 0, .walls = 5 }, .{ .edge = 16, .offset = -5000, .zero = 0 } }, [_]bool{ false, true }) |map, gated| {
+        var t = try map.averages(map.whole(), true, &again);
+        defer t.deinit(gpa);
+        try testing.expectEqual(gated, t.gated);
+        try testing.expectEqual(@as(usize, 0), again);
+        try testing.expectEqual(@as(usize, 1024), t.kept);
+        try testing.expectEqual(@as(usize, 16), t.used);
+        var all = try map.averages(map.whole(), false, &again);
+        defer all.deinit(gpa);
+        try testing.expectEqualSlices(f32, all.refs, t.refs);
+    }
+    // 8 of 64 are enough
+    const map: Map = .{ .edge = 0, .walls = 8 };
+    var t = try map.averages(map.whole(), true, &again);
+    defer t.deinit(gpa);
+    try testing.expect(t.gated and again == 128 and t.kept == 128);
+}
+
+test "a region: its own shadow alone, and its tiles' cells within it" {
+    const gpa = testing.allocator;
+    const o: Options = .{ .dead = true, .shadow = true };
+    const map: Map = .{ .edge = 16 };
+    var again: usize = 0;
+    // on three walls, a shadow; on the specimen, none
+    for ([_][4]u32{ .{ 21, 5, 3, 1 }, .{ 5, 5, 3, 1 } }, [_]bool{ true, false }) |region, shadowed| {
+        var t = try map.averages(region, true, &again);
+        defer t.deinit(gpa);
+        const f = try detect(gpa, t.all, t.refs, Map.side, Map.side, o);
+        defer gpa.free(f.valid);
+        try testing.expectEqual(@as(usize, 3), t.kept);
+        try testing.expectEqual(shadowed, f.shadow > 0);
+    }
+    // x, y, width, height on a map 215 wide
+    for ([_][4]u32{ .{ 10, 20, 40, 120 }, .{ 214, 0, 1, 427 }, .{ 0, 426, 215, 1 }, .{ 7, 9, 1, 1 }, .{ 100, 300, 5, 3 }, .{ 0, 0, 215, 427 } }) |g| {
+        const t = tileCells(215, g);
+        const alone = tileCells(g[2], .{ 0, 0, g[2], g[3] });
+        try testing.expectEqual(alone.n, t.n);
+        try testing.expectEqual(alone.tiles, t.tiles);
+        try testing.expect(t.n >= @min(32, g[2] * g[3]));
+        for (t.cells[0..t.n], t.tile[0..t.n], alone.cells[0..t.n], alone.tile[0..t.n], 0..) |c, at, a, b, k| {
+            if (k > 0) try testing.expect(c > t.cells[k - 1]);
+            try testing.expectEqual((g[1] + a / g[2]) * 215 + g[0] + a % g[2], c);
+            try testing.expectEqual(b, at);
+        }
+    }
+}
+
+test "a pattern's brightness: the 95th percentile, by selection" {
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    var v: [301]f32 = undefined;
+    for (0..200) |round| {
+        const n = 1 + random.uintLessThan(usize, v.len);
+        // (few values, so that many are equal, or as many as there are)
+        const values: u32 = if (round % 2 == 0) 4 else 1 << 20;
+        for (v[0..n]) |*x| x.* = @floatFromInt(random.uintLessThan(u32, values));
+        var sorted = v;
+        std.mem.sort(f32, sorted[0..n], {}, std.sort.asc(f32));
+        const k = random.uintLessThan(usize, n);
+        try testing.expectEqual(sorted[k], nth(v[0..n], k));
+    }
+    const gpa = testing.allocator;
+    const big = try gpa.alloc(f64, 700 * 900);
+    defer gpa.free(big);
+    for (big, 0..) |*b, p| b.* = @floatFromInt(p % 900);
+    try testing.expectApproxEqAbs(@as(f32, 855), brightness(big, 700, 900), 10);
+    @memset(big, std.math.nan(f64));
+    try testing.expectEqual(@as(f32, 0), brightness(big, 700, 900));
+    big[0] = -3;
+    try testing.expectEqual(@as(f32, -3), brightness(big, 1, 1));
+}
+
 test "nothing asked, nothing masked" {
     const gpa = testing.allocator;
     const ref = try synthetic(gpa, false);
     defer gpa.free(ref);
-    const f = try detect(gpa, ref, 64, 64, .{});
+    const f = try detect(gpa, null, ref, 64, 64, .{});
     defer gpa.free(f.valid);
     for (f.valid) |v| try testing.expectEqual(@as(u8, 1), v);
 }

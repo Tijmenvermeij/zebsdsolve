@@ -18,6 +18,8 @@ between its chips) and the rows and columns beside it reading 8 % low:
 Where the shadow is found (class Shadow): from the patterns' own averages over the map's tiles,
 whatever static background is stored with them, and anew for every scan and kind of pattern;
 the noise of a small map's dim corners is none, and one stored as 0 is found all the same;
+dark patterns, and a few bright ones under shadows of their own beside the specimen, say nothing;
+a region of the map (mask_region_*) is asked alone, and read once;
 the nickel scan, which has none, loses a few corner pixels outside the circle at most.
 
 And on patterns of their own (class FirstOrder), the blurs being first-order normalized
@@ -331,6 +333,86 @@ class Shadow(unittest.TestCase):
                 # the shadow and the frame, and the gaps only as dead pixels
                 want = black if dead or name != "with gaps" else zero
                 np.testing.assert_array_equal(m, ~want, f"{name}, mask_dead {dead}")
+
+    def specimen(self, shadow=False):
+        """A map of 32 x 32 with the specimen in its left half (under the shadow of the bottom left
+        corner, or none), and on its right dark patterns, but 3 of every 64 off walls, bright and
+        under a shadow of the other corner."""
+        pats = self.patterns(0 if shadow else None, 0.0, 32, 32)[0]
+        walls = self.patterns(1, 0.0, 32, 32)[0]
+        r, c = np.mgrid[:32, :32]
+        wall = (c >= 16) & (r % 8 == 5) & (c % 8 >= 5)
+        pats[wall] = walls[wall]
+        pats[(c >= 16) & ~wall] *= 0.02
+        return pats.astype(np.float32)
+
+    def logged(self):
+        ev = self.s.events()
+        return [e["text"] for e in ev if "pixel mask" in e.get("text", "")], [e for e in ev if e.get("kind") == "progress"]
+
+    def test_dark_patterns_and_walls_are_no_shadow(self):
+        for shadow in (False, True):
+            self.s.set_patterns(self.specimen(shadow))
+            self.s.configure(**self.SET)
+            self.s.events()
+            if shadow:
+                self.check(0)
+            else:
+                np.testing.assert_array_equal(self.s.score_mask(full=True), circle(H, W))
+            text, _ = self.logged()
+            self.assertEqual(len(text), 1)
+            self.assertIn("from 1024 patterns (512 bright ones for the shadow)", text[0])
+            self.assertIn("8 of 16 map tiles used", text[0])
+
+    def test_a_map_with_hardly_a_bright_pattern(self):
+        # 5 of every 64: all the patterns are taken, and the log says so
+        pats = self.patterns(0, 0.0, 32, 32)[0]
+        r, c = np.mgrid[:32, :32]
+        pats[~((r % 8 == 5) & (c % 8 >= 3))] *= 0.02
+        self.s.set_patterns(pats.astype(np.float32))
+        self.s.configure(**self.SET)
+        self.s.events()
+        self.check(0)
+        text, _ = self.logged()
+        self.assertIn("too few bright ones: all taken for the shadow", text[0])
+
+    def test_a_region_of_the_map(self):
+        s = self.s
+        s.set_patterns(self.specimen())
+        s.configure(**self.SET, roi_x=2, roi_y=3, roi_w=4, roi_h=5)
+        whole = s.score_mask(full=True)
+        np.testing.assert_array_equal(whole, circle(H, W))
+        self.assertTrue(self.logged()[1])
+        # three walls: their own shadow, which the whole map passes over
+        s.configure(mask_region_x=21, mask_region_y=5, mask_region_w=3, mask_region_h=1)
+        walls = self.check(1)
+        text, _ = self.logged()
+        self.assertIn("from 3 patterns of the region 3 × 1 at column 21, row 5", text[0])
+        # one that reaches over the map's edge is cut to it; the level and the growing read nothing
+        s.configure(mask_region_x=0, mask_region_y=0, mask_region_w=16, mask_region_h=1000)
+        np.testing.assert_array_equal(s.score_mask(full=True), whole)
+        text, reads = self.logged()
+        self.assertIn("from 512 patterns of the region 16 × 32 at column 0, row 0", text[0])
+        self.assertTrue(reads)
+        for kw in (dict(mask_shadow_level=0.4), dict(mask_grow=2), dict(mask_dead=True), dict(roi_w=6),
+                   dict(mask_shadow_level=0.5, mask_grow=1, mask_dead=False)):
+            s.configure(**kw)
+            s.score_mask(full=True)
+            self.assertFalse(self.logged()[1], str(kw))
+        # the region of interest is another
+        self.assertEqual([s.settings[k] for k in ("roi_x", "roi_y", "roi_w", "roi_h")], [2, 3, 6, 5])
+        s.configure(mask_region_w=0)
+        np.testing.assert_array_equal(s.score_mask(full=True), whole)
+        self.assertTrue(self.logged()[1])
+        s.configure(mask_region_x=21, mask_region_y=5, mask_region_w=3, mask_region_h=1)
+        np.testing.assert_array_equal(s.score_mask(full=True), walls)
+        # a new scan starts at the whole map
+        s.set_patterns(self.specimen())
+        self.assertEqual([s.settings[f"{of}_{k}"] for of in ("roi", "mask_region") for k in "xywh"], [0] * 8)
+        np.testing.assert_array_equal(s.score_mask(full=True), whole)
+        # (the one-call functions set it after opening, as they do the region of interest)
+        p = ze.load_patterns(self.specimen(), [0], processed=True, **self.SET, mask_region_x=21, mask_region_y=5, mask_region_w=3, mask_region_h=1)
+        np.testing.assert_array_equal(p[0] != 0, walls)
 
     def test_found_anew_for_every_scan(self):
         s = self.s
