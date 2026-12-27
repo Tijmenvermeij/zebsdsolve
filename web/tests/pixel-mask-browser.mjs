@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The pixel mask in the browser engine (WebGPU, wasm), no npm: a scan with a cross of zeros
 // through every pattern is masked, its processed patterns are 0 there whatever the cross held,
-// every search method runs under it (each kernel's bindings as WebGPU infers them), and the
-// Patterns panel has the controls. Node 22+: node web/tests/pixel-mask-browser.mjs
+// every search method runs under it (each kernel's bindings as WebGPU infers them), a shadow is
+// sought in a scan file's own patterns, and the Patterns panel has the controls. Node 22+: node web/tests/pixel-mask-browser.mjs
 import { openBrowser } from "./browser.mjs";
 
 const { evaluate, navigate, close } = await openBrowser({ name: "Pixel mask", seconds: 240 });
@@ -16,8 +16,39 @@ try {
     await wait(() => document.querySelector('#app').dataset.busy === '1');
     await wait(() => document.querySelector('#app').dataset.busy === '0');
     const labels = [...document.querySelectorAll('label.field span')].map(e => e.textContent);
-    for (const l of ['dead pixels (static bg)', 'shadow (static bg)', 'grow px']) if (!labels.includes(l)) throw Error('no control ' + l + ': ' + labels.join(','));
+    for (const l of ['dead pixels', 'shadow', 'level', 'grow px']) if (!labels.includes(l)) throw Error('no control ' + l + ': ' + labels.join(','));
     const [h, w] = ze.shape(true);
+    // on the file itself (its patterns read through the async file imports): the nickel scan has
+    // no shadow, so the circle alone is left, and a level's change reads nothing again
+    let onRead = null;
+    const seen = []; ze.onEvent(e => { if (e.stage === 'mask') { seen.push(e); onRead?.(); } });
+    ze.configure({ binning: 1, mask_shadow: false, mask_dead: false });
+    const plain = await ze.scoreMask(true);
+    // the shadow turned off while its patterns are read, and on again: the mask asked for, not
+    // an empty one kept under its settings (without the circle, whose outside is all it takes)
+    const count = async () => (await ze.scoreMask(true)).reduce((n, v) => n + !v, 0);
+    ze.configure({ mask: false, mask_shadow: true });
+    onRead = () => { onRead = null; ze.configure({ mask_shadow: false }); };
+    const toggled = [await count()];
+    if (onRead || !seen.length) throw Error('the shadow was not turned off during the read');
+    ze.configure({ mask_shadow: true });
+    toggled.push(await count());
+    ze.configure({ mask_shadow_level: 0.4 });
+    await count();
+    ze.configure({ mask_shadow_level: 0.5 });
+    toggled.push(await count());
+    if (toggled[0] !== 0 || !(toggled[2] > 0) || toggled[1] !== toggled[2]) throw Error('turned off during the read, on again, found anew: ' + toggled.join(', ') + ' px masked');
+    ze.configure({ mask: true });
+    const t0 = performance.now();
+    ze.configure({ mask_shadow: true, mask_dead: true });
+    const filed = await ze.scoreMask(true);
+    const t1 = performance.now(), reads = seen.length;
+    ze.configure({ mask_shadow_level: 0.4 });
+    const again = await ze.scoreMask(true);
+    const shadowMs = [t1 - t0, performance.now() - t1].map(Math.round);
+    if (!reads || seen.length !== reads) throw Error('mask reads: ' + reads + ', then ' + seen.length);
+    if (plain.some((v, i) => v !== filed[i] || v !== again[i])) throw Error('a shadow in the circle of the nickel scan');
+    ze.configure({ mask_shadow: false, mask_shadow_level: 0.5 });
     const n = 16, gap = [Math.floor(h / 2) - 1, Math.floor(h / 2)], gapc = [Math.floor(w / 2) - 1, Math.floor(w / 2)];
     const make = (fill) => {
       return (async () => {
@@ -62,7 +93,7 @@ try {
       methods[method] = r.length;
     }
     if (ze.state.errors.length !== errors0 || errors0) throw Error('GPU errors: ' + ze.state.errors.join('; '));
-    return { h, w, masked, maxdiff, methods, status: document.querySelector('#status').textContent };
+    return { h, w, toggled, shadowMs, masked, maxdiff, methods, status: document.querySelector('#status').textContent };
   `);
   console.log("pixel mask browser passed", JSON.stringify(result));
 } finally {

@@ -216,15 +216,15 @@ pub const Settings = struct {
     /// Until explicitly configured, opening a scan uses its format's default.
     mask: bool = true,
     mask_radius: f64 = 1,
-    /// A pixel mask on top of the circle (pixmask.zig), from a reference image: the scan's
-    /// stored static background when it has one, else the patterns' average. `mask_dead`: the
-    /// pixels at or below 0 there (a direct detector's gaps between its chips, dead pixels).
+    /// A pixel mask on top of the circle (pixmask.zig), from the stored patterns' averages over
+    /// up to 4 × 4 tiles of the map (at most 1024 patterns). `mask_dead`: the pixels at or below 0
+    /// in all of them together (a direct detector's gaps between its chips, dead pixels).
     /// Until explicitly configured, opening a scan turns it on when the stored background has a
     /// whole row or column at 0.
     mask_dead: bool = false,
-    /// The detector's shadowed border: pixels where the reference, smoothed, lies below
-    /// `mask_shadow_level` × its 95th percentile in the circle, in regions that reach the
-    /// pattern's edge.
+    /// The detector's shadowed border: regions that reach the pattern's edge behind a steep fall
+    /// of the light, below `mask_shadow_level` × its 95th percentile in the circle, in any tile's
+    /// average, smoothed. The light's own slower fall toward the corners is none, at any level.
     mask_shadow: bool = false,
     mask_shadow_level: f64 = 0.5,
     /// The shadow mask grown by this many stored pixels (its edge is soft); dead pixels are not grown.
