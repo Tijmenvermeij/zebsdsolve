@@ -1726,10 +1726,10 @@ async function showCell() {
       st.noise = st.ze.noise;
       if (st.noise) { showNoise(); showBg(); }
     }
-    // the mask the engine scores under
-    const mask = stage === "filtered" ? await scoreMask(h, w, full) : null;
+    // the mask the engine scores under (the comparison below takes it at every stage shown)
+    const mask = await scoreMask(h, w, full);
     if (run !== st.showRun) return false;
-    drawGray($("pat-exp"), exp, w, h, mask ? { mask } : {});
+    drawGray($("pat-exp"), exp, w, h, stage === "filtered" ? { mask } : {});
     drawPc();
     showNlpar(exp.nlpar);
     const win = `${2 * s.nlpar_radius + 1} × ${2 * s.nlpar_radius + 1}${s.nlpar_iterations > 1 ? `, ${s.nlpar_iterations} passes` : ""}`;
