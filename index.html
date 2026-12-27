@@ -125,6 +125,13 @@
           <div class="fields pstep" data-group="clahe"></div>
           <div class="fields pstep" data-group="bandpass"></div>
           <div class="fields pstep" data-group="mask"></div>
+          <details class="sub" id="mask-advanced">
+            <summary>Advanced</summary>
+            <div class="row tight">
+              <button type="button" class="tool act" id="btn-mask-region" aria-pressed="false" disabled title="Drag a box on the map: the mask is found from its patterns alone"><svg><use href="#i-roi"/></svg><span id="mask-region-text">shadow from region</span></button>
+              <button type="button" class="ghost mini icon act" id="btn-mask-region-clear" aria-label="Clear shadow region" hidden><svg><use href="#i-x"/></svg></button>
+            </div>
+          </details>
           <h4 title="What the master patterns go through before patterns are compared with them: smoothing against aliasing, and CLAHE and the band pass (on the sphere, at the sizes they have there)">Master</h4>
           <div class="fields pstep" data-group="master"></div>
           <dl class="kv" id="angle-readout"></dl>
