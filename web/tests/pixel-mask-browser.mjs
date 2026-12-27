@@ -17,6 +17,18 @@ try {
     await wait(() => document.querySelector('#app').dataset.busy === '0');
     const labels = [...document.querySelectorAll('label.field span')].map(e => e.textContent);
     for (const l of ['dead pixels', 'shadow', 'level', 'grow px']) if (!labels.includes(l)) throw Error('no control ' + l + ': ' + labels.join(','));
+    // the pattern beside its simulation at every stage it is shown at: the same comparison, no error
+    const facts = document.querySelector('#pat-facts'), stages = {};
+    const errors = () => [...document.querySelectorAll('#log .err')].map(e => e.textContent);
+    for (const stage of ['stored', 'averaged', 'filtered']) {
+      const told = errors().length, pick = document.querySelector('#pat-stage');
+      facts.replaceChildren(); pick.value = stage; pick.dispatchEvent(new Event('change'));
+      await wait(() => /NCC/.test(facts.textContent) || errors().length > told);
+      const ncc = /NCC[^-0-9]*(-?[0-9.]+)/.exec(facts.textContent);
+      if (!ncc) throw Error('showing the ' + stage + ' pattern: ' + errors().slice(told).join('; '));
+      stages[stage] = +ncc[1];
+    }
+    if (stages.stored !== stages.filtered || stages.averaged !== stages.filtered) throw Error('NCC by stage: ' + JSON.stringify(stages));
     const [h, w] = ze.shape(true);
     // on the file itself (its patterns read through the async file imports): the nickel scan has
     // no shadow, so the circle alone is left, and a level's change reads nothing again
@@ -93,7 +105,7 @@ try {
       methods[method] = r.length;
     }
     if (ze.state.errors.length !== errors0 || errors0) throw Error('GPU errors: ' + ze.state.errors.join('; '));
-    return { h, w, toggled, shadowMs, masked, maxdiff, methods, status: document.querySelector('#status').textContent };
+    return { h, w, stages, toggled, shadowMs, masked, maxdiff, methods, status: document.querySelector('#status').textContent };
   `);
   console.log("pixel mask browser passed", JSON.stringify(result));
 } finally {
