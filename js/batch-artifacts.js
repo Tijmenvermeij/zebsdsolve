@@ -27,9 +27,9 @@ export async function* batchArtifacts(engine, job, completed = new Set()) {
       let data = null, withheld = null;
       try { data = await engine.exportH5oina(); }
       catch (error) {
-        // The scan's own orientations contradict the frame the file would be written in, and
-        // will again: the .h5 above holds the results. Any other failure stops the job.
-        if (!/contradict Oxford's convention/.test(error?.message)) throw error;
+        // What the writer refuses in this scan it refuses again: the .h5 above holds the
+        // results. Any other failure, one of memory or of reading the scan, stops the job.
+        if (!/export_h5oina: /.test(error?.message) || /OutOfMemory|ReadFailed|BufferTooSmall/.test(error.message)) throw error;
         withheld = error.message;
       }
       yield withheld ? { name, withheld } : { name, data };
