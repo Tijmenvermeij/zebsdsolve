@@ -10,8 +10,9 @@ notes.
   found from the phases whose stored orientations fit one; cells the acquisition called something else, which
   fit none, could outvote them and have the export refused. Where no phase tells it, Oxford's (CS1) is written
   with a note in `/zebsdsolve/Convention Source`, and refused only if the orientations contradict it.
-- **A batch job whose `.h5oina` is refused for its convention completes with the `.h5`**, says so, and the
-  queue goes on.
+- **A batch job whose `.h5oina` is refused completes with the `.h5`**, says so, and the queue goes on.
+- **The batch goes on after a job that fails to open or index.** It stopped there. A lost GPU, an output
+  folder that cannot be written and a failed save still stop it.
 - **A Bruker map's patterns go in the cells they were recorded in.** Esprit writes patterns, quality and
   orientations in the order they were acquired, some places off the map's, and they were read as if in the
   map's. Each now goes where the file's positions (`SEM IX` and `SEM IY`, or `X BEAM` and `Y BEAM`) put it, a

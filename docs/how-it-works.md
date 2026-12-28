@@ -548,7 +548,10 @@ cannot be changed in place. To use folder output, clear/requeue the job in that
 mode, which runs indexing again. Folder output has no ZIP32 packaging limit.
 
 **Stop** cancels indexing at a safe batch boundary; it finishes an export already
-in progress. A save failure pauses the queue and retains the completed engine.
+in progress. A job that fails before its results are complete is marked and the next one starts;
+a lost GPU or an output folder that cannot be written stops the queue. A save failure pauses the
+queue and retains the completed engine. An `.h5oina` the writer refuses is left out, with a warning:
+the results are in the `.h5`.
 **Retry export** retries unfinished outputs without indexing again. A changed
 output or an uncertain committed write is left untouched and reported for manual
 inspection. Clearing the queue discards retained unsaved results; it does not
