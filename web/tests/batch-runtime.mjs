@@ -156,7 +156,8 @@ for (const custom of [false, true]) {
 }
 {
   const { queue, counts, engines } = fixture(), input = spec(); input.sourceFiles[0].slice = () => { throw new Error("input unavailable"); };
-  const job = queue.add(input); await queue.run(); assert.equal(job.status, "queued"); assert.equal(counts.index, 0); assert.equal(engines.length, 0);
+  const job = queue.add(input), next = queue.add(spec()); await queue.run(); assert.equal(job.status, "failed"); assert.match(job.error, /Unreadable input: scan\.ebsp \(input unavailable\)/);
+  assertLeaf(next); assert.equal(counts.index, 1); assert.equal(engines.length, 1); assert.equal(queue.error, `${job.outputStem}: ${job.error}`); assert.equal(job._folder, undefined);
 }
 {
   const { queue, counts } = fixture({ engineOptions: { mismatch: true } }); const job = queue.add(spec());
@@ -318,7 +319,7 @@ for (const initialState of ["failed", "cancelled"]) {
     for (const suffix of [".h5", ".ang", "_IPF-Z.png", "_NCC.png"]) if (!completed.has(job.outputStem + suffix)) yield { name: job.outputStem + suffix, data: engine.resultIdentity };
   } });
   const a = queue.add({ ...spec(), directory: rootA }), b = queue.add({ ...spec(), directory: rootB });
-  await queue.run(); assert.equal(a.status, initialState); await queue.run(); assert.equal(b.status, "export-pending");
+  await queue.run(); assert.equal(a.status, initialState); if (initialState === "cancelled") await queue.run(); assert.equal(b.status, "export-pending");
   queue.retry(a.id); rootA.permission = "denied"; b.sourceFiles[0].slice = () => { throw new Error("B input unavailable"); };
   await queue.run(); assertLeaf(b); assert.equal(b._folder.entries.get(b.outputStem + ".h5").data, b.id);
   assert.equal(a.status, "queued"); assert.equal(counts.index, 2); assert.match(queue.error, /grant write permission/); assert.deepEqual(exports, [[b.id, b.id], [b.id, b.id]]);
@@ -442,5 +443,49 @@ for (const foreignContent of [false, true]) {
     assert.equal(journal(job).batch.status, "complete"); assert.ok(journal(job).batch.outputs.every(entry => entry.complete));
     assert.match(journal(job).warnings[0], /^\.h5oina not written; results are in .*\.h5\. no frame$/);
   }
+}
+// A job that fails while indexing is left behind: the next runs on a fresh engine.
+for (const failing of [[1], [0, 1], [2]]) {
+  let run = -1;
+  const { queue, counts, calls, engines } = fixture({ engineOptions: { begin() { run++; }, step() { if (failing.includes(run)) throw new Error(`scan ${run} broken`); } } });
+  const jobs = [0, 1, 2].map(() => queue.add(spec())); await queue.run();
+  assert.equal(counts.index, 3); assert.equal(engines.length, 1 + failing.filter(i => i < 2).length);
+  assert.equal(calls.filter(x => x === "dispose").length, engines.length); assert.equal(calls.filter(x => x === "destroy").length, engines.length);
+  jobs.forEach((job, i) => {
+    if (!failing.includes(i)) return assertLeaf(job);
+    assert.equal(job.status, "failed"); assert.equal(job.error, `scan ${i} broken`); assert.equal(journal(job).batch.status, "failed");
+  });
+  if (failing.length === 1) assert.equal(queue.error, `${jobs[failing[0]].outputStem}: scan ${failing[0]} broken`);
+  else assert.equal(queue.error, `2 batch jobs failed: ${jobs[0].outputStem}, ${jobs[1].outputStem}`);
+  // and can be retried by itself
+  queue.retry(jobs[failing[0]].id); failing.length = 0; await queue.run(); assertLeaf(jobs.find(job => job.status === "complete" && job.error === null));
+  assert.equal(queue.error, null); assert.equal(counts.index, 4);
+}
+// Stopping after a failure stops the queue, and a save that fails after one still pauses it.
+{
+  let run = -1;
+  const { queue, counts } = fixture({ engineOptions: { begin(q) { if (++run === 1) q.stop(); }, step() { if (run === 0) throw new Error("broken"); } } });
+  const [a, b, c] = [0, 1, 2].map(() => queue.add(spec())); await queue.run();
+  assert.deepEqual([a.status, b.status, c.status], ["failed", "cancelled", "queued"]); assert.equal(queue.error, "Stopped by user."); assert.equal(counts.index, 2);
+}
+{
+  let run = -1;
+  const { queue, directory } = fixture({ engineOptions: { begin() { run++; }, step() { if (run === 0) throw new Error("broken"); } } });
+  const [a, b, c] = [0, 1, 2].map(() => queue.add(spec())); directory.fault = (path, at) => at === "write" && path.endsWith(".ang");
+  await queue.run(); assert.deepEqual([a.status, b.status, c.status], ["failed", "export-pending", "queued"]); assert.equal(queue.error, b.error);
+  directory.fault = null; await queue.run(); assertLeaf(b); assertLeaf(c); assert.equal(a.status, "failed");
+}
+// What paused the queue is told, though an earlier job failed with the same words.
+{
+  let run = -1;
+  const { queue } = fixture({ engineOptions: { begin() { run++; }, step() { if (run === 0) throw new Error("out of memory"); } }, artifacts: async function* () { throw new Error("out of memory"); } });
+  const [a, b] = [0, 1].map(() => queue.add(spec())); await queue.run();
+  assert.deepEqual([a.status, b.status], ["failed", "export-pending"]); assert.equal(queue.error, "out of memory");
+}
+// No engine for one job is none for the next.
+{
+  const { queue } = fixture(); let tries = 0; queue.createEngine = async () => { tries++; throw new Error("no adapter"); };
+  const [a, b] = [0, 1].map(() => queue.add(spec())); await queue.run();
+  assert.deepEqual([a.status, b.status, tries], ["failed", "queued", 1]); assert.equal(queue.error, "no adapter");
 }
 console.log("Batch runtime: per-job destinations, five-file journals, frozen replay, concurrency, cancellation and guarded retries passed.");

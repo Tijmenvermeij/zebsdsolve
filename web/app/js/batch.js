@@ -189,14 +189,23 @@ export class BatchQueue {
         throw new Error(`Batch export requires the File System Access API and an output folder for ${job.sourceFiles[0].name}.`);
       }
       if (await dir.queryPermission({ mode: "readwrite" }) !== "granted") throw new Error(`Choose the output folder again to grant write permission for ${job.sourceFiles[0].name}.`);
-      if (!readInputs) continue;
-      for (const file of [...job.sourceFiles, ...job.masterFiles]) {
-        if (!file || typeof file.slice !== "function" || !Number.isFinite(file.size) || file.size <= 0) throw new Error(`Unreadable input: ${file?.name || "file"}.`);
-        // Confirm that each retained File is still readable without materializing patterns.
-        const bytes = await file.slice(0, Math.min(16, file.size)).arrayBuffer();
-        if (!bytes.byteLength) throw new Error(`Unreadable input: ${file.name}.`);
-      }
     }
+    const unreadable = [];
+    if (readInputs) for (const job of jobs) {
+      // An input that cannot be read fails its own job, and the rest go on.
+      try {
+        for (const file of [...job.sourceFiles, ...job.masterFiles]) {
+          if (!file || typeof file.slice !== "function" || !Number.isFinite(file.size) || file.size <= 0) throw new Error(`Unreadable input: ${file?.name || "file"}.`);
+          // Confirm that each retained File is still readable without materializing patterns.
+          let bytes;
+          try { bytes = await file.slice(0, Math.min(16, file.size)).arrayBuffer(); }
+          catch (error) { throw new Error(`Unreadable input: ${file.name} (${message(error)}).`); }
+          if (!bytes.byteLength) throw new Error(`Unreadable input: ${file.name}.`);
+        }
+      } catch (error) { job.status = "failed"; job.error = message(error); unreadable.push(job); }
+    }
+    if (unreadable.length) this._change();
+    return unreadable;
   }
   async _prepareDownloads(jobs) {
     const pending = jobs.filter(job => this.modeFor(job) === "downloads" && !job._root && !job._downloadRoot);
@@ -440,20 +449,23 @@ export class BatchQueue {
     const pending = retained ? [retained, ...queued] : queued;
     if (!pending.length) return;
     this.running = true; this._stop = false; this.error = null; this._change();
+    const failures = [];
+    let halted = false;
     try {
       // Retained CPU results need only the output folder. Check new inputs after saving them.
       await this._prepareDownloads(retained ? [retained] : queued);
-      await this._preflight(retained ? [retained] : queued, !retained);
+      failures.push(...await this._preflight(retained ? [retained] : queued, !retained));
       let queuedPreflighted = !retained;
       for (const job of pending) {
         if (this._stop) break;
         if (!queuedPreflighted && job !== retained) {
           await this._prepareDownloads(queued);
-          await this._preflight(queued); queuedPreflighted = true;
+          failures.push(...await this._preflight(queued)); queuedPreflighted = true;
         }
+        if (job.status === "failed") continue;
         this._active = job;
         this._skip = false;
-        let exporting = job.status === "export-pending";
+        let exporting = job.status === "export-pending", indexing = false;
         try {
           await this._reserveFolder(job); await this._saveJournal(job);
           if (!exporting) {
@@ -461,6 +473,7 @@ export class BatchQueue {
             job.status = "indexing"; job.error = null; this._change();
             await this._saveJournal(job);
             if (!this._engine) this._engine = await this.createEngine();
+            indexing = true;
             await this._index(job);
             exporting = true;
           } else if (this._retainedJob !== job || !this._engine) throw new Error("Pending export results are no longer available.");
@@ -478,7 +491,7 @@ export class BatchQueue {
             try { await this._saveJournal(job); }
             catch (journalError) {
               job.error = message(journalError); this.error = job.error;
-              this._change(); break;
+              halted = true; this._change(); break;
             }
             this._change(); continue;
           }
@@ -487,9 +500,20 @@ export class BatchQueue {
           if (exporting && this.modeFor(job) === "downloads") job.outputs.find(entry => entry.name === job.journalName).complete = false;
           if (exporting) this._retainedJob = job;
           this.error = job.error;
-          try { if (job._journal) await this._saveJournal(job); } catch (journalError) { job.error += ` Journal: ${message(journalError)}`; this.error = job.error; }
-          this._change(); break;
+          let recorded = true;
+          try { if (job._journal) await this._saveJournal(job); } catch (journalError) { recorded = false; job.error += ` Journal: ${message(journalError)}`; this.error = job.error; }
+          // A scan or master that fails is this job's own: the next starts on a fresh engine.
+          // Without a GPU or a writable output folder the next would fail too, and a failed
+          // save keeps its results in the engine for a retry.
+          if (job.status !== "failed" || !indexing || !recorded || this._engine?.deviceLost) { halted = true; this._change(); break; }
+          failures.push(job);
+          try { await this._release(); } catch {}
+          this._change();
         }
+      }
+      // What stopped the queue is told as it is; otherwise what failed on the way.
+      if (failures.length && !halted) {
+        this.error = failures.length === 1 ? `${failures[0].outputStem}: ${failures[0].error}` : `${failures.length} batch jobs failed: ${failures.map(job => job.outputStem).join(", ")}`;
       }
     } catch (error) { this.error = message(error); }
     finally {
